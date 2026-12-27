@@ -88,6 +88,55 @@ export interface HandoffGraph {
   latestMessage: BoardMessage | null
 }
 
+export interface HiveMemberItem {
+  name: string
+  role: string
+  phase: 'working' | 'waiting' | 'done' | 'unknown'
+  retired: boolean
+  isCoordinator: boolean
+}
+
+export interface HiveHexCell {
+  id: string
+  label: string
+  goal: string
+  isCenter: boolean
+  isOther: boolean
+  cx: number
+  cy: number
+  radius: number
+  status: 'done' | 'active' | 'waiting' | 'idle'
+  doneCount: number
+  totalCount: number
+  members: HiveMemberItem[]
+  allMemberNames: string[]
+  overflowCount: number
+  isMessageSource: boolean
+  isMessageTarget: boolean
+}
+
+export interface HiveEdge {
+  fromCellId: string
+  toCellId: string
+  kind: 'message' | 'waiting'
+  seq: number | null
+}
+
+export interface HiveLayout {
+  width: number
+  height: number
+  hexRadius: number
+  center: HiveHexCell
+  ring: HiveHexCell[]
+  edges: HiveEdge[]
+  totalTasksDone: number
+  totalTasksCount: number
+  minSeq: number | null
+  maxSeq: number | null
+  activeMaxSeq: number | null
+  latestMessage: BoardMessage | null
+}
+
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   '&': '&amp;',
   '<': '&lt;',
@@ -1035,6 +1084,339 @@ export function buildHandoffGraph(
     nodes,
     edges,
     recentHandoffs: handoffEvents.slice(-3).reverse(),
+    minSeq,
+    maxSeq: totalMaxSeq,
+    activeMaxSeq,
+    latestMessage
+  }
+}
+
+/** Returns SVG polygon points string for a flat-top regular hexagon centered at (cx, cy). */
+export function getFlatTopHexPoints(cx: number, cy: number, radius: number): string {
+  const pts: string[] = []
+  for (let i = 0; i < 6; i += 1) {
+    const angle = (Math.PI / 3) * i
+    const px = cx + radius * Math.cos(angle)
+    const py = cy + radius * Math.sin(angle)
+    pts.push(`${px.toFixed(1)},${py.toFixed(1)}`)
+  }
+  return pts.join(' ')
+}
+
+function toHiveMemberItem(member: SwarmMember, isCoordinator: boolean): HiveMemberItem {
+  const phase = classifyMemberPhase(member)
+  return {
+    name: member.name,
+    role: member.role || (isCoordinator ? 'coordinator' : 'worker'),
+    phase,
+    retired: phase === 'done',
+    isCoordinator
+  }
+}
+
+function sortHiveMembers(items: readonly HiveMemberItem[]): HiveMemberItem[] {
+  const weight = (phase: HiveMemberItem['phase']): number => {
+    if (phase === 'working') return 0
+    if (phase === 'waiting') return 1
+    if (phase === 'unknown') return 2
+    return 3
+  }
+  return [...items].sort((a, b) => {
+    const diff = weight(a.phase) - weight(b.phase)
+    return diff !== 0 ? diff : a.name.localeCompare(b.name)
+  })
+}
+
+/**
+ * Builds the hexagonal Hive layout for the Graph -> Hive view:
+ * - Central hexagon for the Coordinator (`X of Y done`);
+ * - Up to 6 surrounding hexagons in a honeycomb ring (1 per plan thread + optional `Other`,
+ *   or a single `Team` hex when no threads are defined);
+ * - Directed edges highlighting the latest message at `maxSeq` and subtle waiting links.
+ */
+export function buildHiveLayout(
+  plan: SwarmPlan | null,
+  members: readonly SwarmMember[],
+  messages: readonly BoardMessage[],
+  maxSeq?: number
+): HiveLayout {
+  const width = 380
+  const height = 330
+  const cx = width / 2
+  const cy = height / 2
+  const hexRadius = 52
+  const ringDist = Math.round(Math.sqrt(3) * hexRadius + 6)
+  const MAX_HEX_MEMBERS = 6
+
+  const allSortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
+  const minSeq = allSortedMessages.length > 0 ? allSortedMessages[0].seq : null
+  const totalMaxSeq =
+    allSortedMessages.length > 0 ? allSortedMessages[allSortedMessages.length - 1].seq : null
+  const hasCutoff = typeof maxSeq === 'number' && Number.isFinite(maxSeq)
+  const visibleMessages = hasCutoff
+    ? allSortedMessages.filter((msg) => msg.seq <= maxSeq)
+    : allSortedMessages
+  const latestMessage =
+    visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null
+  const activeMaxSeq = latestMessage ? latestMessage.seq : null
+
+  const coordinatorMember =
+    members.find((m) => m.role.toLowerCase() === 'coordinator') ??
+    members.find((m) => m.name.toLowerCase() === 'coordinator') ??
+    null
+
+  const workers = members.filter((m) => m !== coordinatorMember)
+
+  // Compute task totals (prefer plan threads/tasks when present, fall back to workers)
+  const workerDoneCount = workers.filter((w) => isMemberDone(w)).length
+  const progress = computePhaseProgress(plan, workers)
+  const planTaskKeys = plan ? Object.keys(plan.tasks) : []
+  const totalTasksCount =
+    progress.threads.length > 0
+      ? progress.threads.reduce((acc, t) => acc + t.totalCount, 0)
+      : Math.max(planTaskKeys.length, workers.length)
+  const totalTasksDone =
+    progress.threads.length > 0
+      ? progress.threads.reduce((acc, t) => acc + t.doneCount, 0)
+      : workerDoneCount
+
+  interface RawRingBucket {
+    id: string
+    label: string
+    goal: string
+    isOther: boolean
+    members: SwarmMember[]
+    totalCount: number
+    doneCount: number
+  }
+
+  const buckets: RawRingBucket[] = []
+
+  if (progress.threads.length > 0) {
+    const assignedNames = new Set<string>()
+    for (const thread of progress.threads) {
+      for (const m of thread.members) {
+        assignedNames.add(m.name)
+      }
+    }
+    const unassigned = workers.filter((w) => !assignedNames.has(w.name))
+
+    const needsOther = unassigned.length > 0 || progress.threads.length > 6
+    const maxDirectThreads = needsOther ? Math.min(5, progress.threads.length) : progress.threads.length
+
+    for (let i = 0; i < maxDirectThreads; i += 1) {
+      const t = progress.threads[i]
+      buckets.push({
+        id: `thread:${i + 1}:${t.id || i + 1}`,
+        label: t.title || t.id || `Thread ${i + 1}`,
+        goal: t.goal,
+        isOther: false,
+        members: [...t.members],
+        totalCount: t.totalCount,
+        doneCount: t.doneCount
+      })
+    }
+
+    if (needsOther) {
+      const otherMembersMap = new Map<string, SwarmMember>()
+      let overflowTotal = 0
+      let overflowDone = 0
+      for (let i = maxDirectThreads; i < progress.threads.length; i += 1) {
+        const t = progress.threads[i]
+        overflowTotal += t.totalCount
+        overflowDone += t.doneCount
+        for (const m of t.members) {
+          otherMembersMap.set(m.name, m)
+        }
+      }
+      for (const u of unassigned) {
+        if (!otherMembersMap.has(u.name)) {
+          otherMembersMap.set(u.name, u)
+          overflowTotal += 1
+          if (isMemberDone(u)) {
+            overflowDone += 1
+          }
+        }
+      }
+      const otherList = [...otherMembersMap.values()]
+      buckets.push({
+        id: 'other',
+        label: 'Other',
+        goal: '',
+        isOther: true,
+        members: otherList,
+        totalCount: Math.max(overflowTotal, otherList.length),
+        doneCount: Math.max(overflowDone, otherList.filter((m) => isMemberDone(m)).length)
+      })
+    }
+  } else if (workers.length > 0) {
+    buckets.push({
+      id: 'team',
+      label: 'Team',
+      goal: '',
+      isOther: false,
+      members: [...workers],
+      totalCount: Math.max(planTaskKeys.length, workers.length),
+      doneCount: workerDoneCount
+    })
+  }
+
+  // Flat-top honeycomb neighbor angles: top, top-right, bottom-right, bottom, bottom-left, top-left
+  const RING_ANGLES = [
+    -Math.PI / 2,
+    -Math.PI / 6,
+    Math.PI / 6,
+    Math.PI / 2,
+    (5 * Math.PI) / 6,
+    (-5 * Math.PI) / 6
+  ]
+
+  const centerMembers: HiveMemberItem[] = coordinatorMember
+    ? [toHiveMemberItem(coordinatorMember, true)]
+    : [
+        {
+          name: 'coordinator',
+          role: 'coordinator',
+          phase: 'unknown',
+          retired: false,
+          isCoordinator: true
+        }
+      ]
+
+  const centerCell: HiveHexCell = {
+    id: 'coordinator',
+    label: 'Coordinator',
+    goal: plan?.goalTitle ?? '',
+    isCenter: true,
+    isOther: false,
+    cx,
+    cy,
+    radius: hexRadius,
+    status:
+      totalTasksCount > 0 && totalTasksDone >= totalTasksCount
+        ? 'done'
+        : workers.some((w) => isMemberWorking(w))
+          ? 'active'
+          : workers.some((w) => !isMemberDone(w) && w.phase === 'waiting')
+            ? 'waiting'
+            : 'idle',
+    doneCount: totalTasksDone,
+    totalCount: totalTasksCount,
+    members: centerMembers,
+    allMemberNames: centerMembers.map((m) => m.name),
+    overflowCount: 0,
+    isMessageSource: false,
+    isMessageTarget: false
+  }
+
+  const ringCells: HiveHexCell[] = buckets.slice(0, 6).map((bucket, idx) => {
+    const angle = RING_ANGLES[idx]
+    const hx = Math.round((cx + Math.cos(angle) * ringDist) * 10) / 10
+    const hy = Math.round((cy + Math.sin(angle) * ringDist) * 10) / 10
+
+    const sortedItems = sortHiveMembers(bucket.members.map((m) => toHiveMemberItem(m, false)))
+    const visibleItems = sortedItems.slice(0, MAX_HEX_MEMBERS)
+    const overflowCount = Math.max(0, sortedItems.length - MAX_HEX_MEMBERS)
+
+    const hasWorking = sortedItems.some((m) => m.phase === 'working')
+    const hasWaiting = sortedItems.some((m) => m.phase === 'waiting')
+    let status: HiveHexCell['status'] = 'idle'
+    if (bucket.totalCount > 0 && bucket.doneCount >= bucket.totalCount && !hasWorking) {
+      status = 'done'
+    } else if (hasWorking) {
+      status = 'active'
+    } else if (hasWaiting) {
+      status = 'waiting'
+    }
+
+    return {
+      id: bucket.id,
+      label: bucket.label,
+      goal: bucket.goal,
+      isCenter: false,
+      isOther: bucket.isOther,
+      cx: hx,
+      cy: hy,
+      radius: hexRadius,
+      status,
+      doneCount: bucket.doneCount,
+      totalCount: bucket.totalCount,
+      members: visibleItems,
+      allMemberNames: sortedItems.map((m) => m.name),
+      overflowCount,
+      isMessageSource: false,
+      isMessageTarget: false
+    }
+  })
+
+  // Map agent name (lowercase) -> cell
+  const cellById = new Map<string, HiveHexCell>()
+  const agentToCell = new Map<string, HiveHexCell>()
+  cellById.set(centerCell.id, centerCell)
+  agentToCell.set('coordinator', centerCell)
+  for (const name of centerCell.allMemberNames) {
+    agentToCell.set(name.toLowerCase(), centerCell)
+  }
+  for (const cell of ringCells) {
+    cellById.set(cell.id, cell)
+    for (const name of cell.allMemberNames) {
+      agentToCell.set(name.toLowerCase(), cell)
+    }
+  }
+
+  const edges: HiveEdge[] = []
+  const edgeKeys = new Set<string>()
+  const addEdge = (fromCellId: string, toCellId: string, kind: 'message' | 'waiting', seq: number | null): void => {
+    if (fromCellId === toCellId) return
+    const key = `${kind}:${fromCellId}->${toCellId}`
+    if (edgeKeys.has(key)) return
+    edgeKeys.add(key)
+    edges.push({ fromCellId, toCellId, kind, seq })
+  }
+
+  if (latestMessage) {
+    const senderCell = agentToCell.get(latestMessage.agent.toLowerCase()) ?? null
+    if (senderCell) {
+      senderCell.isMessageSource = true
+      let addedDirect = false
+      for (const rawTarget of latestMessage.mentions) {
+        const target = rawTarget.trim()
+        if (!target || BROADCAST_TARGETS.has(target.toLowerCase())) continue
+        const targetCell = agentToCell.get(target.toLowerCase())
+        if (targetCell && targetCell.id !== senderCell.id) {
+          targetCell.isMessageTarget = true
+          addEdge(senderCell.id, targetCell.id, 'message', latestMessage.seq)
+          addedDirect = true
+        }
+      }
+      if (!addedDirect && !senderCell.isCenter) {
+        centerCell.isMessageTarget = true
+        addEdge(senderCell.id, centerCell.id, 'message', latestMessage.seq)
+      }
+    }
+  }
+
+  // Subtle waiting edges for cells with standing-by members (when not already connected by a message edge)
+  for (const cell of ringCells) {
+    const hasWaiting = cell.members.some((m) => m.phase === 'waiting')
+    if (!hasWaiting) continue
+    const alreadyConnected =
+      edgeKeys.has(`message:${cell.id}->${centerCell.id}`) ||
+      edgeKeys.has(`message:${centerCell.id}->${cell.id}`)
+    if (!alreadyConnected) {
+      addEdge(cell.id, centerCell.id, 'waiting', null)
+    }
+  }
+
+  return {
+    width,
+    height,
+    hexRadius,
+    center: centerCell,
+    ring: ringCells,
+    edges,
+    totalTasksDone,
+    totalTasksCount,
     minSeq,
     maxSeq: totalMaxSeq,
     activeMaxSeq,

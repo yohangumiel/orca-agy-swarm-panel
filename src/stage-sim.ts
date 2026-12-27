@@ -845,7 +845,7 @@ export class StageSimulation {
     }
   }
 
-  /** Returns true when no actor is moving, visiting, speaking, or pulsing as active. */
+  /** Returns true when no actor is moving, visiting, speaking, or running a transient emote. */
   isIdle(): boolean {
     if (this.activeLink !== null) {
       return false
@@ -855,9 +855,7 @@ export class StageSimulation {
         actor.isMoving ||
         actor.visitingTarget !== null ||
         actor.bubble !== null ||
-        actor.emoteTimerMs > 0 ||
-        actor.phase === 'working' ||
-        actor.phase === 'running'
+        actor.emoteTimerMs > 0
       ) {
         return false
       }

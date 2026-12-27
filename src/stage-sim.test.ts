@@ -1,12 +1,4 @@
-import {
-  afterEach,
-  assert,
-  beforeEach,
-  describe,
-  mockHost,
-  mountWorker,
-  test
-} from 'orca/testing'
+import { assert, describe, test } from 'orca/testing'
 import type { BoardMessage, SwarmDetail, SwarmMember } from './protocol'
 import {
   computeStageLayout,
@@ -16,7 +8,6 @@ import {
   StageSimulation,
   summarizeBubbleText
 } from './stage-sim'
-import * as worker from './worker'
 
 function makeMember(
   name: string,
@@ -138,7 +129,7 @@ describe('stage-sim: summarizeBubbleText & palettes', () => {
   })
 })
 
-describe('stage-sim: StageSimulation physics, speech bubbles & hit-testing', () => {
+describe('stage-sim: StageSimulation physics, speech bubbles, idle & hit-testing', () => {
   test('walks sender to @mention target, displays bubble, stays ~2.4s, then returns to desk', () => {
     const sim = new StageSimulation(640, 420)
     const swarm = makeSwarm([
@@ -172,23 +163,18 @@ describe('stage-sim: StageSimulation physics, speech bubbles & hit-testing', () 
     assert.equal(coder.visitingTarget, 'reviewer')
     assert.equal(coder.emote, 'check')
 
-    // Target destination should be close to reviewer (~32px standoff)
     const destToReviewer = Math.hypot(coder.targetX - reviewer.x, coder.targetY - reviewer.y)
     assert.ok(destToReviewer <= 40, `expected target near reviewer, got ${destToReviewer}`)
 
-    // Mid-walk check: walkCycle advances and position moves toward reviewer
     sim.step(300)
     assert.ok(coder.walkCycle > 0, 'walkCycle should advance while moving')
 
-    // Advance enough time to reach reviewer (up to 4s)
     sim.step(4000)
     const arrivedDistToReviewer = Math.hypot(coder.x - reviewer.x, coder.y - reviewer.y)
     assert.ok(arrivedDistToReviewer <= 45, `expected coder near reviewer after walking, got ${arrivedDistToReviewer}`)
 
-    // Bubble expires after STAGE_BUBBLE_TTL_MS total elapsed
     assert.equal(coder.bubble, null, 'bubble should expire once TTL elapses')
 
-    // Wait out visit duration + walk back to desk
     sim.step(STAGE_VISIT_DURATION_MS + 5000)
     assert.equal(coder.visitingTarget, null)
     assert.ok(
@@ -225,7 +211,6 @@ describe('stage-sim: StageSimulation physics, speech bubbles & hit-testing', () 
       Math.hypot(workerA.targetX - layout.boardX, workerA.targetY - (layout.boardY + layout.boardH / 2 + 24)) <= 25
     )
 
-    // Move halfway, then syncSwarm with a new member -> worker-a keeps its live position
     sim.step(400)
     const midX = workerA.x
     const midY = workerA.y
@@ -246,9 +231,50 @@ describe('stage-sim: StageSimulation physics, speech bubbles & hit-testing', () 
     assert.equal(workerB.y, workerB.homeY)
     assert.equal(workerB.emote, 'zzz')
 
-    // Bubble expires strictly after STAGE_BUBBLE_TTL_MS
     sim.step(STAGE_BUBBLE_TTL_MS)
     assert.equal(workerAAfter.bubble, null)
+  })
+
+  test('isIdle() stays false during movement/bubbles/working phase and returns true once settled', () => {
+    const sim = new StageSimulation(640, 420)
+    sim.syncSwarm(
+      makeSwarm([
+        makeMember('coordinator', { role: 'coordinator', phase: 'waiting' }),
+        makeMember('worker-a', { phase: 'stopped', killed: true })
+      ])
+    )
+
+    assert.equal(sim.isIdle(), true, 'waiting + stopped actors at desks with no bubble should be idle')
+
+    sim.triggerMessage({
+      seq: 1,
+      agent: 'worker-a',
+      text: 'Reporting completion @coordinator',
+      time: '2026-12-27 04:32:00',
+      kind: 'done',
+      mentions: ['coordinator'],
+      seqRefs: [],
+      truncated: false
+    })
+    assert.equal(sim.isIdle(), false, 'active movement, bubble, and link must keep simulation awake')
+
+    sim.step(STAGE_VISIT_DURATION_MS + STAGE_BUBBLE_TTL_MS + 6000)
+    assert.equal(sim.isIdle(), true, 'simulation should become idle once actor returns home and timers expire')
+
+    // Resetting positions while moving immediately restores idle state for non-working actors
+    sim.triggerMessage({
+      seq: 2,
+      agent: 'worker-a',
+      text: 'Another ping @coordinator',
+      time: '2026-12-27 04:33:00',
+      kind: 'message',
+      mentions: ['coordinator'],
+      seqRefs: [],
+      truncated: false
+    })
+    assert.equal(sim.isIdle(), false)
+    sim.resetPositionsToDesks()
+    assert.equal(sim.isIdle(), true)
   })
 
   test('hitTestActor finds closest actor inside radius and returns null outside', () => {
@@ -267,69 +293,5 @@ describe('stage-sim: StageSimulation physics, speech bubbles & hit-testing', () 
 
     const miss = sim.hitTestActor(5, 5, 10)
     assert.equal(miss, null)
-  })
-})
-
-describe('worker: swarm.openStage request and agySwarm.openStage command', () => {
-  beforeEach(() => {
-    worker.resetWorkerRuntimeForTest()
-  })
-
-  afterEach(() => {
-    worker.deactivate()
-    worker.resetWorkerRuntimeForTest()
-  })
-
-  test('opens the optional stage panel via CLI for both panel request and command', async () => {
-    const cliCalls: { cmd: string; args: readonly string[] }[] = []
-    worker.configureWorkerRuntimeForTest({
-      brainRoots: [],
-      modulePath: '/Users/dev/.config/orca/plugins/local.agy-swarm-panel/src/worker.ts',
-      disablePolling: true,
-      disableWatchers: true,
-      cliRunner: async (cmd, args) => {
-        cliCalls.push({ cmd, args })
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
-    })
-
-    const host = mockHost({
-      results: {
-        'workspace.readContext': {
-          workspaceId: 'ws-1',
-          branch: 'main',
-          displayName: 'Repo',
-          terminals: []
-        },
-        'workspace.list': { workspaces: [], truncated: false },
-        'agents.list': { agents: [] },
-        'agent.listSessions': { sessions: [], truncated: false },
-        'statusBar.update': { ok: true }
-      }
-    })
-
-    const w = await mountWorker(worker, { host })
-
-    const reqRes = await w.request('swarm.openStage')
-    assert.deepEqual(reqRes, { opened: true, pluginKey: 'local.agy-swarm-panel' })
-
-    const cmdRes = await w.command('agySwarm.openStage')
-    assert.deepEqual(cmdRes, { opened: true, pluginKey: 'local.agy-swarm-panel' })
-
-    assert.equal(cliCalls.length, 2)
-    assert.deepEqual(cliCalls[0]?.args, [
-      'plugin',
-      'open',
-      'local.agy-swarm-panel',
-      '--panel',
-      'stage'
-    ])
-    assert.deepEqual(cliCalls[1]?.args, [
-      'plugin',
-      'open',
-      'local.agy-swarm-panel',
-      '--panel',
-      'stage'
-    ])
   })
 })

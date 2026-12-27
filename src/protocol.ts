@@ -163,9 +163,6 @@ declare module 'orca' {
       input: { swarmId: string; path: string }
       output: ScreenshotDataResponse
     }
-    'swarm.openStage': {
-      output: { opened: boolean; pluginKey: string; error?: string }
-    }
   }
 
   interface PluginPanelEvents {

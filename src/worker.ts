@@ -629,8 +629,7 @@ async function updateStatusBar(
 }
 
 async function openSwarmPanelViaCli(
-  rt: WorkerRuntime,
-  panelId: 'swarm' | 'stage' = 'swarm'
+  rt: WorkerRuntime
 ): Promise<{ opened: boolean; pluginKey: string; error?: string }> {
   const orcaCli = resolveOrcaCliCommand()
   const runner = runtimeOverrides.cliRunner ?? defaultCliRunner
@@ -652,7 +651,7 @@ async function openSwarmPanelViaCli(
   }
 
   try {
-    const res = await runner(orcaCli, ['plugin', 'open', validatedKey, '--panel', panelId])
+    const res = await runner(orcaCli, ['plugin', 'open', validatedKey, '--panel', 'swarm'])
     if (res.exitCode !== 0) {
       const errMsg = res.stderr.trim() || `exit code ${res.exitCode}`
       rt.orca.log(`Auto/command open panel failed (${validatedKey}): ${errMsg}`)
@@ -1473,22 +1472,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   )
 
-  rt.disposables.push(
-    orca.panels.handle('swarm.openStage', async () => {
-      return openSwarmPanelViaCli(rt, 'stage')
-    })
-  )
-
   // Commands
   rt.disposables.push(
     orca.commands.register('agySwarm.openPanel', async () => {
-      return openSwarmPanelViaCli(rt, 'swarm')
-    })
-  )
-
-  rt.disposables.push(
-    orca.commands.register('agySwarm.openStage', async () => {
-      return openSwarmPanelViaCli(rt, 'stage')
+      return openSwarmPanelViaCli(rt)
     })
   )
 

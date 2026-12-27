@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Live Google Antigravity (AgY) Swarm monitor in Orca's right sidebar with Overview, Members, Live Transcript, and Board.",
   "author": {
     "name": "437204933",
@@ -49,13 +49,6 @@
         },
         "entry": "src/panel.ts",
         "ui": "html"
-      },
-      {
-        "id": "stage",
-        "title": "Swarm Stage",
-        "icon": "bot",
-        "entry": "src/stage.ts",
-        "ui": "html"
       }
     ],
     "statusBarItems": [
@@ -71,11 +64,6 @@
       {
         "id": "agySwarm.openPanel",
         "title": "AgY Swarm: Open Panel",
-        "when": "global"
-      },
-      {
-        "id": "agySwarm.openStage",
-        "title": "AgY Swarm: Open Stage (Live Room)",
         "when": "global"
       },
       {

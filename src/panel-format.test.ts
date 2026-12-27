@@ -8,6 +8,7 @@ import type {
 } from './protocol'
 import {
   buildHandoffGraph,
+  buildHiveLayout,
   computePhaseProgress,
   decodeWorkspaceBasename,
   escapeHtml,
@@ -20,11 +21,17 @@ import {
   formatTokenCount,
   formatTranscriptPlainText,
   formatWaitSince,
+  getFlatTopHexPoints,
   isLongBoardMessage,
   renderBoardMarkdownHtml,
   renderBoardTextHtml,
   tokenizeBoardText
 } from './panel-format'
+import {
+  pickBeePalette,
+  renderBeeAvatarSvg,
+  renderBeeSvgGroup
+} from './bee-sprites'
 
 function makeMember(overrides: Partial<SwarmMember> = {}): SwarmMember {
   return {
@@ -602,5 +609,118 @@ describe('filterSwarmHistory', () => {
       ['extra-job-7']
     )
     assert.deepEqual(filterSwarmHistory(history, 'nonexistent-xyz'), [])
+  })
+})
+
+describe('buildHiveLayout', () => {
+  test('builds center Coordinator hex and surrounding thread hexes + Other for unassigned workers', () => {
+    const plan: SwarmPlan = {
+      goalTitle: 'Ship v0.4.0 Redesign',
+      goalLine: 'Clean unified panel',
+      tasks: {
+        'rev-html': 'Audit HTML',
+        'rev-dados': 'Audit data',
+        'qa-bot': 'Run tests'
+      },
+      threads: [
+        { id: 'audit', title: 'Audit', goal: 'Check HTML & data', tasks: ['rev-html', 'rev-dados'] }
+      ]
+    }
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'waiting' }),
+      makeMember({ name: 'rev-html', phase: 'stopped', killed: true }),
+      makeMember({ name: 'rev-dados', phase: 'stopped', killed: true }),
+      makeMember({ name: 'qa-bot', phase: 'working' })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', mentions: ['rev-html'] }),
+      makeMessage({ seq: 2, agent: 'qa-bot', kind: 'message', mentions: ['coordinator'] })
+    ]
+
+    const hive = buildHiveLayout(plan, members, messages)
+    assert.equal(hive.center.id, 'coordinator')
+    assert.equal(hive.center.isCenter, true)
+    assert.equal(hive.ring.length, 2)
+
+    const auditHex = hive.ring.find((c) => c.id === 'thread:1:audit')
+    const otherHex = hive.ring.find((c) => c.id === 'other')
+    assert.ok(auditHex)
+    assert.ok(otherHex)
+    assert.equal(auditHex.status, 'done')
+    assert.equal(auditHex.doneCount, 2)
+    assert.equal(auditHex.totalCount, 2)
+    assert.equal(otherHex.label, 'Other')
+    assert.equal(otherHex.isOther, true)
+    assert.equal(otherHex.members.length, 1)
+    assert.equal(otherHex.members[0].name, 'qa-bot')
+    assert.equal(otherHex.isMessageSource, true)
+    assert.equal(hive.center.isMessageTarget, true)
+    assert.equal(
+      hive.edges.some((e) => e.fromCellId === 'other' && e.toCellId === 'coordinator' && e.kind === 'message'),
+      true
+    )
+
+    // Replay cutoff at seq 1 highlights coordinator -> audit instead of other -> coordinator
+    const step1 = buildHiveLayout(plan, members, messages, 1)
+    assert.equal(step1.activeMaxSeq, 1)
+    assert.equal(step1.center.isMessageSource, true)
+    assert.equal(step1.ring.find((c) => c.id === 'thread:1:audit')?.isMessageTarget, true)
+    assert.equal(step1.ring.find((c) => c.id === 'other')?.isMessageSource, false)
+
+    // Hexagon polygon helper emits 6 coordinate pairs
+    const pts = getFlatTopHexPoints(190, 165, 52).split(' ')
+    assert.equal(pts.length, 6)
+  })
+
+  test('groups workers into a single Team hex when plan has no threads and caps visible bees at 6 with overflowCount', () => {
+    const workers = Array.from({ length: 8 }, (_, idx) =>
+      makeMember({ name: `worker-${idx + 1}`, phase: idx === 0 ? 'working' : 'waiting' })
+    )
+    const hive = buildHiveLayout(null, [makeMember({ name: 'coordinator', role: 'coordinator' }), ...workers], [])
+
+    assert.equal(hive.ring.length, 1)
+    assert.equal(hive.ring[0].id, 'team')
+    assert.equal(hive.ring[0].label, 'Team')
+    assert.equal(hive.ring[0].members.length, 6)
+    assert.equal(hive.ring[0].overflowCount, 2)
+    assert.equal(hive.ring[0].allMemberNames.length, 8)
+    // Working member is prioritized first so active bees stay visible
+    assert.equal(hive.ring[0].members[0].name, 'worker-1')
+  })
+})
+
+describe('bee-sprites: renderBeeAvatarSvg & palettes', () => {
+  test('renders golden crowned queen bee for coordinator, deterministic vibrant worker bees, and gray retired bees', () => {
+    const coordSvg = renderBeeAvatarSvg('coordinator', 'coordinator', { size: 36 })
+    assert.equal(coordSvg.includes('shape-rendering="crispEdges"'), true)
+    assert.equal(coordSvg.includes('width="36" height="36"'), true)
+    assert.equal(coordSvg.includes('#f59e0b'), true) // golden body
+    assert.equal(coordSvg.includes('#facc15'), true) // 3-prong crown
+
+    const workerA1 = pickBeePalette('rev-html', 'worker')
+    const workerA2 = pickBeePalette('rev-html', 'worker')
+    assert.equal(workerA1.body, workerA2.body)
+    assert.equal(workerA1.crown, null)
+
+    const workerSvg = renderBeeAvatarSvg('rev-html', 'worker', { size: 24, activeDot: true })
+    assert.equal(workerSvg.includes(workerA1.body), true)
+    assert.equal(workerSvg.includes('#22c55e'), true) // active green dot
+
+    const retiredSvg = renderBeeAvatarSvg('rev-html', 'worker', { size: 24, retired: true })
+    assert.equal(retiredSvg.includes('#6b7280'), true)
+    assert.equal(retiredSvg.includes('#374151'), true)
+    assert.equal(retiredSvg.includes('opacity="0.72"'), true)
+
+    const groupSvg = renderBeeSvgGroup('coordinator', 'coordinator', 100, 100, 24)
+    assert.equal(groupSvg.startsWith('<g '), true)
+    assert.equal(groupSvg.includes('#facc15'), true)
+  })
+
+  test('strictly escapes XSS payloads in avatar aria-label', () => {
+    const xssName = '"><script>alert(1)</script><svg onload=x>'
+    const svg = renderBeeAvatarSvg(xssName, 'worker', { size: 20 })
+    assert.equal(svg.includes('<script>'), false)
+    assert.equal(svg.includes('onload=x>'), false)
+    assert.equal(svg.includes('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'), true)
   })
 })
