@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Live Google Antigravity (AgY) Swarm monitor in Orca's right sidebar with Overview, Members, Live Transcript, and Board.",
   "author": {
     "name": "437204933",

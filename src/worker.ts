@@ -17,7 +17,6 @@ import {
   resolveOrcaUserDataPath,
   type BrainRootConfig,
   type DiscoveredSwarmRecord,
-  type FocusedWorkspaceInfo,
   type RecentAgentStatusEvent
 } from './discovery'
 import {
@@ -309,14 +308,9 @@ function pruneRecentAgentEvents(rt: WorkerRuntime, nowMs: number): void {
 }
 
 function pickActiveSwarmForWorkspace(
-  swarms: readonly DiscoveredSwarmRecord[],
-  workspace: FocusedWorkspaceInfo
+  swarms: readonly DiscoveredSwarmRecord[]
 ): DiscoveredSwarmRecord | null {
-  const hasWorkspaceFilter = workspace.workspaceId !== null || workspace.canonicalPath !== null
-  if (hasWorkspaceFilter) {
-    return swarms.find((item) => item.summary.isActive && item.summary.matchesWorkspace) ?? null
-  }
-  return swarms.find((item) => item.summary.isActive) ?? null
+  return swarms.find((item) => item.summary.isActive && item.summary.matchesWorkspace) ?? null
 }
 
 function computeStatusBarPayload(
@@ -632,7 +626,7 @@ async function performRefresh(
 
   rt.lastDiscoveredSwarms = discovery.swarms
 
-  const activeSwarmRecord = pickActiveSwarmForWorkspace(discovery.swarms, workspace)
+  const activeSwarmRecord = pickActiveSwarmForWorkspace(discovery.swarms)
   const activeSwarmId = activeSwarmRecord ? activeSwarmRecord.summary.swarmId : null
 
   let selectedRecord: DiscoveredSwarmRecord | null = null

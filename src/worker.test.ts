@@ -1371,4 +1371,188 @@ describe('worker: integration with mountWorker & mockHost', () => {
       `expected compacted extreme snapshot < ${MAX_SNAPSHOT_BYTES}, got ${compactedBytes}`
     )
   })
+
+  test('does not leak another project swarm when no workspace is focused, and prioritizes latest active chat session in same workspace', async () => {
+    const tmpRoot = await createTempDir('agy-worker-per-chat-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Shared Project')
+    const otherProjectDir = path.join(tmpRoot, 'Other Project')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(otherProjectDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 19, 0, 0)
+
+    // Chat A: newer mtime on disk in Shared Project
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-chat-a',
+      title: 'Chat A Swarm',
+      mtimeMs: nowMs - 1000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-chat-a',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        'worker-a': {
+          conversation_id: 'conv-chat-a-w1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+
+    // Chat B: slightly older mtime on disk in Shared Project
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-chat-b',
+      title: 'Chat B Swarm',
+      mtimeMs: nowMs - 5000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-chat-b',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        'worker-b': {
+          conversation_id: 'conv-chat-b-w1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+
+    // Other Project: live swarm belonging to another workspace
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-other-project',
+      title: 'Other Project Swarm',
+      mtimeMs: nowMs - 500,
+      members: {
+        worker1: {
+          conversation_id: 'conv-other-1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: otherProjectDir,
+          killed: false
+        }
+      }
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': null,
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-shared',
+              kind: 'folder',
+              name: 'Shared Project',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'swarm-other-project',
+              agent: 'antigravity',
+              title: 'Other Project Swarm',
+              workspaceId: 'ws-other',
+              hostId: 'local',
+              branch: 'main',
+              createdAt: nowMs - 2000,
+              updatedAt: nowMs - 500,
+              messageCount: 1,
+              totalTokens: 10,
+              running: true
+            }
+          ],
+          truncated: false
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // 1. With no focused workspace (Home/floating chat), must NOT auto-select another project's swarm.
+    const unscopedSnap = await w.request('swarm.getState')
+    assert.equal(unscopedSnap.activeSwarmId, null)
+    assert.equal(unscopedSnap.activeSwarm, null)
+    assert.ok(
+      unscopedSnap.recentSwarms.some((s) => s.swarmId === 'swarm-other-project' && s.isActive && !s.matchesWorkspace),
+      'cross-workspace live swarm should remain visible in recentSwarms with matchesWorkspace=false'
+    )
+
+    // 2. Focus Shared Project: defaults to Chat A (newer mtime on disk).
+    await w.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-shared',
+        branch: 'main',
+        displayName: 'Shared Project',
+        terminals: []
+      }
+    })
+    const snapA = await w.request('swarm.getState')
+    assert.equal(snapA.activeSwarmId, 'swarm-chat-a')
+    assert.equal(snapA.recentSwarms.filter((s) => s.matchesWorkspace).length, 2)
+
+    // 3. Chat B emits agent.status.changed -> Auto switches to Chat B.
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-shared',
+      paneKey: 'pane-b',
+      state: 'working',
+      receivedAt: nowMs - 200,
+      sessionId: 'swarm-chat-b'
+    })
+    const snapB = await w.request('swarm.getState')
+    assert.equal(snapB.activeSwarmId, 'swarm-chat-b')
+
+    // 4. Later Chat A emits a newer agent.status.changed -> Auto switches back to Chat A.
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-shared',
+      paneKey: 'pane-a',
+      state: 'working',
+      receivedAt: nowMs - 50,
+      sessionId: 'swarm-chat-a'
+    })
+    const snapA2 = await w.request('swarm.getState')
+    assert.equal(snapA2.activeSwarmId, 'swarm-chat-a')
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+  })
 })

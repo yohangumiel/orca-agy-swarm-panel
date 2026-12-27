@@ -48,6 +48,7 @@ interface PanelUiState {
   lastRenderedSwarmId: string | null
   lastRenderedBoardTailSeq: number
   lastSelectorSignature: string
+  lastChatPillsSignature: string
   lastChipsSignature: string
   transcripts: Map<string, TranscriptCacheEntry>
 }
@@ -57,8 +58,10 @@ interface PanelDomRefs {
   header: HTMLElement
   statusPill: HTMLElement
   sourceBadge: HTMLElement
+  scopeBadge: HTMLElement
   titleEl: HTMLElement
   refreshBtn: HTMLButtonElement
+  chatPillsRow: HTMLElement
   selectorRow: HTMLElement
   swarmSelect: HTMLSelectElement
   returnLiveBtn: HTMLButtonElement
@@ -226,6 +229,92 @@ button {
   background: var(--orca-muted, rgba(128, 128, 128, 0.16));
   color: var(--orca-muted-foreground, #9ca3af);
   border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.2));
+}
+
+.scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--agy-warn-bg);
+  color: var(--agy-warn-fg);
+  border: 1px solid var(--agy-warn-border);
+}
+
+.chat-pills-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  padding: 1px 0 2px;
+  min-width: 0;
+  scrollbar-width: thin;
+}
+
+.chat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  max-width: 190px;
+  border-radius: 999px;
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.25));
+  background: var(--orca-card, rgba(128, 128, 128, 0.08));
+  color: var(--orca-muted-foreground, #9ca3af);
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.chat-pill:hover {
+  border-color: var(--orca-primary, #3b82f6);
+  color: var(--orca-foreground);
+}
+
+.chat-pill.is-active {
+  background: var(--agy-info-bg);
+  color: var(--agy-info-fg);
+  border-color: var(--agy-info-border);
+  font-weight: 600;
+}
+
+.chat-pill-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-pill-count {
+  font-size: 10px;
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.cross-ws-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--orca-radius, 6px);
+  background: var(--agy-info-bg);
+  border: 1px solid var(--agy-info-border);
+}
+
+.cross-ws-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--agy-info-fg);
 }
 
 .header-title {
@@ -1148,9 +1237,11 @@ function buildShellDom(): PanelDomRefs {
       <div class="header-top">
         <span class="status-pill" data-ref="statusPill"><span class="dot"></span><span data-ref="statusText">Loading</span></span>
         <span class="source-badge is-hidden" data-ref="sourceBadge"></span>
+        <span class="scope-badge is-hidden" data-ref="scopeBadge" title="This Swarm belongs to another workspace">Other WS</span>
         <div class="header-title" data-ref="titleEl">AgY Swarm</div>
         <button type="button" class="icon-btn" data-ref="refreshBtn" title="Refresh Swarm state" aria-label="Refresh">${SVG_REFRESH}</button>
       </div>
+      <div class="chat-pills-row is-hidden" data-ref="chatPillsRow" role="group" aria-label="Workspace chat Swarms"></div>
       <div class="selector-row is-hidden" data-ref="selectorRow">
         <select class="swarm-select" data-ref="swarmSelect" aria-label="Select Swarm"></select>
         <button type="button" class="pill-btn is-hidden" data-ref="returnLiveBtn" title="Return to active workspace Swarm">Auto</button>
@@ -1231,8 +1322,10 @@ function buildShellDom(): PanelDomRefs {
     header: requireEl('.panel-header'),
     statusPill: requireEl('[data-ref="statusPill"]'),
     sourceBadge: requireEl('[data-ref="sourceBadge"]'),
+    scopeBadge: requireEl('[data-ref="scopeBadge"]'),
     titleEl: requireEl('[data-ref="titleEl"]'),
     refreshBtn: requireBtn('[data-ref="refreshBtn"]'),
+    chatPillsRow: requireEl('[data-ref="chatPillsRow"]'),
     selectorRow: requireEl('[data-ref="selectorRow"]'),
     swarmSelect: requireSelect('[data-ref="swarmSelect"]'),
     returnLiveBtn: requireBtn('[data-ref="returnLiveBtn"]'),
@@ -1273,6 +1366,7 @@ function initPanel(): void {
     lastRenderedSwarmId: null,
     lastRenderedBoardTailSeq: 0,
     lastSelectorSignature: '',
+    lastChatPillsSignature: '',
     lastChipsSignature: '',
     transcripts: new Map()
   }
@@ -1511,6 +1605,20 @@ function initPanel(): void {
     void requestSelectSwarm(null)
   })
 
+  dom.chatPillsRow.addEventListener('click', (event) => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const btn = target.closest('[data-chat-pill]')
+    if (!(btn instanceof HTMLElement) || !btn.dataset.chatPill) return
+    const swarmId = btn.dataset.chatPill
+    const snap = state.snapshot
+    if (snap && snap.selectionMode === 'manual' && snap.activeSwarmId === swarmId) {
+      void requestSelectSwarm(null)
+    } else {
+      void requestSelectSwarm(swarmId)
+    }
+  })
+
   dom.tabOverviewBtn.addEventListener('click', () => setActiveTab('overview'))
   dom.tabMembersBtn.addEventListener('click', () => setActiveTab('members'))
   dom.tabBoardBtn.addEventListener('click', () => setActiveTab('board'))
@@ -1631,7 +1739,9 @@ function initPanel(): void {
       dom.statusPill.classList.remove('is-live')
       if (statusTextEl) statusTextEl.textContent = 'Loading'
       dom.sourceBadge.classList.add('is-hidden')
+      dom.scopeBadge.classList.add('is-hidden')
       dom.titleEl.textContent = 'AgY Swarm'
+      dom.chatPillsRow.classList.add('is-hidden')
       dom.selectorRow.classList.add('is-hidden')
       dom.tabsBar.classList.add('is-hidden')
       return
@@ -1641,7 +1751,9 @@ function initPanel(): void {
       dom.statusPill.classList.remove('is-live')
       if (statusTextEl) statusTextEl.textContent = 'Error'
       dom.sourceBadge.classList.add('is-hidden')
+      dom.scopeBadge.classList.add('is-hidden')
       dom.titleEl.textContent = 'AgY Swarm'
+      dom.chatPillsRow.classList.add('is-hidden')
       dom.selectorRow.classList.add('is-hidden')
       dom.tabsBar.classList.add('is-hidden')
       return
@@ -1656,6 +1768,7 @@ function initPanel(): void {
       if (statusTextEl) statusTextEl.textContent = active.isActive ? 'Live' : 'Historical'
       dom.sourceBadge.textContent = formatSourceBadge(active.source)
       dom.sourceBadge.classList.remove('is-hidden')
+      dom.scopeBadge.classList.toggle('is-hidden', active.matchesWorkspace)
       dom.titleEl.textContent = active.title || active.swarmId
       dom.titleEl.title = active.title || active.swarmId
 
@@ -1676,6 +1789,7 @@ function initPanel(): void {
       dom.statusPill.classList.remove('is-live')
       if (statusTextEl) statusTextEl.textContent = 'Idle'
       dom.sourceBadge.classList.add('is-hidden')
+      dom.scopeBadge.classList.add('is-hidden')
       dom.titleEl.textContent = snap.workspace.displayName
         ? `AgY Swarm · ${snap.workspace.displayName}`
         : 'AgY Swarm'
@@ -1684,9 +1798,81 @@ function initPanel(): void {
       dom.tabsBar.classList.add('is-hidden')
     }
 
+    renderChatPills(snap)
+
     if (showSelector) {
       syncSwarmSelector(snap)
     }
+  }
+
+  function renderChatPills(snap: SwarmPanelSnapshot): void {
+    const workspaceSwarms: SwarmSummaryItem[] = snap.recentSwarms.filter((item) => item.matchesWorkspace)
+    const active = snap.activeSwarm
+    if (
+      active &&
+      active.matchesWorkspace &&
+      !workspaceSwarms.some((item) => item.swarmId === active.swarmId)
+    ) {
+      workspaceSwarms.unshift({
+        swarmId: active.swarmId,
+        title: active.title,
+        source: active.source,
+        brainRoot: active.brainRoot,
+        createdAt: active.createdAt,
+        updatedAtMs: active.updatedAtMs,
+        isActive: active.isActive,
+        matchesWorkspace: active.matchesWorkspace,
+        activeWorkerCount: active.members.filter((m) => !m.killed && m.phase === 'working').length,
+        totalWorkerCount: active.members.length,
+        messageCount: active.totalMessageCount
+      })
+    }
+
+    const showPills =
+      workspaceSwarms.length >= 2 ||
+      (workspaceSwarms.length >= 1 && active !== null && !active.matchesWorkspace)
+
+    dom.chatPillsRow.classList.toggle('is-hidden', !showPills)
+    if (!showPills) {
+      state.lastChatPillsSignature = ''
+      dom.chatPillsRow.innerHTML = ''
+      return
+    }
+
+    const selectedId = active?.swarmId ?? snap.selectedSwarmId ?? ''
+    const signature = [
+      selectedId,
+      ...workspaceSwarms.map(
+        (item) =>
+          `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`
+      )
+    ].join('|')
+
+    if (signature === state.lastChatPillsSignature) {
+      return
+    }
+    state.lastChatPillsSignature = signature
+
+    dom.chatPillsRow.innerHTML = workspaceSwarms
+      .map((item) => {
+        const isSelected = item.swarmId === selectedId
+        const dotCls = item.isActive ? 'is-working' : 'is-done'
+        const title = item.title || item.swarmId
+        const count = item.isActive ? `${item.activeWorkerCount}/${item.totalWorkerCount}` : `${item.messageCount}`
+        return `
+          <button
+            type="button"
+            class="chat-pill ${isSelected ? 'is-active' : ''}"
+            data-chat-pill="${escapeHtml(item.swarmId)}"
+            title="${escapeHtml(title)} (${item.isActive ? 'Live' : 'Past'})"
+          >
+            <span class="phase-dot ${dotCls}"></span>
+            <span class="chat-pill-title">${escapeHtml(title)}</span>
+            <span class="chat-pill-count">${escapeHtml(count)}</span>
+          </button>
+        `
+      })
+      .join('')
   }
 
   function syncSwarmSelector(snap: SwarmPanelSnapshot): void {
@@ -1713,7 +1899,7 @@ function initPanel(): void {
     const signature = [
       selectedValue,
       snap.selectionMode,
-      ...items.map((item) => `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`)
+      ...items.map((item) => `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`)
     ].join('|')
 
     if (signature === state.lastSelectorSignature) {
@@ -1732,14 +1918,33 @@ function initPanel(): void {
       : 'Auto (No Active Swarm)'
     dom.swarmSelect.appendChild(autoOpt)
 
-    for (const item of items) {
+    const buildOption = (item: SwarmSummaryItem): HTMLOptionElement => {
       const opt = document.createElement('option')
       opt.value = item.swarmId
       const prefix = formatSourceBadge(item.source)
       const stateTag = item.isActive ? 'Live' : 'Past'
       const title = item.title || item.swarmId
       opt.textContent = `[${prefix} · ${stateTag}] ${title} (${item.activeWorkerCount}/${item.totalWorkerCount})`
-      dom.swarmSelect.appendChild(opt)
+      return opt
+    }
+
+    const wsItems = items.filter((item) => item.matchesWorkspace)
+    const otherItems = items.filter((item) => !item.matchesWorkspace)
+
+    if (wsItems.length > 0 && otherItems.length > 0) {
+      const wsGroup = document.createElement('optgroup')
+      wsGroup.label = 'This Workspace'
+      for (const item of wsItems) wsGroup.appendChild(buildOption(item))
+      dom.swarmSelect.appendChild(wsGroup)
+
+      const otherGroup = document.createElement('optgroup')
+      otherGroup.label = 'Other Workspaces'
+      for (const item of otherItems) otherGroup.appendChild(buildOption(item))
+      dom.swarmSelect.appendChild(otherGroup)
+    } else {
+      for (const item of items) {
+        dom.swarmSelect.appendChild(buildOption(item))
+      }
     }
 
     dom.swarmSelect.value = selectedValue
@@ -1766,57 +1971,97 @@ function initPanel(): void {
     dom.bannerHost.innerHTML = parts.join('')
   }
 
+  function renderRecentSwarmCard(item: SwarmSummaryItem): string {
+    const title = item.title || item.swarmId
+    const statusBadge = item.isActive
+      ? '<span class="badge is-success">Live</span>'
+      : '<span class="badge">Past</span>'
+    const wsBadge = item.matchesWorkspace
+      ? '<span class="badge is-info">Workspace</span>'
+      : ''
+    return `
+      <button type="button" class="recent-item" data-select-swarm="${escapeHtml(item.swarmId)}">
+        <div class="recent-row">
+          <span class="source-badge">${escapeHtml(formatSourceBadge(item.source))}</span>
+          <span class="recent-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+          ${statusBadge}
+        </div>
+        <div class="recent-meta">
+          <span>${item.activeWorkerCount}/${item.totalWorkerCount} active</span>
+          <span>·</span>
+          <span>${item.messageCount} msgs</span>
+          <span>·</span>
+          <span>${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
+          ${wsBadge}
+        </div>
+      </button>
+    `
+  }
+
   function renderEmpty(snap: SwarmPanelSnapshot): void {
     const wsName = snap.workspace.displayName
       ? ` in “${escapeHtml(snap.workspace.displayName)}”`
       : ''
 
-    const recentHtml = snap.recentSwarms.length > 0
-      ? `
-        <div>
-          <div class="section-heading"><span>Recent Swarms (${snap.recentSwarms.length})</span></div>
-          <div class="recent-list">
-            ${snap.recentSwarms
-              .map((item) => {
-                const title = item.title || item.swarmId
-                const statusBadge = item.isActive
-                  ? '<span class="badge is-success">Live</span>'
-                  : '<span class="badge">Past</span>'
-                const wsBadge = item.matchesWorkspace
-                  ? '<span class="badge is-info">Workspace</span>'
-                  : ''
-                return `
-                  <button type="button" class="recent-item" data-select-swarm="${escapeHtml(item.swarmId)}">
-                    <div class="recent-row">
-                      <span class="source-badge">${escapeHtml(formatSourceBadge(item.source))}</span>
-                      <span class="recent-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-                      ${statusBadge}
-                    </div>
-                    <div class="recent-meta">
-                      <span>${item.activeWorkerCount}/${item.totalWorkerCount} active</span>
-                      <span>·</span>
-                      <span>${item.messageCount} msgs</span>
-                      <span>·</span>
-                      <span>${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
-                      ${wsBadge}
-                    </div>
-                  </button>
-                `
-              })
-              .join('')}
+    const otherLive = snap.recentSwarms.filter((item) => item.isActive && !item.matchesWorkspace)
+    const workspacePast = snap.recentSwarms.filter((item) => !item.isActive && item.matchesWorkspace)
+    const otherPast = snap.recentSwarms.filter((item) => !item.isActive && !item.matchesWorkspace)
+
+    const crossWsHtml =
+      otherLive.length > 0
+        ? `
+          <div class="cross-ws-card">
+            <div class="cross-ws-head">
+              <span>${otherLive.length === 1 ? '1 live Swarm in another workspace' : `${otherLive.length} live Swarms in other workspaces`}</span>
+              <span class="badge is-success">Live</span>
+            </div>
+            <div class="recent-list">
+              ${otherLive.map((item) => renderRecentSwarmCard(item)).join('')}
+            </div>
           </div>
-        </div>
-      `
-      : '<div class="muted-note" style="text-align:center;">No historical AgY Swarms discovered yet.</div>'
+        `
+        : ''
+
+    const wsPastHtml =
+      workspacePast.length > 0
+        ? `
+          <div>
+            <div class="section-heading"><span>This Workspace (${workspacePast.length})</span></div>
+            <div class="recent-list">
+              ${workspacePast.map((item) => renderRecentSwarmCard(item)).join('')}
+            </div>
+          </div>
+        `
+        : ''
+
+    const otherPastHtml =
+      otherPast.length > 0
+        ? `
+          <div>
+            <div class="section-heading"><span>Other Workspaces (${otherPast.length})</span></div>
+            <div class="recent-list">
+              ${otherPast.map((item) => renderRecentSwarmCard(item)).join('')}
+            </div>
+          </div>
+        `
+        : ''
+
+    const hasAnyRecent = otherLive.length > 0 || workspacePast.length > 0 || otherPast.length > 0
+    const emptyRecentFallback = !hasAnyRecent
+      ? '<div class="muted-note" style="text-align:center;">No historical AgY Swarms discovered yet.</div>'
+      : ''
 
     dom.emptyView.innerHTML = `
       <div class="card state-card">
         <div class="state-icon">${SVG_SWARM}</div>
         <h2 class="state-title">No Active AgY Swarm</h2>
-        <p class="state-desc">No running AgY Swarm was matched${wsName}. Start one with <code>/swarm</code> or pick a recent Swarm below.</p>
+        <p class="state-desc">No running AgY Swarm was matched${wsName}. Start one with <code>/swarm</code> or pick a Swarm below.</p>
         <button type="button" class="pill-btn" data-action="refresh">Refresh</button>
       </div>
-      ${recentHtml}
+      ${crossWsHtml}
+      ${wsPastHtml}
+      ${otherPastHtml}
+      ${emptyRecentFallback}
     `
   }
 

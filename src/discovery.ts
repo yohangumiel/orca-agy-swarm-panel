@@ -45,6 +45,7 @@ export interface FocusedWorkspaceInfo {
 export interface SessionCorrelation {
   focusedSessionIds: Set<string>
   liveRunningSessionIds: Set<string>
+  lastEventAtBySession: Map<string, number>
   warnings: string[]
 }
 
@@ -52,6 +53,7 @@ export interface DiscoveredSwarmRecord {
   swarmDir: string
   swarmMetaDir: string
   viewDir: string
+  lastEventAtMs: number
   detail: SwarmDetail
   summary: SwarmSummaryItem
 }
@@ -314,6 +316,7 @@ export async function collectSessionCorrelation(
 ): Promise<SessionCorrelation> {
   const focusedSessionIds = new Set<string>()
   const liveRunningSessionIds = new Set<string>()
+  const lastEventAtBySession = new Map<string, number>()
   const warnings: string[] = []
 
   // 1. agents.list — pass { workspaceId } ONLY if host API minor >= 10.
@@ -341,9 +344,9 @@ export async function collectSessionCorrelation(
         const agentWorkspaceId =
           isRecord(agent) && typeof agent.workspaceId === 'string' ? agent.workspaceId.trim() : null
         const matchesFocusedAgent =
-          (canPassWorkspaceId && workspaceId !== null) ||
-          workspaceId === null ||
-          (agentWorkspaceId !== null && agentWorkspaceId === workspaceId)
+          workspaceId !== null
+            ? canPassWorkspaceId || (agentWorkspaceId !== null && agentWorkspaceId === workspaceId)
+            : agentWorkspaceId === null
         if (matchesFocusedAgent) {
           focusedSessionIds.add(sessionId)
         }
@@ -372,7 +375,7 @@ export async function collectSessionCorrelation(
           continue
         }
         const matchesFocused =
-          workspaceId === null ? true : session.workspaceId === workspaceId
+          workspaceId === null ? session.workspaceId === null : session.workspaceId === workspaceId
         if (matchesFocused) {
           focusedSessionIds.add(sessionId)
         }
@@ -399,10 +402,12 @@ export async function collectSessionCorrelation(
   }
   for (const [sid, evt] of latestBySession.entries()) {
     const matchesFocused =
-      workspaceId !== null &&
-      (evt.workspaceId === workspaceId || evt.workspaceListId === workspaceId)
+      workspaceId !== null
+        ? evt.workspaceId === workspaceId || evt.workspaceListId === workspaceId
+        : evt.workspaceId === null && !evt.workspaceListId
     if (matchesFocused) {
       focusedSessionIds.add(sid)
+      lastEventAtBySession.set(sid, evt.receivedAt)
     }
     if (evt.state === 'working' || evt.state === 'waiting' || evt.state === 'blocked') {
       liveRunningSessionIds.add(sid)
@@ -411,7 +416,7 @@ export async function collectSessionCorrelation(
     }
   }
 
-  return { focusedSessionIds, liveRunningSessionIds, warnings }
+  return { focusedSessionIds, liveRunningSessionIds, lastEventAtBySession, warnings }
 }
 
 async function readTextIfExists(filePath: string): Promise<{ text: string; mtimeMs: number } | null> {
@@ -519,12 +524,17 @@ async function parseSwarmCandidate(
 
   let matchedBySession = false
   let hasLiveSession = false
+  let lastEventAtMs = 0
   for (const id of candidateIds) {
     if (correlation.focusedSessionIds.has(id)) {
       matchedBySession = true
     }
     if (correlation.liveRunningSessionIds.has(id)) {
       hasLiveSession = true
+    }
+    const evtTime = correlation.lastEventAtBySession.get(id) ?? 0
+    if (evtTime > lastEventAtMs) {
+      lastEventAtMs = evtTime
     }
   }
 
@@ -586,6 +596,7 @@ async function parseSwarmCandidate(
     swarmDir,
     swarmMetaDir,
     viewDir,
+    lastEventAtMs,
     detail,
     summary
   }
@@ -666,6 +677,9 @@ export async function discoverSwarms(params: {
       (b.summary.matchesWorkspace ? 1 : 0)
     if (aScore !== bScore) {
       return bScore - aScore
+    }
+    if (a.lastEventAtMs !== b.lastEventAtMs) {
+      return b.lastEventAtMs - a.lastEventAtMs
     }
     if (a.summary.updatedAtMs !== b.summary.updatedAtMs) {
       return b.summary.updatedAtMs - a.summary.updatedAtMs
