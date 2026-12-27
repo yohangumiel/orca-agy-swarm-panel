@@ -1816,6 +1816,7 @@ function initStagePanel(): void {
     renderReplayControls(swarm)
     renderInspector(swarm)
     drawNow()
+    syncLoop()
   })
 
   dom.speedSelect.addEventListener('change', () => {
@@ -1840,6 +1841,7 @@ function initStagePanel(): void {
     renderReplayControls(swarm)
     renderInspector(swarm)
     drawNow()
+    syncLoop()
   })
 
   dom.liveBtn.addEventListener('click', () => {
@@ -1859,6 +1861,7 @@ function initStagePanel(): void {
     renderReplayControls(swarm)
     renderInspector(swarm)
     drawNow()
+    syncLoop()
   })
 
   document.addEventListener('visibilitychange', () => {
