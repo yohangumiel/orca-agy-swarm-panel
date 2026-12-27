@@ -47,9 +47,15 @@ import {
 } from './bee-sprites'
 import { StageSimulation, summarizeBubbleText } from './stage-sim'
 import type { StageActor } from './stage-sim'
+import {
+  renderParallelDiagramSvg,
+  renderSoloDiagramSvg,
+  renderSwarmCycleDiagramSvg
+} from './flow-diagrams'
 
 type PanelTab = 'overview' | 'board' | 'members' | 'graph' | 'room'
 type GraphMode = 'hive' | 'mentions'
+type OverviewDiagramLayer = 'auto' | 'swarm' | 'parallel'
 type ReplaySpeed = 1 | 2 | 4
 type BoardKindFilter = BoardMessageKind | 'all'
 
@@ -88,6 +94,7 @@ interface PanelUiState {
   // Overview state
   expandedThreadIds: Set<string>
   overviewShowAllParallel: boolean
+  overviewDiagramLayer: OverviewDiagramLayer
   // Board state
   filterAgent: string
   filterKind: BoardKindFilter
@@ -877,6 +884,162 @@ select:focus-visible,
 .overview-hive-body .hive-svg {
   max-width: 330px;
   max-height: 226px;
+}
+
+/* v0.8.0 Architecture Flow Diagrams (Solo / Parallel / Swarm / Hybrid) */
+.flow-diagram-box {
+  background: color-mix(in srgb, var(--orca-background, #0d1016) 82%, transparent);
+  border: 1px solid var(--agy-border);
+  border-radius: 8px;
+  padding: 8px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.flow-stage-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.flow-node-hit,
+.flow-edge-hit {
+  cursor: pointer;
+  transition: opacity 120ms ease, filter 120ms ease;
+}
+
+.flow-node-hit:hover,
+.flow-edge-hit:hover {
+  filter: brightness(1.12);
+}
+
+.flow-legend-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--agy-border) 75%, transparent);
+  font-size: 10.5px;
+  color: var(--agy-muted);
+}
+
+.flow-legend-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.flow-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.flow-swatch {
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.flow-legend-latest {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hybrid-layer-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--orca-foreground) 7%, transparent);
+  border: 1px solid var(--agy-border);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.hybrid-layer-pill {
+  border: none;
+  background: transparent;
+  color: var(--agy-muted);
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.hybrid-layer-pill:hover {
+  color: var(--orca-foreground);
+}
+
+.hybrid-layer-pill.is-on-swarm {
+  background: var(--agy-amber-soft);
+  color: var(--agy-amber);
+}
+
+.hybrid-layer-pill.is-on-parallel {
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+}
+
+.solo-diagram-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.solo-diagram-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.solo-diagram-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.fanout-diagram-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.anim-flow {
+  stroke-dasharray: 6 6;
+  animation: flow-dash-down 1.1s linear infinite;
+}
+
+.anim-pulse {
+  animation: flow-pulse-ring 1.5s ease-in-out infinite;
+}
+
+html.is-page-hidden .anim-flow,
+html.is-page-hidden .anim-pulse {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-flow,
+  .anim-pulse,
+  .header-status.is-live .status-dot,
+  .agent-status-dot.is-working {
+    animation: none !important;
+  }
 }
 
 /* Overview: Readable Agent / Task Rows */
@@ -2707,6 +2870,16 @@ html[data-theme="light"] .agent-status-dot.is-done {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+
+@keyframes flow-dash-down {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes flow-pulse-ring {
+  0%, 100% { opacity: 0.92; }
+  50% { opacity: 0.35; }
+}
 `
 
 const BROADCAST_MENTIONS = new Set(['all', 'everyone', 'swarm', 'here'])
@@ -3100,6 +3273,7 @@ function initPanel(): void {
     historySearchQuery: '',
     expandedThreadIds: new Set(),
     overviewShowAllParallel: false,
+    overviewDiagramLayer: 'auto',
     filterAgent: 'all',
     filterKind: 'all',
     searchQuery: '',
@@ -3283,6 +3457,7 @@ function initPanel(): void {
     state.screenshots.clear()
     state.expandedThreadIds.clear()
     state.overviewShowAllParallel = false
+    state.overviewDiagramLayer = 'auto'
     state.expandedMember = null
     state.expandedMsgSeqs.clear()
     state.retiredCollapsed = true
@@ -4457,6 +4632,7 @@ function initPanel(): void {
   })
 
   document.addEventListener('visibilitychange', () => {
+    document.documentElement.classList.toggle('is-page-hidden', document.hidden)
     if (document.hidden) {
       stopReplay(false)
       stopRoomReplay(false)
@@ -4554,6 +4730,36 @@ function initPanel(): void {
     }
   })
 
+  const handleSvgRoleButtonKeydown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (target.tagName === 'BUTTON' || target.tagName === 'A' || target.tagName === 'INPUT') {
+      return
+    }
+    const seqHit = target.closest('[data-jump-seq]')
+    if (seqHit instanceof Element) {
+      const raw = seqHit.getAttribute('data-jump-seq')
+      const seq = raw ? Number.parseInt(raw, 10) : 0
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        event.preventDefault()
+        jumpToBoardSeq(seq)
+        return
+      }
+    }
+    const memberHit = target.closest('[data-jump-member], [data-graph-member]')
+    if (memberHit instanceof Element) {
+      const name =
+        memberHit.getAttribute('data-jump-member') || memberHit.getAttribute('data-graph-member')
+      if (name) {
+        event.preventDefault()
+        jumpToMember(name)
+      }
+    }
+  }
+
+  dom.overviewView.addEventListener('keydown', handleSvgRoleButtonKeydown)
+
   // Overview events
   dom.overviewView.addEventListener('click', (event) => {
     const target = event.target
@@ -4570,6 +4776,13 @@ function initPanel(): void {
       return
     }
 
+    if (target.closest('[data-open-hive]')) {
+      state.graphMode = 'hive'
+      state.lastGraphSvgSignature = ''
+      setActiveTab('graph')
+      return
+    }
+
     if (target.closest('[data-open-mentions]')) {
       state.graphMode = 'mentions'
       state.lastGraphSvgSignature = ''
@@ -4577,10 +4790,31 @@ function initPanel(): void {
       return
     }
 
+    const layerBtn = target.closest('[data-overview-layer]')
+    if (layerBtn instanceof Element) {
+      const layer = layerBtn.getAttribute('data-overview-layer')
+      if (layer === 'swarm' || layer === 'parallel') {
+        state.overviewDiagramLayer = layer
+        const swarm = state.snapshot?.activeSwarm
+        if (swarm) renderOverview(swarm)
+      }
+      return
+    }
+
     if (target.closest('[data-toggle-overview-parallel]')) {
       state.overviewShowAllParallel = !state.overviewShowAllParallel
       const swarm = state.snapshot?.activeSwarm
       if (swarm) renderOverview(swarm)
+      return
+    }
+
+    const jumpSeqHit = target.closest('[data-jump-seq]')
+    if (jumpSeqHit instanceof Element) {
+      const seqRaw = jumpSeqHit.getAttribute('data-jump-seq')
+      const seq = seqRaw ? Number.parseInt(seqRaw, 10) : 0
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        jumpToBoardSeq(seq)
+      }
       return
     }
 
@@ -4592,8 +4826,9 @@ function initPanel(): void {
     }
 
     const memberBtn = target.closest('[data-jump-member]')
-    if (memberBtn instanceof HTMLElement && memberBtn.dataset.jumpMember) {
-      jumpToMember(memberBtn.dataset.jumpMember)
+    if (memberBtn instanceof Element) {
+      const name = memberBtn.getAttribute('data-jump-member')
+      if (name) jumpToMember(name)
       return
     }
 
@@ -4876,6 +5111,8 @@ function initPanel(): void {
     }
   })
 
+  dom.graphSvgHost.addEventListener('keydown', handleSvgRoleButtonKeydown)
+
   dom.graphSvgHost.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
@@ -4883,6 +5120,13 @@ function initPanel(): void {
     const memberHit = target.closest('[data-graph-member]')
     if (memberHit instanceof Element) {
       const name = memberHit.getAttribute('data-graph-member')
+      if (name) jumpToMember(name)
+      return
+    }
+
+    const jumpMemberHit = target.closest('[data-jump-member]')
+    if (jumpMemberHit instanceof Element) {
+      const name = jumpMemberHit.getAttribute('data-jump-member')
       if (name) jumpToMember(name)
       return
     }
@@ -5241,14 +5485,25 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName?.trim() || ''
-    const title = 'Solo chat'
     const sub = wsName
       ? `No active Swarm or parallel subagents in "${escapeHtml(wsName)}".`
       : 'No active Swarm or parallel subagents.'
 
     dom.emptyHero.innerHTML = `
-      <div class="empty-hero">
-        <h2 class="empty-title">${title}</h2>
+      <div class="surface-card solo-diagram-card">
+        <div class="solo-diagram-head">
+          <div class="solo-diagram-title-row">
+            <span class="run-kind-tag is-solo">${SVG_KIND_SOLO}<span>Solo</span></span>
+            <h2 class="empty-title">Chat normal (1 agente)</h2>
+          </div>
+          <span class="overview-section-meta">Idle</span>
+        </div>
+        <div class="flow-diagram-box">
+          ${renderSoloDiagramSvg({ workspaceName: wsName, idPrefix: 'empty-solo' })}
+        </div>
+        <div class="flow-legend-bar">
+          <span>Sem delegação nem enxame — apenas você e o agente principal.</span>
+        </div>
         <p class="empty-sub">${sub}</p>
       </div>
     `
@@ -5459,7 +5714,8 @@ function initPanel(): void {
       lastMsg ? `${lastMsg.seq}:${lastMsg.agent}:${lastMsg.text.slice(0, 120)}` : '0',
       screenshots.map((s) => `${s.seq}:${s.path}:${s.caption}`).join(';'),
       [...state.expandedThreadIds].sort().join(','),
-      state.overviewShowAllParallel ? '1' : '0'
+      state.overviewShowAllParallel ? '1' : '0',
+      state.overviewDiagramLayer
     ].join('|')
 
     if (sig === state.lastOverviewSignature) {
@@ -5553,57 +5809,89 @@ function initPanel(): void {
       </div>
     `
 
-    // 2. Main Visual Graph + Tasks Section (adapts cleanly to Parallel, Hybrid, or Pure Swarm)
+    // 2. Main Visual Architecture Diagram + Readable Tasks Section (Parallel / Swarm / Hybrid)
     let bodySectionsHtml = ''
 
+    const renderParallelTaskListSection = (
+      subagents: readonly SwarmMember[],
+      showKindPill: boolean
+    ): string => {
+      if (subagents.length === 0) {
+        return '<div class="muted-note">No parallel subagents recorded yet.</div>'
+      }
+      const activeParallel = subagents
+        .filter((m) => {
+          const p = classifyMemberPhase(m)
+          return p === 'working' || p === 'waiting'
+        })
+        .sort((a, b) => phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b)))
+      const completedParallel = subagents.filter((m) => {
+        const p = classifyMemberPhase(m)
+        return p !== 'working' && p !== 'waiting'
+      })
+      const maxCompletedPreview = 5
+      const visibleParallel = state.overviewShowAllParallel
+        ? [...activeParallel, ...completedParallel]
+        : [...activeParallel, ...completedParallel.slice(0, maxCompletedPreview)]
+      const hasHiddenParallel = completedParallel.length > maxCompletedPreview
+      const parallelRunningCount = subagents.filter((m) => isMemberWorking(m)).length
+      const parallelDone = subagents.filter((m) => isMemberDone(m)).length
+      const parallelMeta =
+        parallelRunningCount > 0
+          ? `${parallelRunningCount} running · ${parallelDone}/${subagents.length} done`
+          : `${parallelDone}/${subagents.length} done`
+
+      const parallelToggleBtn = hasHiddenParallel
+        ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${state.overviewShowAllParallel ? 'Show less' : `Show all ${subagents.length}`}</button>`
+        : ''
+
+      return `
+        <div class="overview-section">
+          <div class="overview-section-head">
+            <span class="overview-section-title">
+              ${showKindPill ? `<span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>` : ''}
+              <span>Independent Tasks (${subagents.length})</span>
+            </span>
+            <span class="overview-section-meta">${escapeHtml(parallelMeta)}</span>
+          </div>
+          <div class="agent-task-list">
+            ${visibleParallel.map((m) => renderOverviewAgentRow(swarm, m, latestByAgent, true)).join('')}
+          </div>
+          ${parallelToggleBtn}
+        </div>
+      `
+    }
+
     if (isParallel) {
-      // Pure Parallel: Fan-out Graph directly on Overview (interactive lanes, no duplicate list below)
-      const fanout = buildFanoutLayout(swarm.members, swarm.plan)
-      const fanoutHtml = buildFanoutMarkup(fanout, {
-        maxVisible: 6,
-        showAllToggle: true,
-        showAllExpanded: state.overviewShowAllParallel,
-        clickAttr: 'data-jump-member',
-        hideLegend: true
+      // Pure Parallel: Full-width Parallel Fan-out Architecture Diagram + readable tasks below
+      const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
+        isLive: swarm.isActive,
+        idPrefix: 'ov-par',
+        maxCards: 6
       })
+      const agentWord = parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'
 
-      bodySectionsHtml = `
+      const diagramCardHtml = `
         <div class="surface-card overview-graph-card">
           <div class="overview-graph-head">
             <span class="overview-graph-title">
-              <span>Fan-out</span>
-              <span class="overview-graph-sub">${fanout.lanes.length} ${fanout.lanes.length === 1 ? 'task' : 'tasks'}</span>
+              <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
+              <span>Orquestrador + ${parallelDiagram.totalAgents} ${agentWord}</span>
             </span>
             <span class="overview-graph-actions">
               <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
             </span>
           </div>
-          ${fanoutHtml}
+          <div class="flow-diagram-box">
+            ${parallelDiagram.svgHtml}
+          </div>
+          ${parallelDiagram.legendHtml}
         </div>
       `
+
+      bodySectionsHtml = `${diagramCardHtml}${renderParallelTaskListSection(parallelSubagents, false)}`
     } else {
-      // Swarm or Hybrid: Compact Hive Graph directly on Overview (excluding parallel subagents)
-      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, undefined, {
-        excludeParallelSubagents: true
-      })
-      const hiveCardHtml = `
-        <div class="surface-card overview-graph-card">
-          <div class="overview-graph-head">
-            <span class="overview-graph-title">
-              <span>Hive</span>
-              <span class="overview-graph-sub">${hive.totalTasksDone}/${hive.totalTasksCount} done</span>
-            </span>
-            <span class="overview-graph-actions">
-              <button type="button" class="mini-btn" data-open-mentions="true" title="Open Mentions handoff graph">Mentions</button>
-              <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
-            </span>
-          </div>
-          <div class="overview-hive-body">
-            ${buildHiveSvgMarkup(hive, false, 'overview')}
-          </div>
-        </div>
-      `
-
+      // Swarm or Hybrid: Full-width Architecture Diagram (with instant Swarm/Parallel switcher in Hybrid)
       const sortedSwarmWorkers = [...swarmWorkers].sort((a, b) => {
         const diff = phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b))
         return diff !== 0 ? diff : a.name.localeCompare(b.name)
@@ -5612,6 +5900,81 @@ function initPanel(): void {
         const p = classifyMemberPhase(w)
         return p === 'working' || p === 'waiting'
       }).length
+
+      const activeLayer: 'swarm' | 'parallel' = isHybrid
+        ? state.overviewDiagramLayer === 'swarm' || state.overviewDiagramLayer === 'parallel'
+          ? state.overviewDiagramLayer
+          : parallelSubagents.some((m) => isMemberWorking(m)) &&
+              !swarmWorkers.some((m) => isMemberWorking(m))
+            ? 'parallel'
+            : 'swarm'
+        : 'swarm'
+
+      let diagramCardHtml = ''
+      if (isHybrid) {
+        const isSwarmLayer = activeLayer === 'swarm'
+        const parallelLayerMembers = [...(coordinator ? [coordinator] : []), ...parallelSubagents]
+        const activeDiagram = isSwarmLayer
+          ? renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+              isLive: swarm.isActive,
+              idPrefix: 'ov-swm',
+              maxWorkers: 6,
+              totalMessageCount: swarm.totalMessageCount
+            })
+          : renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
+              isLive: swarm.isActive,
+              idPrefix: 'ov-par',
+              maxCards: 6
+            })
+
+        diagramCardHtml = `
+          <div class="surface-card overview-graph-card">
+            <div class="overview-graph-head" style="flex-wrap:wrap;">
+              <div class="hybrid-layer-switch" role="group" aria-label="Alternar desenho entre Swarm e Parallel">
+                <button type="button" class="hybrid-layer-pill ${isSwarmLayer ? 'is-on-swarm' : ''}" data-overview-layer="swarm" aria-pressed="${isSwarmLayer ? 'true' : 'false'}">⇄ Swarm (${swarmWorkers.length})</button>
+                <button type="button" class="hybrid-layer-pill ${!isSwarmLayer ? 'is-on-parallel' : ''}" data-overview-layer="parallel" aria-pressed="${!isSwarmLayer ? 'true' : 'false'}">⑂ Parallel (${parallelSubagents.length})</button>
+              </div>
+              <span class="overview-graph-actions">
+                <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
+                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+              </span>
+            </div>
+            <div class="flow-diagram-box">
+              ${activeDiagram.svgHtml}
+            </div>
+            ${activeDiagram.legendHtml}
+          </div>
+        `
+      } else {
+        const swarmDiagram = renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+          isLive: swarm.isActive,
+          idPrefix: 'ov-swm',
+          maxWorkers: 6,
+          totalMessageCount: swarm.totalMessageCount
+        })
+        const displayTotalMsgs = Math.max(swarm.totalMessageCount, sortedMsgs.length)
+        const postLabel = displayTotalMsgs === 1 ? 'troca' : 'trocas'
+
+        diagramCardHtml = `
+          <div class="surface-card overview-graph-card">
+            <div class="overview-graph-head">
+              <span class="overview-graph-title">
+                <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
+                <span>Ciclo colaborativo</span>
+                <span class="overview-graph-sub">${displayTotalMsgs} ${postLabel}</span>
+              </span>
+              <span class="overview-graph-actions">
+                <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
+                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+              </span>
+            </div>
+            <div class="flow-diagram-box">
+              ${swarmDiagram.svgHtml}
+            </div>
+            ${swarmDiagram.legendHtml}
+          </div>
+        `
+      }
 
       const coordName = coordinator?.name || 'coordinator'
       const coordModelLabel = coordinator ? formatModelLabel(coordinator.model) : ''
@@ -5660,51 +6023,12 @@ function initPanel(): void {
           </div>
         `
 
-        // Hybrid block 2: Parallel · Independent Tasks (N) (all active + up to 5 completed, with Show all N)
-        const activeParallel = parallelSubagents
-          .filter((m) => {
-            const p = classifyMemberPhase(m)
-            return p === 'working' || p === 'waiting'
-          })
-          .sort((a, b) => phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b)))
-        const completedParallel = parallelSubagents.filter((m) => {
-          const p = classifyMemberPhase(m)
-          return p !== 'working' && p !== 'waiting'
-        })
-        const maxCompletedPreview = 5
-        const visibleParallel = state.overviewShowAllParallel
-          ? [...activeParallel, ...completedParallel]
-          : [...activeParallel, ...completedParallel.slice(0, maxCompletedPreview)]
-        const hasHiddenParallel = completedParallel.length > maxCompletedPreview
-        const parallelRunningCount = parallelSubagents.filter((m) => isMemberWorking(m)).length
-        const parallelMeta =
-          parallelRunningCount > 0
-            ? `${parallelRunningCount} running · ${parallelDoneCount}/${parallelSubagents.length} done`
-            : `${parallelDoneCount}/${parallelSubagents.length} done`
+        // Hybrid block 2: Parallel · Independent Tasks (N)
+        const parallelSectionHtml = renderParallelTaskListSection(parallelSubagents, true)
 
-        const parallelToggleBtn = hasHiddenParallel
-          ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${state.overviewShowAllParallel ? 'Show less' : `Show all ${parallelSubagents.length}`}</button>`
-          : ''
-
-        const parallelSectionHtml = `
-          <div class="overview-section">
-            <div class="overview-section-head">
-              <span class="overview-section-title">
-                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
-                <span>Independent Tasks (${parallelSubagents.length})</span>
-              </span>
-              <span class="overview-section-meta">${escapeHtml(parallelMeta)}</span>
-            </div>
-            <div class="agent-task-list">
-              ${visibleParallel.map((m) => renderOverviewAgentRow(swarm, m, latestByAgent, true)).join('')}
-            </div>
-            ${parallelToggleBtn}
-          </div>
-        `
-
-        bodySectionsHtml = `${hiveCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
+        bodySectionsHtml = `${diagramCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
       } else {
-        // Pure Swarm: Hive -> Running / Tasks (always visible) -> Threads -> Coordinator
+        // Pure Swarm: Cycle Diagram -> Running / Tasks -> Threads -> Coordinator
         const tasksTitle = swarmActiveCount > 0 ? `Running ${swarmActiveCount}` : 'Tasks'
         const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} done`
         const swarmRowsHtml =
@@ -5733,7 +6057,7 @@ function initPanel(): void {
           </div>
         `
 
-        bodySectionsHtml = `${hiveCardHtml}${tasksSectionHtml}${threadsSectionHtml}${coordinatorSectionHtml}`
+        bodySectionsHtml = `${diagramCardHtml}${tasksSectionHtml}${threadsSectionHtml}${coordinatorSectionHtml}`
       }
     }
 
@@ -6371,8 +6695,9 @@ function initPanel(): void {
       dom.graphSvgHost.classList.add('is-fanout')
 
       const fanoutSig = [
-        'fanout',
+        'fanout-v08',
         swarm.swarmId,
+        swarm.isActive ? '1' : '0',
         swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
         swarm.members
           .map(
@@ -6385,8 +6710,23 @@ function initPanel(): void {
       if (fanoutSig === state.lastGraphSvgSignature) return
       state.lastGraphSvgSignature = fanoutSig
 
+      const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
+        isLive: swarm.isActive,
+        idPrefix: 'fan-par',
+        maxCards: 12
+      })
       const fanout = buildFanoutLayout(swarm.members, swarm.plan)
-      dom.graphSvgHost.innerHTML = buildFanoutMarkup(fanout)
+      const lanesHtml = buildFanoutLanesMarkup(fanout)
+
+      dom.graphSvgHost.innerHTML = `
+        <div class="fanout-diagram-shell">
+          <div class="flow-diagram-box">
+            ${parallelDiagram.svgHtml}
+          </div>
+          ${parallelDiagram.legendHtml}
+          ${lanesHtml}
+        </div>
+      `
       return
     }
 
@@ -6461,115 +6801,13 @@ function initPanel(): void {
     }
   }
 
-  function buildFanoutMarkup(
-    fanout: FanoutLayout,
-    options?: {
-      maxVisible?: number | null
-      showAllToggle?: boolean
-      showAllExpanded?: boolean
-      clickAttr?: 'data-graph-member' | 'data-jump-member'
-      hideLegend?: boolean
-    }
-  ): string {
-    const { orchestrator, lanes } = fanout
-    const orchModelLabel = formatModelLabel(orchestrator.model)
-    const clickAttr = options?.clickAttr ?? 'data-graph-member'
-    const maxVisible = options?.maxVisible ?? null
-    const showAllExpanded = Boolean(options?.showAllExpanded)
-    const showAllToggle = Boolean(options?.showAllToggle)
-
-    const metaParts: string[] = []
-    if (orchestrator.workingCount > 0) {
-      metaParts.push(`<span class="is-working-num">${orchestrator.workingCount} running</span>`)
-    }
-    if (orchestrator.waitingCount > 0) {
-      metaParts.push(`${orchestrator.waitingCount} waiting`)
-    }
-    metaParts.push(`${orchestrator.doneCount}/${orchestrator.totalCount} done`)
-
-    const orchCardHtml = `
-      <button type="button" class="fanout-orch-card" ${clickAttr}="${escapeHtml(orchestrator.name)}" title="Inspect @${escapeHtml(orchestrator.name)}">
-        ${renderBeeAvatarSvg(orchestrator.name, 'coordinator', {
-          size: 30,
-          activeDot: orchestrator.workingCount > 0
-        })}
-        <div class="fanout-orch-body">
-          <div class="fanout-orch-head">
-            <span class="fanout-orch-title">Orchestrator</span>
-            ${orchModelLabel ? `<span class="model-badge" title="${escapeHtml(orchModelLabel)}">${escapeHtml(orchModelLabel)}</span>` : ''}
-          </div>
-          <div class="fanout-orch-meta">${metaParts.join(' · ')}</div>
-        </div>
-      </button>
-    `
-
-    const legendHtml = options?.hideLegend
-      ? ''
-      : '<div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>'
-
+  function buildFanoutLanesMarkup(fanout: FanoutLayout): string {
+    const { lanes } = fanout
     if (lanes.length === 0) {
-      return `
-        <div class="fanout-stage">
-          ${orchCardHtml}
-          <div class="muted-note" style="text-align:center;margin-top:8px;">No parallel subagents recorded yet.</div>
-          ${legendHtml}
-        </div>
-      `
+      return ''
     }
 
-    let visibleLanes = lanes
-    let hasCollapsedLanes = false
-    if (maxVisible !== null && maxVisible > 0 && lanes.length > maxVisible) {
-      const activeLanes = lanes.filter(
-        (l) => l.phaseCategory === 'working' || l.phaseCategory === 'waiting'
-      )
-      const inactiveLanes = lanes.filter(
-        (l) => l.phaseCategory !== 'working' && l.phaseCategory !== 'waiting'
-      )
-      const cappedCount = Math.max(activeLanes.length, maxVisible)
-      hasCollapsedLanes = lanes.length > cappedCount
-      if (!showAllExpanded && hasCollapsedLanes) {
-        visibleLanes = [
-          ...activeLanes,
-          ...inactiveLanes.slice(0, Math.max(0, maxVisible - activeLanes.length))
-        ]
-      }
-    }
-
-    // Hub-and-spoke SVG fan-out branches descending from Orchestrator to each independent lane
-    const branchLanes = visibleLanes.slice(0, 12)
-    const count = branchLanes.length
-    const rootX = 140
-    const branchesSvg = branchLanes
-      .map((lane, idx) => {
-        const endX = count === 1 ? rootX : Math.round((24 + (232 * idx) / (count - 1)) * 10) / 10
-        const d =
-          count === 1
-            ? `M ${rootX} 2 L ${rootX} 31`
-            : `M ${rootX} 2 C ${rootX} 18, ${endX} 14, ${endX} 31`
-        const dotColor =
-          lane.phaseCategory === 'working'
-            ? 'var(--agy-blue)'
-            : lane.phaseCategory === 'done'
-              ? 'var(--agy-green)'
-              : lane.phaseCategory === 'waiting'
-                ? 'var(--agy-amber)'
-                : 'var(--agy-muted)'
-        return `
-          <path class="fanout-branch is-${lane.phaseCategory}" d="${d}" />
-          <circle cx="${endX}" cy="31" r="2.4" fill="${dotColor}" />
-        `
-      })
-      .join('')
-
-    const connectorsHtml = `
-      <svg class="fanout-connectors" viewBox="0 0 280 34" preserveAspectRatio="none" aria-hidden="true">
-        <circle cx="${rootX}" cy="2.5" r="2.6" fill="var(--agy-amber)" />
-        ${branchesSvg}
-      </svg>
-    `
-
-    const lanesHtml = visibleLanes
+    const lanesHtml = lanes
       .map((lane) => {
         const isDone = lane.phaseCategory === 'done'
         const statusLabel = formatPhaseStatusLabel(lane.phaseCategory)
@@ -6588,7 +6826,7 @@ function initPanel(): void {
             : ''
 
         return `
-          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" ${clickAttr}="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
+          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" data-graph-member="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
             <span class="agent-task-avatar">
               ${renderBeeAvatarSvg(lane.name, lane.role, { size: 24, retired: isDone })}
               ${renderAgentStatusDot(lane.phaseCategory)}
@@ -6612,20 +6850,7 @@ function initPanel(): void {
       })
       .join('')
 
-    const toggleHtml =
-      showAllToggle && hasCollapsedLanes
-        ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true" style="margin-top:6px;">${showAllExpanded ? 'Show less' : `Show all ${lanes.length}`}</button>`
-        : ''
-
-    return `
-      <div class="fanout-stage">
-        ${orchCardHtml}
-        ${connectorsHtml}
-        <div class="fanout-lanes">${lanesHtml}</div>
-        ${toggleHtml}
-        ${legendHtml}
-      </div>
-    `
+    return `<div class="fanout-lanes">${lanesHtml}</div>`
   }
 
   // ---- Top-Level Room Tab (2D Studio with Replay for Swarm & Parallel) ----
