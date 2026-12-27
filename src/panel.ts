@@ -1,5 +1,6 @@
 import type {
   BoardMessage,
+  BoardMessageKind,
   MemberTranscriptResponse,
   SwarmDetail,
   SwarmMember,
@@ -8,6 +9,7 @@ import type {
   TranscriptStep
 } from './protocol'
 import {
+  buildHandoffGraph,
   classifyMemberPhase,
   computePhaseProgress,
   decodeWorkspaceBasename,
@@ -18,12 +20,19 @@ import {
   formatRelativeTime,
   formatSourceBadge,
   formatTokenCount,
+  formatTranscriptPlainText,
+  formatWaitSince,
+  isLongBoardMessage,
+  isMemberWorking,
   memberSortWeight,
-  renderBoardTextHtml,
+  renderBoardMarkdownHtml,
   safeDecodeUriComponent
 } from './panel-format'
+import type { HandoffGraphNode } from './panel-format'
 
 type PanelTab = 'overview' | 'members' | 'board'
+type MemberPhaseFilter = 'all' | 'working' | 'waiting' | 'done'
+type BoardKindFilter = BoardMessageKind | 'all'
 
 interface TranscriptCacheEntry {
   swarmId: string
@@ -40,16 +49,34 @@ interface PanelUiState {
   refreshing: boolean
   error: string | null
   activeTab: PanelTab
+  lastRenderedTab: PanelTab | null
   filterAgent: string
+  filterKind: BoardKindFilter
   searchQuery: string
+  membersSearchQuery: string
+  membersPhaseFilter: MemberPhaseFilter
   autoScroll: boolean
+  unseenBoardCount: number
   expandedMember: string | null
+  expandedMsgSeqs: Set<number>
+  topologyCollapsed: boolean
+  showTranscriptThinking: boolean
+  transcriptExpanded: boolean
   copiedFeedback: boolean
+  transcriptCopiedFeedback: boolean
   lastRenderedSwarmId: string | null
   lastRenderedBoardTailSeq: number
+  lastTabCountsSignature: string
+  lastBannerSignature: string
+  lastEmptySignature: string
+  lastOverviewSignature: string
+  lastMembersPhasePillsSignature: string
+  lastMembersListSignature: string
   lastSelectorSignature: string
   lastChatPillsSignature: string
   lastChipsSignature: string
+  lastKindChipsSignature: string
+  lastBoardListSignature: string
   transcripts: Map<string, TranscriptCacheEntry>
 }
 
@@ -69,6 +96,8 @@ interface PanelDomRefs {
   tabOverviewBtn: HTMLButtonElement
   tabMembersBtn: HTMLButtonElement
   tabBoardBtn: HTMLButtonElement
+  tabMembersCount: HTMLElement
+  tabBoardCount: HTMLElement
   main: HTMLElement
   bannerHost: HTMLElement
   loadingView: HTMLElement
@@ -76,14 +105,30 @@ interface PanelDomRefs {
   emptyView: HTMLElement
   overviewView: HTMLElement
   membersView: HTMLElement
+  membersControls: HTMLElement
+  membersSearchInput: HTMLInputElement
+  membersPhasePills: HTMLElement
+  membersList: HTMLElement
   boardView: HTMLElement
   boardControls: HTMLElement
   boardSearchInput: HTMLInputElement
   boardAutoScrollBtn: HTMLButtonElement
   boardCopyBtn: HTMLButtonElement
+  boardCopyLabel: HTMLElement
+  boardKindChips: HTMLElement
   boardChips: HTMLElement
   boardList: HTMLElement
+  boardNewMsgBtn: HTMLButtonElement
 }
+
+const TAB_ORDER: readonly PanelTab[] = ['overview', 'members', 'board']
+const BOARD_KIND_OPTIONS: readonly BoardKindFilter[] = ['all', 'brief', 'done', 'stall', 'escalate']
+const MEMBER_PHASE_OPTIONS: readonly { id: MemberPhaseFilter; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'working', label: 'Working' },
+  { id: 'waiting', label: 'Waiting' },
+  { id: 'done', label: 'Done' }
+]
 
 const SVG_REFRESH =
   '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 3.5v3.25h-3.25"/><path d="M2.5 12.5V9.25h3.25"/><path d="M3.3 6.2a5 5 0 0 1 8.5-1.7l1.7 1.7"/><path d="M12.7 9.8a5 5 0 0 1-8.5 1.7L2.5 9.8"/></svg>'
@@ -153,6 +198,14 @@ button, input, select {
 
 button {
   cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--orca-primary, #3b82f6);
+  outline-offset: 1px;
 }
 
 .panel-shell {
@@ -319,7 +372,7 @@ button {
 
 .header-title {
   flex: 1;
-  min-width: 0;
+  min-width: 48px;
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -378,14 +431,10 @@ button {
   text-overflow: ellipsis;
 }
 
-.swarm-select:focus {
-  outline: 1px solid var(--orca-primary, #3b82f6);
-  outline-offset: -1px;
-}
-
 .pill-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   height: 26px;
   padding: 0 8px;
@@ -521,6 +570,43 @@ button {
   min-width: 0;
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+
+.alert-banner-btn {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--orca-radius, 6px);
+  font-size: 11.5px;
+  min-width: 0;
+  transition: filter 120ms ease, border-color 120ms ease;
+}
+
+.alert-banner-btn.is-danger {
+  background: var(--agy-danger-bg);
+  color: var(--agy-danger-fg);
+  border: 1px solid var(--agy-danger-border);
+}
+
+.alert-banner-btn.is-warn {
+  background: var(--agy-warn-bg);
+  color: var(--agy-warn-fg);
+  border: 1px solid var(--agy-warn-border);
+}
+
+.alert-banner-btn:hover {
+  filter: brightness(1.08);
+}
+
+.alert-banner-cta {
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Loading Skeleton */
@@ -697,6 +783,200 @@ button {
   text-overflow: ellipsis;
 }
 
+/* Topology & Handoffs SVG Card */
+.topo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.topo-toggle-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--orca-muted-foreground, #9ca3af);
+}
+
+.topo-toggle-btn:hover {
+  color: var(--orca-foreground);
+}
+
+.topo-svg-wrap {
+  width: 100%;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  background: var(--orca-background, rgba(0, 0, 0, 0.16));
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.18));
+  padding: 4px;
+  overflow: hidden;
+}
+
+.topo-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 185px;
+}
+
+.topo-edge {
+  cursor: pointer;
+}
+
+.topo-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 12;
+}
+
+.topo-edge-line {
+  fill: none;
+  stroke: var(--orca-muted-foreground, #9ca3af);
+  stroke-opacity: 0.55;
+  stroke-width: 1.4;
+  transition: stroke 120ms ease, stroke-opacity 120ms ease;
+}
+
+.topo-edge:hover .topo-edge-line {
+  stroke: var(--orca-primary, #3b82f6);
+  stroke-opacity: 1;
+  stroke-width: 2;
+}
+
+.topo-edge-line.is-latest {
+  stroke: var(--orca-primary, #3b82f6);
+  stroke-opacity: 0.95;
+  stroke-width: 2.1;
+}
+
+.topo-edge-count-bg {
+  fill: var(--orca-card, #181b22);
+  stroke: var(--orca-border, rgba(128, 128, 128, 0.35));
+  stroke-width: 0.8;
+}
+
+.topo-edge-count {
+  fill: var(--orca-foreground, #e5e7eb);
+  font-size: 8.5px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.topo-node {
+  cursor: pointer;
+}
+
+.topo-node-circle {
+  stroke-width: 1.8;
+  transition: stroke-width 120ms ease, filter 120ms ease;
+}
+
+.topo-node:hover .topo-node-circle {
+  stroke-width: 2.6;
+  filter: brightness(1.12);
+}
+
+.topo-node-circle.is-working {
+  fill: var(--agy-success-bg);
+  stroke: var(--agy-success-fg);
+}
+
+.topo-node-circle.is-waiting {
+  fill: var(--agy-warn-bg);
+  stroke: var(--agy-warn-fg);
+}
+
+.topo-node-circle.is-done {
+  fill: var(--orca-muted, rgba(128, 128, 128, 0.18));
+  stroke: var(--orca-muted-foreground, #9ca3af);
+}
+
+.topo-node-circle.is-unknown {
+  fill: var(--agy-info-bg);
+  stroke: var(--agy-info-fg);
+}
+
+.topo-node-ring {
+  fill: none;
+  stroke: var(--orca-primary, #3b82f6);
+  stroke-width: 1;
+  stroke-dasharray: 2.5 2;
+  opacity: 0.7;
+}
+
+.topo-node-initial {
+  fill: var(--orca-foreground, #e5e7eb);
+  font-size: 9px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+.topo-node-label {
+  fill: var(--orca-foreground, #e5e7eb);
+  font-size: 8.8px;
+  font-weight: 500;
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.topo-handoffs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.topo-handoff-btn {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: calc(var(--orca-radius, 6px) - 2px);
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.18));
+  background: var(--orca-background, rgba(128, 128, 128, 0.06));
+  font-size: 11px;
+  color: var(--orca-foreground);
+  min-width: 0;
+}
+
+.topo-handoff-btn:hover {
+  border-color: var(--orca-primary, #3b82f6);
+  background: var(--orca-accent, rgba(128, 128, 128, 0.14));
+}
+
+.topo-handoff-route {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topo-handoff-seq {
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  flex-shrink: 0;
+}
+
+@media (max-width: 259px) {
+  .topo-svg-wrap {
+    display: none;
+  }
+}
+
 .thread-list {
   display: flex;
   flex-direction: column;
@@ -845,12 +1125,19 @@ button {
   overflow: hidden;
 }
 
+.member-header {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+}
+
 .member-toggle {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   text-align: left;
   border: none;
   background: transparent;
-  padding: 9px 10px;
+  padding: 9px 8px 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -860,12 +1147,32 @@ button {
   background: var(--orca-accent, rgba(128, 128, 128, 0.08));
 }
 
+.member-board-btn {
+  margin: 8px 8px 0 0;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.24));
+  background: var(--orca-secondary, rgba(128, 128, 128, 0.12));
+  color: var(--orca-secondary-foreground, var(--orca-foreground));
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.member-board-btn:hover {
+  border-color: var(--orca-primary, #3b82f6);
+  color: var(--orca-primary, #60a5fa);
+}
+
 .member-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   width: 100%;
+  flex-wrap: wrap;
 }
 
 .member-name {
@@ -920,7 +1227,8 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .transcript-title {
@@ -931,6 +1239,41 @@ button {
   color: var(--orca-muted-foreground, #9ca3af);
 }
 
+.transcript-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.24));
+  background: transparent;
+  color: var(--orca-muted-foreground, #9ca3af);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mini-btn:hover {
+  color: var(--orca-foreground);
+  background: var(--orca-accent, rgba(128, 128, 128, 0.16));
+}
+
+.mini-btn[aria-pressed="true"] {
+  background: var(--agy-info-bg);
+  color: var(--agy-info-fg);
+  border-color: var(--agy-info-border);
+}
+
 .transcript-steps {
   display: flex;
   flex-direction: column;
@@ -938,6 +1281,11 @@ button {
   max-height: 280px;
   overflow-y: auto;
   padding-right: 2px;
+  transition: max-height 160ms ease;
+}
+
+.transcript-steps.is-expanded {
+  max-height: 520px;
 }
 
 .step-item {
@@ -977,7 +1325,7 @@ button {
   white-space: pre-wrap;
 }
 
-/* Board */
+/* Board & Controls */
 .board-controls {
   display: flex;
   flex-direction: column;
@@ -995,9 +1343,32 @@ button {
   min-width: 0;
 }
 
+.board-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 319px) {
+  .board-search-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .board-actions {
+    width: 100%;
+  }
+  .board-actions .toggle-btn,
+  .board-actions .icon-btn {
+    flex: 1;
+    justify-content: center;
+  }
+}
+
 .search-input {
   flex: 1;
   min-width: 0;
+  width: 100%;
   height: 26px;
   padding: 0 8px;
   border-radius: var(--orca-radius, 6px);
@@ -1005,11 +1376,6 @@ button {
   background: var(--orca-input, var(--orca-background));
   color: var(--orca-foreground);
   font-size: 11.5px;
-}
-
-.search-input:focus {
-  outline: 1px solid var(--orca-primary, #3b82f6);
-  outline-offset: -1px;
 }
 
 .toggle-btn {
@@ -1033,8 +1399,13 @@ button {
 
 .filter-chips {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 4px;
+  overflow-x: auto;
+  padding: 1px 0 2px;
+  min-width: 0;
+  scrollbar-width: thin;
 }
 
 .filter-chip {
@@ -1044,7 +1415,8 @@ button {
   background: transparent;
   color: var(--orca-muted-foreground, #9ca3af);
   font-size: 10.5px;
-  max-width: 100%;
+  flex-shrink: 0;
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1052,6 +1424,7 @@ button {
 
 .filter-chip:hover {
   color: var(--orca-foreground);
+  border-color: var(--orca-primary, #3b82f6);
 }
 
 .filter-chip.is-active {
@@ -1072,11 +1445,28 @@ button {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  transition: border-color 200ms ease;
+  transition: border-color 200ms ease, box-shadow 200ms ease;
+}
+
+.msg-card.kind-brief {
+  border-left: 3px solid var(--agy-info-fg);
+}
+
+.msg-card.kind-done {
+  border-left: 3px solid var(--agy-success-fg);
+}
+
+.msg-card.kind-stall {
+  border-left: 3px solid var(--agy-warn-fg);
+}
+
+.msg-card.kind-escalate {
+  border-left: 3px solid var(--agy-danger-fg);
 }
 
 .msg-card.is-flash {
   border-color: var(--orca-primary, #3b82f6);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--orca-primary, #3b82f6) 28%, transparent);
 }
 
 .msg-head {
@@ -1111,28 +1501,108 @@ button {
 .msg-body {
   font-size: 12px;
   line-height: 1.5;
-  white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.msg-body.is-collapsed {
+  max-height: 156px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+
+.msg-expand-btn {
+  align-self: flex-start;
+  border: none;
+  background: none;
+  padding: 2px 0;
+  color: var(--orca-primary, #60a5fa);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.msg-expand-btn:hover {
+  text-decoration: underline;
+}
+
+/* Compact Board Markdown */
+.md-p {
+  margin: 0;
+}
+
+.md-heading {
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--orca-foreground);
+}
+
+.md-h1 {
+  font-size: 13px;
+}
+
+.md-h2 {
+  font-size: 12.5px;
+}
+
+.md-h3 {
+  font-size: 12px;
+  color: var(--orca-muted-foreground, #9ca3af);
+}
+
+.md-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.md-code-block {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  background: var(--orca-background, rgba(0, 0, 0, 0.22));
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.22));
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
 }
 
 .tok-mention {
   display: inline;
-  padding: 0 3px;
+  border: none;
+  padding: 0 4px;
   border-radius: 3px;
   background: var(--agy-info-bg);
   color: var(--agy-info-fg);
   font-weight: 600;
+  line-height: inherit;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.tok-mention:hover {
+  text-decoration: underline;
 }
 
 .tok-seq {
   display: inline;
-  padding: 0 3px;
+  border: none;
+  padding: 0 4px;
   border-radius: 3px;
   background: var(--orca-muted, rgba(128, 128, 128, 0.18));
   color: var(--orca-foreground);
   font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 11px;
+  line-height: inherit;
+  vertical-align: baseline;
   cursor: pointer;
 }
 
@@ -1149,9 +1619,60 @@ button {
   border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.18));
 }
 
+.new-msgs-btn {
+  position: sticky;
+  bottom: 8px;
+  align-self: center;
+  z-index: 15;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--orca-primary, #3b82f6);
+  color: var(--orca-primary-foreground, #ffffff);
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+.new-msgs-btn:hover {
+  filter: brightness(1.08);
+}
+
 .muted-note {
   font-size: 11px;
   color: var(--orca-muted-foreground, #9ca3af);
+}
+
+@media (max-width: 300px) {
+  .panel-header {
+    padding: 7px 8px 5px;
+    gap: 5px;
+  }
+  .header-top {
+    gap: 4px;
+  }
+  .status-pill {
+    padding: 1px 5px;
+    gap: 4px;
+    font-size: 9.5px;
+  }
+  .source-badge,
+  .scope-badge {
+    padding: 1px 4px;
+    font-size: 9px;
+  }
+  .header-title {
+    font-size: 12px;
+  }
+  .tab-btn {
+    font-size: 10.5px;
+    gap: 2px;
+  }
+  .panel-main {
+    padding: 8px;
+    gap: 8px;
+  }
 }
 
 @keyframes pulse-dot {
@@ -1222,6 +1743,66 @@ function threadStatusBadge(status: 'active' | 'waiting' | 'done' | 'pending'): {
   }
 }
 
+function truncateLabel(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  return `${text.slice(0, Math.max(1, maxLen - 1))}…`
+}
+
+function computeEdgeGeometry(
+  from: HandoffGraphNode,
+  to: HandoffGraphNode,
+  hasReverse: boolean
+): { d: string; labelX: number; labelY: number } {
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const dist = Math.hypot(dx, dy) || 1
+  const ux = dx / dist
+  const uy = dy / dist
+  const rFrom = from.isCoordinator ? 14 : 11
+  const rTo = to.isCoordinator ? 14 : 11
+
+  const sx = from.x + ux * (rFrom + 2)
+  const sy = from.y + uy * (rFrom + 2)
+  const ex = to.x - ux * (rTo + 6)
+  const ey = to.y - uy * (rTo + 6)
+
+  const px = -uy
+  const py = ux
+  const bend = hasReverse ? 17 : 5
+  const cx = (sx + ex) / 2 + px * bend
+  const cy = (sy + ey) / 2 + py * bend
+
+  const labelX = 0.25 * sx + 0.5 * cx + 0.25 * ex
+  const labelY = 0.25 * sy + 0.5 * cy + 0.25 * ey
+
+  return {
+    d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+    labelX: Math.round(labelX * 10) / 10,
+    labelY: Math.round(labelY * 10) / 10
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const helper = document.createElement('textarea')
+      helper.value = text
+      helper.style.position = 'fixed'
+      helper.style.opacity = '0'
+      document.body.appendChild(helper)
+      helper.select()
+      document.execCommand('copy')
+      helper.remove()
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function buildShellDom(): PanelDomRefs {
   const styleEl = document.createElement('style')
   styleEl.textContent = PANEL_STYLES
@@ -1247,9 +1828,9 @@ function buildShellDom(): PanelDomRefs {
         <button type="button" class="pill-btn is-hidden" data-ref="returnLiveBtn" title="Return to active workspace Swarm">Auto</button>
       </div>
       <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Swarm views">
-        <button type="button" class="tab-btn is-active" role="tab" data-tab="overview">Overview</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="members">Members</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="board">Board</button>
+        <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Overview</button>
+        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members">Members <span class="tab-count" data-ref="tabMembersCount"></span></button>
+        <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Board <span class="tab-count" data-ref="tabBoardCount"></span></button>
       </nav>
     </header>
     <main class="panel-main" data-ref="main">
@@ -1267,18 +1848,28 @@ function buildShellDom(): PanelDomRefs {
       </section>
       <section class="is-hidden" data-ref="errorView"></section>
       <section class="is-hidden view-stack" data-ref="emptyView"></section>
-      <section class="is-hidden view-stack" data-ref="overviewView"></section>
-      <section class="is-hidden view-stack" data-ref="membersView"></section>
-      <section class="is-hidden view-stack" data-ref="boardView">
+      <section class="is-hidden view-stack" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-ref="overviewView"></section>
+      <section class="is-hidden view-stack" id="panel-members" role="tabpanel" aria-labelledby="tab-members" data-ref="membersView">
+        <div class="board-controls" data-ref="membersControls">
+          <input type="search" class="search-input" data-ref="membersSearchInput" placeholder="Filter members by name, role, model..." aria-label="Filter members" />
+          <div class="filter-chips" data-ref="membersPhasePills" role="group" aria-label="Filter members by phase"></div>
+        </div>
+        <div class="view-stack" data-ref="membersList"></div>
+      </section>
+      <section class="is-hidden view-stack" id="panel-board" role="tabpanel" aria-labelledby="tab-board" data-ref="boardView">
         <div class="board-controls" data-ref="boardControls">
           <div class="board-search-row">
             <input type="search" class="search-input" data-ref="boardSearchInput" placeholder="Search board messages or #seq..." aria-label="Search board messages" />
-            <button type="button" class="toggle-btn" data-ref="boardAutoScrollBtn" aria-pressed="true" title="Auto-scroll on new messages">Auto-scroll</button>
-            <button type="button" class="icon-btn" data-ref="boardCopyBtn" title="Copy visible board messages" aria-label="Copy board messages">${SVG_COPY}<span>Copy</span></button>
+            <div class="board-actions">
+              <button type="button" class="toggle-btn" data-ref="boardAutoScrollBtn" aria-pressed="true" title="Auto-scroll on new messages">Auto-scroll</button>
+              <button type="button" class="icon-btn" data-ref="boardCopyBtn" title="Copy visible board messages" aria-label="Copy board messages">${SVG_COPY}<span data-ref="boardCopyLabel">Copy</span></button>
+            </div>
           </div>
-          <div class="filter-chips" data-ref="boardChips"></div>
+          <div class="filter-chips" data-ref="boardKindChips" role="group" aria-label="Filter board messages by kind"></div>
+          <div class="filter-chips" data-ref="boardChips" role="group" aria-label="Filter board messages by agent"></div>
         </div>
         <div class="board-list" data-ref="boardList"></div>
+        <button type="button" class="new-msgs-btn is-hidden" data-ref="boardNewMsgBtn"></button>
       </section>
     </main>
   `
@@ -1333,6 +1924,8 @@ function buildShellDom(): PanelDomRefs {
     tabOverviewBtn: requireBtn('[data-tab="overview"]'),
     tabMembersBtn: requireBtn('[data-tab="members"]'),
     tabBoardBtn: requireBtn('[data-tab="board"]'),
+    tabMembersCount: requireEl('[data-ref="tabMembersCount"]'),
+    tabBoardCount: requireEl('[data-ref="tabBoardCount"]'),
     main: requireEl('[data-ref="main"]'),
     bannerHost: requireEl('[data-ref="bannerHost"]'),
     loadingView: requireEl('[data-ref="loadingView"]'),
@@ -1340,13 +1933,20 @@ function buildShellDom(): PanelDomRefs {
     emptyView: requireEl('[data-ref="emptyView"]'),
     overviewView: requireEl('[data-ref="overviewView"]'),
     membersView: requireEl('[data-ref="membersView"]'),
+    membersControls: requireEl('[data-ref="membersControls"]'),
+    membersSearchInput: requireInput('[data-ref="membersSearchInput"]'),
+    membersPhasePills: requireEl('[data-ref="membersPhasePills"]'),
+    membersList: requireEl('[data-ref="membersList"]'),
     boardView: requireEl('[data-ref="boardView"]'),
     boardControls: requireEl('[data-ref="boardControls"]'),
     boardSearchInput: requireInput('[data-ref="boardSearchInput"]'),
     boardAutoScrollBtn: requireBtn('[data-ref="boardAutoScrollBtn"]'),
     boardCopyBtn: requireBtn('[data-ref="boardCopyBtn"]'),
+    boardCopyLabel: requireEl('[data-ref="boardCopyLabel"]'),
+    boardKindChips: requireEl('[data-ref="boardKindChips"]'),
     boardChips: requireEl('[data-ref="boardChips"]'),
-    boardList: requireEl('[data-ref="boardList"]')
+    boardList: requireEl('[data-ref="boardList"]'),
+    boardNewMsgBtn: requireBtn('[data-ref="boardNewMsgBtn"]')
   }
 }
 
@@ -1358,32 +1958,108 @@ function initPanel(): void {
     refreshing: false,
     error: null,
     activeTab: 'overview',
+    lastRenderedTab: null,
     filterAgent: 'all',
+    filterKind: 'all',
     searchQuery: '',
+    membersSearchQuery: '',
+    membersPhaseFilter: 'all',
     autoScroll: true,
+    unseenBoardCount: 0,
     expandedMember: null,
+    expandedMsgSeqs: new Set(),
+    topologyCollapsed: false,
+    showTranscriptThinking: true,
+    transcriptExpanded: false,
     copiedFeedback: false,
+    transcriptCopiedFeedback: false,
     lastRenderedSwarmId: null,
     lastRenderedBoardTailSeq: 0,
+    lastTabCountsSignature: '',
+    lastBannerSignature: '',
+    lastEmptySignature: '',
+    lastOverviewSignature: '',
+    lastMembersPhasePillsSignature: '',
+    lastMembersListSignature: '',
     lastSelectorSignature: '',
     lastChatPillsSignature: '',
     lastChipsSignature: '',
+    lastKindChipsSignature: '',
+    lastBoardListSignature: '',
     transcripts: new Map()
   }
 
   const inFlightTranscripts = new Set<string>()
   let copyTimer: ReturnType<typeof setTimeout> | null = null
+  let transcriptCopyTimer: ReturnType<typeof setTimeout> | null = null
+  let flashTimer: ReturnType<typeof setTimeout> | null = null
 
-  if (document.documentElement.classList.contains('light')) {
-    applyTheme('light')
-  } else {
-    applyTheme('dark')
+  // Boot theme detection
+  const rootEl = document.documentElement
+  const explicitDark = rootEl.classList.contains('dark') || rootEl.dataset.theme === 'dark'
+  const isLightBoot =
+    rootEl.classList.contains('light') ||
+    rootEl.dataset.theme === 'light' ||
+    (!explicitDark && Boolean(window.matchMedia?.('(prefers-color-scheme: light)').matches))
+  applyTheme(isLightBoot ? 'light' : 'dark')
+
+  const isNearBottom = (): boolean =>
+    dom.main.scrollHeight - dom.main.scrollTop - dom.main.clientHeight <= 44
+
+  const updateNewMsgsButton = (): void => {
+    const show = state.activeTab === 'board' && state.unseenBoardCount > 0
+    dom.boardNewMsgBtn.classList.toggle('is-hidden', !show)
+    if (show) {
+      dom.boardNewMsgBtn.textContent = `↓ ${state.unseenBoardCount} new`
+    }
   }
 
-  const setActiveTab = (tab: PanelTab): void => {
-    if (state.activeTab === tab) return
+  const scrollBoardToBottom = (smooth = false): void => {
+    state.unseenBoardCount = 0
+    updateNewMsgsButton()
+    if (smooth && typeof dom.main.scrollTo === 'function') {
+      dom.main.scrollTo({ top: dom.main.scrollHeight, behavior: 'smooth' })
+    } else {
+      dom.main.scrollTop = dom.main.scrollHeight
+    }
+  }
+
+  const getTabButton = (tab: PanelTab): HTMLButtonElement => {
+    if (tab === 'overview') return dom.tabOverviewBtn
+    if (tab === 'members') return dom.tabMembersBtn
+    return dom.tabBoardBtn
+  }
+
+  const setActiveTab = (tab: PanelTab, focusTabBtn = false): void => {
+    const changed = state.activeTab !== tab
     state.activeTab = tab
-    render()
+    if (changed) {
+      render()
+    }
+    if (focusTabBtn) {
+      getTabButton(tab).focus()
+    }
+  }
+
+  const resetSwarmScopedUi = (): void => {
+    state.expandedMember = null
+    state.expandedMsgSeqs.clear()
+    state.filterAgent = 'all'
+    state.filterKind = 'all'
+    state.searchQuery = ''
+    state.membersSearchQuery = ''
+    state.membersPhaseFilter = 'all'
+    state.unseenBoardCount = 0
+    state.lastRenderedBoardTailSeq = 0
+    state.lastOverviewSignature = ''
+    state.lastMembersPhasePillsSignature = ''
+    state.lastMembersListSignature = ''
+    state.lastChipsSignature = ''
+    state.lastKindChipsSignature = ''
+    state.lastBoardListSignature = ''
+    dom.boardSearchInput.value = ''
+    dom.membersSearchInput.value = ''
+    updateNewMsgsButton()
   }
 
   const applySnapshot = (next: SwarmPanelSnapshot, clearError = true): void => {
@@ -1397,9 +2073,7 @@ function initPanel(): void {
     }
 
     if (prevSwarmId !== nextSwarmId) {
-      state.expandedMember = null
-      state.filterAgent = 'all'
-      state.lastRenderedBoardTailSeq = 0
+      resetSwarmScopedUi()
     } else if (state.expandedMember && next.activeSwarm) {
       const stillExists = next.activeSwarm.members.some((m) => m.name === state.expandedMember)
       if (!stillExists) {
@@ -1496,9 +2170,10 @@ function initPanel(): void {
         memberName,
         limit: 40
       })
-      const activeUpdatedAt = state.snapshot?.activeSwarm?.swarmId === swarmId
-        ? state.snapshot.activeSwarm.updatedAtMs
-        : Date.now()
+      const activeUpdatedAt =
+        state.snapshot?.activeSwarm?.swarmId === swarmId
+          ? state.snapshot.activeSwarm.updatedAtMs
+          : Date.now()
       state.transcripts.set(key, {
         swarmId,
         memberName,
@@ -1546,6 +2221,14 @@ function initPanel(): void {
   const jumpToMember = (memberName: string): void => {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) return
+    const exists = swarm.members.some((m) => m.name === memberName)
+    if (!exists) {
+      filterBoardByAgent(memberName)
+      return
+    }
+    state.membersSearchQuery = ''
+    state.membersPhaseFilter = 'all'
+    dom.membersSearchInput.value = ''
     state.activeTab = 'members'
     state.expandedMember = memberName
     render()
@@ -1554,6 +2237,70 @@ function initPanel(): void {
     if (!cached || (!cached.loading && !cached.data)) {
       void fetchMemberTranscript(swarm.swarmId, memberName, false)
     }
+    const memberCard = dom.membersList.querySelector(
+      `[data-member-card="${CSS.escape ? CSS.escape(memberName) : memberName.replace(/"/g, '\\"')}"]`
+    )
+    if (memberCard instanceof HTMLElement) {
+      memberCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }
+
+  const flashBoardCard = (seq: number): void => {
+    const card = dom.boardList.querySelector(`[data-msg-seq="${seq}"]`)
+    if (!(card instanceof HTMLElement)) return
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    card.classList.remove('is-flash')
+    void card.offsetWidth
+    card.classList.add('is-flash')
+    if (flashTimer) clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => {
+      card.classList.remove('is-flash')
+    }, 1100)
+  }
+
+  const jumpToBoardSeq = (seq: number): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+
+    const currentlyVisible = filterBoardMessages(swarm.messages, {
+      agent: state.filterAgent,
+      kind: state.filterKind,
+      query: state.searchQuery
+    }).some((m) => m.seq === seq)
+
+    if (!currentlyVisible) {
+      state.filterAgent = 'all'
+      state.filterKind = 'all'
+      state.searchQuery = ''
+      dom.boardSearchInput.value = ''
+    }
+
+    state.activeTab = 'board'
+    render()
+    flashBoardCard(seq)
+  }
+
+  const filterBoardByAgent = (agentName: string, highlightSeq?: number): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    state.filterAgent = agentName
+    state.filterKind = 'all'
+    state.searchQuery = ''
+    dom.boardSearchInput.value = ''
+    state.activeTab = 'board'
+    render()
+    if (typeof highlightSeq === 'number' && highlightSeq > 0) {
+      flashBoardCard(highlightSeq)
+    }
+  }
+
+  const filterBoardByKind = (kind: BoardKindFilter): void => {
+    state.filterKind = kind
+    state.filterAgent = 'all'
+    state.searchQuery = ''
+    dom.boardSearchInput.value = ''
+    state.activeTab = 'board'
+    render()
   }
 
   const copyVisibleBoard = async (): Promise<void> => {
@@ -1561,34 +2308,38 @@ function initPanel(): void {
     if (!swarm) return
     const filtered = filterBoardMessages(swarm.messages, {
       agent: state.filterAgent,
+      kind: state.filterKind,
       query: state.searchQuery
     })
     const text = formatBoardPlainText(filtered)
-    if (!text) return
+    const ok = await copyTextToClipboard(text)
+    if (!ok) return
 
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text)
-      } else {
-        const helper = document.createElement('textarea')
-        helper.value = text
-        helper.style.position = 'fixed'
-        helper.style.opacity = '0'
-        document.body.appendChild(helper)
-        helper.select()
-        document.execCommand('copy')
-        helper.remove()
-      }
-      state.copiedFeedback = true
+    state.copiedFeedback = true
+    renderBoardControls()
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      state.copiedFeedback = false
       renderBoardControls()
-      if (copyTimer) clearTimeout(copyTimer)
-      copyTimer = setTimeout(() => {
-        state.copiedFeedback = false
-        renderBoardControls()
-      }, 1500)
-    } catch {
-      // Clipboard may be restricted in non-focused frames; fail silently.
-    }
+    }, 1500)
+  }
+
+  const copyMemberTranscript = async (memberName: string): Promise<void> => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const entry = state.transcripts.get(transcriptKey(swarm.swarmId, memberName))
+    const steps = entry?.data?.steps ?? []
+    const text = formatTranscriptPlainText(steps, state.showTranscriptThinking)
+    const ok = await copyTextToClipboard(text)
+    if (!ok) return
+
+    state.transcriptCopiedFeedback = true
+    renderMembers()
+    if (transcriptCopyTimer) clearTimeout(transcriptCopyTimer)
+    transcriptCopyTimer = setTimeout(() => {
+      state.transcriptCopiedFeedback = false
+      renderMembers()
+    }, 1500)
   }
 
   // Wire static shell events once
@@ -1623,6 +2374,98 @@ function initPanel(): void {
   dom.tabMembersBtn.addEventListener('click', () => setActiveTab('members'))
   dom.tabBoardBtn.addEventListener('click', () => setActiveTab('board'))
 
+  dom.tabsBar.addEventListener('keydown', (event) => {
+    const idx = TAB_ORDER.indexOf(state.activeTab)
+    if (idx < 0) return
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      setActiveTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length], true)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      setActiveTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length], true)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      setActiveTab(TAB_ORDER[0], true)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      setActiveTab(TAB_ORDER[TAB_ORDER.length - 1], true)
+    }
+  })
+
+  document.addEventListener('keydown', (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return
+    const target = event.target
+    const isEditable =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
+
+    if (event.key === 'Escape') {
+      if (state.activeTab === 'board') {
+        const hadFilters =
+          Boolean(state.searchQuery) ||
+          state.filterAgent !== 'all' ||
+          state.filterKind !== 'all'
+        if (hadFilters) {
+          event.preventDefault()
+          state.searchQuery = ''
+          state.filterAgent = 'all'
+          state.filterKind = 'all'
+          dom.boardSearchInput.value = ''
+          render()
+        }
+      } else if (state.activeTab === 'members') {
+        const hadFilters =
+          Boolean(state.membersSearchQuery) || state.membersPhaseFilter !== 'all'
+        if (hadFilters) {
+          event.preventDefault()
+          state.membersSearchQuery = ''
+          state.membersPhaseFilter = 'all'
+          dom.membersSearchInput.value = ''
+          render()
+        }
+      }
+      return
+    }
+
+    if (isEditable || !state.snapshot?.activeSwarm) return
+
+    if (event.key === '1') {
+      event.preventDefault()
+      setActiveTab('overview')
+    } else if (event.key === '2') {
+      event.preventDefault()
+      setActiveTab('members')
+    } else if (event.key === '3') {
+      event.preventDefault()
+      setActiveTab('board')
+    } else if (event.key === '/') {
+      event.preventDefault()
+      if (state.activeTab === 'members') {
+        dom.membersSearchInput.focus()
+        dom.membersSearchInput.select()
+      } else {
+        if (state.activeTab !== 'board') {
+          setActiveTab('board')
+        }
+        dom.boardSearchInput.focus()
+        dom.boardSearchInput.select()
+      }
+    }
+  })
+
+  dom.main.addEventListener(
+    'scroll',
+    () => {
+      if (state.activeTab === 'board' && state.unseenBoardCount > 0 && isNearBottom()) {
+        state.unseenBoardCount = 0
+        updateNewMsgsButton()
+      }
+    },
+    { passive: true }
+  )
+
   dom.boardSearchInput.addEventListener('input', () => {
     state.searchQuery = dom.boardSearchInput.value
     renderBoardMessages(false)
@@ -1632,12 +2475,30 @@ function initPanel(): void {
     state.autoScroll = !state.autoScroll
     renderBoardControls()
     if (state.autoScroll) {
-      dom.main.scrollTop = dom.main.scrollHeight
+      scrollBoardToBottom(true)
     }
   })
 
   dom.boardCopyBtn.addEventListener('click', () => {
     void copyVisibleBoard()
+  })
+
+  dom.boardNewMsgBtn.addEventListener('click', () => {
+    state.autoScroll = true
+    renderBoardControls()
+    scrollBoardToBottom(true)
+  })
+
+  dom.boardKindChips.addEventListener('click', (event) => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const btn = target.closest('[data-kind-filter]')
+    if (!(btn instanceof HTMLElement)) return
+    const kind = btn.dataset.kindFilter as BoardKindFilter | undefined
+    if (!kind) return
+    state.filterKind = kind
+    renderBoardKindChips()
+    renderBoardMessages(false)
   })
 
   dom.boardChips.addEventListener('click', (event) => {
@@ -1655,15 +2516,92 @@ function initPanel(): void {
   dom.boardList.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
+
+    const expandBtn = target.closest('[data-toggle-msg-seq]')
+    if (expandBtn instanceof HTMLElement && expandBtn.dataset.toggleMsgSeq) {
+      const seq = Number.parseInt(expandBtn.dataset.toggleMsgSeq, 10)
+      if (Number.isSafeInteger(seq)) {
+        if (state.expandedMsgSeqs.has(seq)) {
+          state.expandedMsgSeqs.delete(seq)
+        } else {
+          state.expandedMsgSeqs.add(seq)
+        }
+        renderBoardMessages(false)
+      }
+      return
+    }
+
+    const mentionBtn = target.closest('.tok-mention')
+    if (mentionBtn instanceof HTMLElement && mentionBtn.dataset.mention) {
+      filterBoardByAgent(mentionBtn.dataset.mention)
+      return
+    }
+
     const seqEl = target.closest('.tok-seq')
-    if (!(seqEl instanceof HTMLElement)) return
-    const seq = seqEl.dataset.seq
-    if (!seq) return
-    const card = dom.boardList.querySelector(`[data-msg-seq="${seq}"]`)
-    if (card instanceof HTMLElement) {
-      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      card.classList.add('is-flash')
-      setTimeout(() => card.classList.remove('is-flash'), 900)
+    if (seqEl instanceof HTMLElement && seqEl.dataset.seq) {
+      const seq = Number.parseInt(seqEl.dataset.seq, 10)
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        jumpToBoardSeq(seq)
+      }
+    }
+  })
+
+  dom.membersSearchInput.addEventListener('input', () => {
+    state.membersSearchQuery = dom.membersSearchInput.value
+    renderMembers()
+  })
+
+  dom.membersPhasePills.addEventListener('click', (event) => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const btn = target.closest('[data-phase-filter]')
+    if (!(btn instanceof HTMLElement)) return
+    const phase = btn.dataset.phaseFilter as MemberPhaseFilter | undefined
+    if (!phase) return
+    state.membersPhaseFilter = phase
+    renderMembers()
+  })
+
+  dom.membersList.addEventListener('click', (event) => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+
+    const boardBtn = target.closest('[data-member-board]')
+    if (boardBtn instanceof HTMLElement && boardBtn.dataset.memberBoard) {
+      filterBoardByAgent(boardBtn.dataset.memberBoard)
+      return
+    }
+
+    const copyBtn = target.closest('[data-copy-transcript]')
+    if (copyBtn instanceof HTMLElement && copyBtn.dataset.copyTranscript) {
+      void copyMemberTranscript(copyBtn.dataset.copyTranscript)
+      return
+    }
+
+    if (target.closest('[data-action="toggle-thinking"]')) {
+      state.showTranscriptThinking = !state.showTranscriptThinking
+      renderMembers()
+      return
+    }
+
+    if (target.closest('[data-action="toggle-transcript-height"]')) {
+      state.transcriptExpanded = !state.transcriptExpanded
+      renderMembers()
+      return
+    }
+
+    const refreshBtn = target.closest('[data-refresh-transcript]')
+    if (refreshBtn instanceof HTMLElement && refreshBtn.dataset.refreshTranscript) {
+      const swarmId = state.snapshot?.activeSwarm?.swarmId
+      if (swarmId) {
+        void fetchMemberTranscript(swarmId, refreshBtn.dataset.refreshTranscript, false)
+      }
+      return
+    }
+
+    const toggleBtn = target.closest('[data-toggle-member]')
+    if (toggleBtn instanceof HTMLElement && toggleBtn.dataset.toggleMember) {
+      toggleMemberExpand(toggleBtn.dataset.toggleMember)
     }
   })
 
@@ -1697,33 +2635,96 @@ function initPanel(): void {
     }
   })
 
-  dom.overviewView.addEventListener('click', (event) => {
-    const target = event.target
-    if (!(target instanceof Element)) return
+  const handleOverviewActivation = (target: Element): void => {
+    if (target.closest('[data-toggle-topology]')) {
+      state.topologyCollapsed = !state.topologyCollapsed
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderOverview(swarm)
+      return
+    }
+
+    const alertBtn = target.closest('[data-filter-kind]')
+    if (alertBtn instanceof HTMLElement && alertBtn.dataset.filterKind) {
+      filterBoardByKind(alertBtn.dataset.filterKind as BoardKindFilter)
+      return
+    }
+
+    const topoNode = target.closest('[data-topo-node]')
+    if (topoNode instanceof Element) {
+      const nodeId = topoNode.getAttribute('data-topo-node')
+      if (nodeId) {
+        jumpToMember(nodeId)
+      }
+      return
+    }
+
+    const topoEdge = target.closest('[data-topo-filter]')
+    if (topoEdge instanceof Element) {
+      const filterAgent = topoEdge.getAttribute('data-topo-filter')
+      const seqRaw = topoEdge.getAttribute('data-topo-seq')
+      const seq = seqRaw ? Number.parseInt(seqRaw, 10) : 0
+      if (filterAgent) {
+        filterBoardByAgent(filterAgent, seq > 0 ? seq : undefined)
+      } else if (seq > 0) {
+        jumpToBoardSeq(seq)
+      }
+      return
+    }
+
+    const expandBtn = target.closest('[data-toggle-msg-seq]')
+    if (expandBtn instanceof HTMLElement && expandBtn.dataset.toggleMsgSeq) {
+      const seq = Number.parseInt(expandBtn.dataset.toggleMsgSeq, 10)
+      if (Number.isSafeInteger(seq)) {
+        if (state.expandedMsgSeqs.has(seq)) {
+          state.expandedMsgSeqs.delete(seq)
+        } else {
+          state.expandedMsgSeqs.add(seq)
+        }
+        const swarm = state.snapshot?.activeSwarm
+        if (swarm) renderOverview(swarm)
+      }
+      return
+    }
+
+    const mentionBtn = target.closest('.tok-mention')
+    if (mentionBtn instanceof HTMLElement && mentionBtn.dataset.mention) {
+      filterBoardByAgent(mentionBtn.dataset.mention)
+      return
+    }
+
+    const seqEl = target.closest('.tok-seq')
+    if (seqEl instanceof HTMLElement && seqEl.dataset.seq) {
+      const seq = Number.parseInt(seqEl.dataset.seq, 10)
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        jumpToBoardSeq(seq)
+      }
+      return
+    }
+
     const memberBtn = target.closest('[data-jump-member]')
     if (memberBtn instanceof HTMLElement && memberBtn.dataset.jumpMember) {
       jumpToMember(memberBtn.dataset.jumpMember)
       return
     }
+
     if (target.closest('[data-action="goto-board"]')) {
       setActiveTab('board')
     }
-  })
+  }
 
-  dom.membersView.addEventListener('click', (event) => {
+  dom.overviewView.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
-    const refreshBtn = target.closest('[data-refresh-transcript]')
-    if (refreshBtn instanceof HTMLElement && refreshBtn.dataset.refreshTranscript) {
-      const swarmId = state.snapshot?.activeSwarm?.swarmId
-      if (swarmId) {
-        void fetchMemberTranscript(swarmId, refreshBtn.dataset.refreshTranscript, false)
-      }
-      return
-    }
-    const toggleBtn = target.closest('[data-toggle-member]')
-    if (toggleBtn instanceof HTMLElement && toggleBtn.dataset.toggleMember) {
-      toggleMemberExpand(toggleBtn.dataset.toggleMember)
+    handleOverviewActivation(target)
+  })
+
+  dom.overviewView.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (target.matches('[data-topo-node], [data-topo-filter]')) {
+      event.preventDefault()
+      handleOverviewActivation(target)
     }
   })
 
@@ -1779,12 +2780,20 @@ function initPanel(): void {
       dom.returnLiveBtn.classList.toggle('is-hidden', !showReturnLive)
 
       dom.tabsBar.classList.remove('is-hidden')
-      dom.tabOverviewBtn.classList.toggle('is-active', state.activeTab === 'overview')
-      dom.tabMembersBtn.classList.toggle('is-active', state.activeTab === 'members')
-      dom.tabBoardBtn.classList.toggle('is-active', state.activeTab === 'board')
+      for (const tab of TAB_ORDER) {
+        const btn = getTabButton(tab)
+        const isActive = state.activeTab === tab
+        btn.classList.toggle('is-active', isActive)
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false')
+        btn.setAttribute('tabindex', isActive ? '0' : '-1')
+      }
 
-      dom.tabMembersBtn.innerHTML = `Members <span class="tab-count">(${active.members.length})</span>`
-      dom.tabBoardBtn.innerHTML = `Board <span class="tab-count">(${active.totalMessageCount})</span>`
+      const tabCountsSig = `${active.members.length}:${active.totalMessageCount}`
+      if (tabCountsSig !== state.lastTabCountsSignature) {
+        state.lastTabCountsSignature = tabCountsSig
+        dom.tabMembersCount.textContent = `(${active.members.length})`
+        dom.tabBoardCount.textContent = `(${active.totalMessageCount})`
+      }
     } else {
       dom.statusPill.classList.remove('is-live')
       if (statusTextEl) statusTextEl.textContent = 'Idle'
@@ -1806,7 +2815,9 @@ function initPanel(): void {
   }
 
   function renderChatPills(snap: SwarmPanelSnapshot): void {
-    const workspaceSwarms: SwarmSummaryItem[] = snap.recentSwarms.filter((item) => item.matchesWorkspace)
+    const workspaceSwarms: SwarmSummaryItem[] = snap.recentSwarms.filter(
+      (item) => item.matchesWorkspace
+    )
     const active = snap.activeSwarm
     if (
       active &&
@@ -1822,7 +2833,7 @@ function initPanel(): void {
         updatedAtMs: active.updatedAtMs,
         isActive: active.isActive,
         matchesWorkspace: active.matchesWorkspace,
-        activeWorkerCount: active.members.filter((m) => !m.killed && m.phase === 'working').length,
+        activeWorkerCount: active.members.filter((m) => isMemberWorking(m)).length,
         totalWorkerCount: active.members.length,
         messageCount: active.totalMessageCount
       })
@@ -1844,7 +2855,7 @@ function initPanel(): void {
       selectedId,
       ...workspaceSwarms.map(
         (item) =>
-          `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`
+          `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}:${item.messageCount}`
       )
     ].join('|')
 
@@ -1858,7 +2869,9 @@ function initPanel(): void {
         const isSelected = item.swarmId === selectedId
         const dotCls = item.isActive ? 'is-working' : 'is-done'
         const title = item.title || item.swarmId
-        const count = item.isActive ? `${item.activeWorkerCount}/${item.totalWorkerCount}` : `${item.messageCount}`
+        const count = item.isActive
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount}`
+          : `${item.messageCount}`
         return `
           <button
             type="button"
@@ -1890,7 +2903,7 @@ function initPanel(): void {
         updatedAtMs: active.updatedAtMs,
         isActive: active.isActive,
         matchesWorkspace: active.matchesWorkspace,
-        activeWorkerCount: active.members.filter((m) => !m.killed && m.phase === 'working').length,
+        activeWorkerCount: active.members.filter((m) => isMemberWorking(m)).length,
         totalWorkerCount: active.members.length,
         messageCount: active.totalMessageCount
       })
@@ -1899,7 +2912,11 @@ function initPanel(): void {
     const signature = [
       selectedValue,
       snap.selectionMode,
-      ...items.map((item) => `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`)
+      snap.activeSwarmId ?? '',
+      ...items.map(
+        (item) =>
+          `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`
+      )
     ].join('|')
 
     if (signature === state.lastSelectorSignature) {
@@ -1951,6 +2968,13 @@ function initPanel(): void {
   }
 
   function renderBanners(): void {
+    const warnings = state.snapshot?.warnings ?? []
+    const sig = `${state.error && state.snapshot ? state.error : ''}::${warnings.join('|')}`
+    if (sig === state.lastBannerSignature) {
+      return
+    }
+    state.lastBannerSignature = sig
+
     const parts: string[] = []
     if (state.error && state.snapshot) {
       parts.push(`
@@ -1960,7 +2984,6 @@ function initPanel(): void {
         </div>
       `)
     }
-    const warnings = state.snapshot?.warnings ?? []
     if (warnings.length > 0) {
       parts.push(`
         <div class="banner is-warn">
@@ -1976,9 +2999,7 @@ function initPanel(): void {
     const statusBadge = item.isActive
       ? '<span class="badge is-success">Live</span>'
       : '<span class="badge">Past</span>'
-    const wsBadge = item.matchesWorkspace
-      ? '<span class="badge is-info">Workspace</span>'
-      : ''
+    const wsBadge = item.matchesWorkspace ? '<span class="badge is-info">Workspace</span>' : ''
     return `
       <button type="button" class="recent-item" data-select-swarm="${escapeHtml(item.swarmId)}">
         <div class="recent-row">
@@ -1999,9 +3020,20 @@ function initPanel(): void {
   }
 
   function renderEmpty(snap: SwarmPanelSnapshot): void {
-    const wsName = snap.workspace.displayName
-      ? ` in “${escapeHtml(snap.workspace.displayName)}”`
-      : ''
+    const sig = [
+      snap.workspace.displayName ?? '',
+      ...snap.recentSwarms.map(
+        (item) =>
+          `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}:${item.messageCount}:${item.updatedAtMs}`
+      )
+    ].join('|')
+
+    if (sig === state.lastEmptySignature) {
+      return
+    }
+    state.lastEmptySignature = sig
+
+    const wsName = snap.workspace.displayName ? ` in “${escapeHtml(snap.workspace.displayName)}”` : ''
 
     const otherLive = snap.recentSwarms.filter((item) => item.isActive && !item.matchesWorkspace)
     const workspacePast = snap.recentSwarms.filter((item) => !item.isActive && item.matchesWorkspace)
@@ -2075,10 +3107,189 @@ function initPanel(): void {
     `
   }
 
+  function renderTopologyCard(swarm: SwarmDetail): string {
+    const graph = buildHandoffGraph(swarm.members, swarm.messages)
+    if (graph.nodes.length === 0) {
+      return ''
+    }
+
+    const collapsed = state.topologyCollapsed
+    const edgeCount = graph.edges.reduce((sum, e) => sum + e.count, 0)
+    const summaryLabel = `${graph.nodes.length} nodes · ${edgeCount} handoff${edgeCount === 1 ? '' : 's'}`
+
+    if (collapsed) {
+      return `
+        <div class="card topo-card">
+          <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="false">
+            <span>Topology &amp; Handoffs</span>
+            <span>${escapeHtml(summaryLabel)} ▸</span>
+          </button>
+        </div>
+      `
+    }
+
+    const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
+    const edgeKeySet = new Set(graph.edges.map((e) => `${e.from}->${e.to}`))
+
+    const edgesSvg = graph.edges
+      .map((edge) => {
+        const from = nodeById.get(edge.from)
+        const to = nodeById.get(edge.to)
+        if (!from || !to) return ''
+        const hasReverse = edgeKeySet.has(`${edge.to}->${edge.from}`)
+        const geom = computeEdgeGeometry(from, to, hasReverse)
+        const filterTarget = to.isCoordinator && !from.isCoordinator ? from.id : to.id
+        const marker = edge.isLatest ? 'url(#agy-arrow-latest)' : 'url(#agy-arrow)'
+        const title = `${edge.from} → ${edge.to} (${edge.count}×, latest #${edge.lastSeq})`
+        const countPill =
+          edge.count > 1 || edge.isLatest
+            ? `
+              <rect class="topo-edge-count-bg" x="${(geom.labelX - 9).toFixed(1)}" y="${(geom.labelY - 6).toFixed(1)}" width="18" height="12" rx="6" />
+              <text class="topo-edge-count" x="${geom.labelX.toFixed(1)}" y="${geom.labelY.toFixed(1)}">${edge.count}</text>
+            `
+            : ''
+        return `
+          <g class="topo-edge" role="button" tabindex="0" data-topo-filter="${escapeHtml(filterTarget)}" data-topo-seq="${edge.lastSeq}" aria-label="${escapeHtml(title)}">
+            <title>${escapeHtml(title)}</title>
+            <path class="topo-edge-hit" d="${geom.d}" />
+            <path class="topo-edge-line ${edge.isLatest ? 'is-latest' : ''}" d="${geom.d}" marker-end="${marker}" />
+            ${countPill}
+          </g>
+        `
+      })
+      .join('')
+
+    const nodesSvg = graph.nodes
+      .map((node) => {
+        const r = node.isCoordinator ? 14 : 11
+        const labelY = node.y > graph.height - 28 ? node.y - r - 5 : node.y + r + 11
+        const initial = (node.label.trim().charAt(0) || '?').toUpperCase()
+        const shortLabel = truncateLabel(node.label, 14)
+        const title = `${node.label} (${node.role} · ${node.phase})`
+        const coordRing = node.isCoordinator
+          ? `<circle class="topo-node-ring" cx="${node.x}" cy="${node.y}" r="${r + 3.5}" />`
+          : ''
+        return `
+          <g class="topo-node" role="button" tabindex="0" data-topo-node="${escapeHtml(node.id)}" aria-label="${escapeHtml(title)}">
+            <title>${escapeHtml(title)}</title>
+            ${coordRing}
+            <circle class="topo-node-circle is-${node.phase}" cx="${node.x}" cy="${node.y}" r="${r}" />
+            <text class="topo-node-initial" x="${node.x}" y="${node.y}">${escapeHtml(initial)}</text>
+            <text class="topo-node-label" x="${node.x}" y="${labelY.toFixed(1)}">${escapeHtml(shortLabel)}</text>
+          </g>
+        `
+      })
+      .join('')
+
+    const recentHtml =
+      graph.recentHandoffs.length > 0
+        ? `
+          <div class="topo-handoffs-list">
+            ${graph.recentHandoffs
+              .map((h) => {
+                const filterTarget = h.to === 'coordinator' && h.from !== 'coordinator' ? h.from : h.to
+                return `
+                  <button
+                    type="button"
+                    class="topo-handoff-btn"
+                    data-topo-filter="${escapeHtml(filterTarget)}"
+                    data-topo-seq="${h.seq}"
+                    title="Inspect ${escapeHtml(h.from)} → ${escapeHtml(h.to)} (#${h.seq}) on Board"
+                  >
+                    <span class="topo-handoff-route">${escapeHtml(h.from)} → ${escapeHtml(h.to)}</span>
+                    <span class="topo-handoff-seq">#${h.seq}</span>
+                  </button>
+                `
+              })
+              .join('')}
+          </div>
+        `
+        : '<div class="muted-note">No @mention handoffs recorded yet.</div>'
+
+    return `
+      <div class="card topo-card">
+        <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="true">
+          <span>Topology &amp; Handoffs</span>
+          <span>${escapeHtml(summaryLabel)} ▾</span>
+        </button>
+        <div class="topo-svg-wrap">
+          <svg class="topo-svg" viewBox="0 0 ${graph.width} ${graph.height}" role="img" aria-label="Swarm topology and mention handoffs">
+            <defs>
+              <marker id="agy-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-muted-foreground, #9ca3af)" />
+              </marker>
+              <marker id="agy-arrow-latest" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-primary, #3b82f6)" />
+              </marker>
+            </defs>
+            ${edgesSvg}
+            ${nodesSvg}
+          </svg>
+        </div>
+        ${recentHtml}
+      </div>
+    `
+  }
+
   function renderOverview(swarm: SwarmDetail): void {
+    const highlights = swarm.messages.slice(-3).reverse()
+    const escalateMsgs = swarm.messages.filter((m) => m.kind === 'escalate')
+    const stallMsgs = swarm.messages.filter((m) => m.kind === 'stall')
+
+    const expandedHighlights = highlights
+      .filter((m) => state.expandedMsgSeqs.has(m.seq))
+      .map((m) => m.seq)
+      .join(',')
+
+    const sig = [
+      swarm.swarmId,
+      swarm.title,
+      swarm.updatedAtMs,
+      swarm.totalMessageCount,
+      swarm.plan?.goalTitle ?? '',
+      swarm.plan?.goalLine ?? '',
+      (swarm.plan?.threads ?? []).map((t) => `${t.id}:${t.title}:${t.tasks.join(',')}`).join(';'),
+      swarm.members.map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}`).join(';'),
+      swarm.narrator?.updatedAt ?? '',
+      swarm.narrator?.headline ?? '',
+      swarm.narrator?.summary ?? '',
+      escalateMsgs.map((m) => m.seq).join(','),
+      stallMsgs.map((m) => m.seq).join(','),
+      swarm.messages.map((m) => `${m.seq}:${m.agent}:${m.mentions.join(',')}`).join(';'),
+      highlights.map((m) => `${m.seq}:${m.kind}:${m.text.length}:${m.time}`).join(';'),
+      expandedHighlights,
+      state.topologyCollapsed ? '1' : '0'
+    ].join('|')
+
+    if (sig === state.lastOverviewSignature) {
+      return
+    }
+    state.lastOverviewSignature = sig
+
     const progress = computePhaseProgress(swarm.plan, swarm.members)
     const goalTitle = swarm.plan?.goalTitle || swarm.title || swarm.swarmId
     const goalLine = swarm.plan?.goalLine || ''
+
+    const alertParts: string[] = []
+    if (escalateMsgs.length > 0) {
+      const latest = escalateMsgs[escalateMsgs.length - 1]
+      alertParts.push(`
+        <button type="button" class="alert-banner-btn is-danger" data-filter-kind="escalate">
+          <span class="banner-text"><strong>${escalateMsgs.length} escalate</strong> · latest by ${escapeHtml(latest.agent)} (#${latest.seq})</span>
+          <span class="alert-banner-cta">Inspect →</span>
+        </button>
+      `)
+    }
+    if (stallMsgs.length > 0) {
+      const latest = stallMsgs[stallMsgs.length - 1]
+      alertParts.push(`
+        <button type="button" class="alert-banner-btn is-warn" data-filter-kind="stall">
+          <span class="banner-text"><strong>${stallMsgs.length} stall</strong> · latest by ${escapeHtml(latest.agent)} (#${latest.seq})</span>
+          <span class="alert-banner-cta">Inspect →</span>
+        </button>
+      `)
+    }
+    const alertsHtml = alertParts.join('')
 
     const goalHtml = `
       <div class="card">
@@ -2111,6 +3322,8 @@ function initPanel(): void {
         </div>
       </div>
     `
+
+    const topologyHtml = renderTopologyCard(swarm)
 
     const threadsHtml =
       progress.threads.length > 0
@@ -2157,7 +3370,9 @@ function initPanel(): void {
 
     const narratorHeadline = swarm.narrator?.headline?.trim() ?? ''
     const narratorSummary = swarm.narrator?.summary?.trim() ?? ''
-    const narratorUpdated = swarm.narrator?.updatedAt ? formatRelativeTime(swarm.narrator.updatedAt) : ''
+    const narratorUpdated = swarm.narrator?.updatedAt
+      ? formatRelativeTime(swarm.narrator.updatedAt)
+      : ''
     const narratorHtml =
       narratorHeadline || narratorSummary
         ? `
@@ -2172,7 +3387,6 @@ function initPanel(): void {
         `
         : ''
 
-    const highlights = swarm.messages.slice(-3).reverse()
     const highlightsHtml = `
       <div>
         <div class="section-heading">
@@ -2187,39 +3401,137 @@ function initPanel(): void {
       </div>
     `
 
-    dom.overviewView.innerHTML = `${goalHtml}${metricsHtml}${threadsHtml}${narratorHtml}${highlightsHtml}`
+    dom.overviewView.innerHTML = `${alertsHtml}${goalHtml}${metricsHtml}${topologyHtml}${threadsHtml}${narratorHtml}${highlightsHtml}`
+  }
+
+  function renderMembersPhasePills(members: readonly SwarmMember[]): void {
+    const counts: Record<MemberPhaseFilter, number> = {
+      all: members.length,
+      working: 0,
+      waiting: 0,
+      done: 0
+    }
+    for (const member of members) {
+      const cat = classifyMemberPhase(member)
+      if (cat === 'working') counts.working += 1
+      else if (cat === 'waiting') counts.waiting += 1
+      else if (cat === 'done') counts.done += 1
+    }
+
+    const sig = `${state.membersPhaseFilter}:${counts.all}:${counts.working}:${counts.waiting}:${counts.done}`
+    if (sig === state.lastMembersPhasePillsSignature) {
+      return
+    }
+    state.lastMembersPhasePillsSignature = sig
+
+    dom.membersPhasePills.innerHTML = MEMBER_PHASE_OPTIONS.map((opt) => {
+      const activeCls = state.membersPhaseFilter === opt.id ? 'is-active' : ''
+      const count = counts[opt.id]
+      return `<button type="button" class="filter-chip ${activeCls}" data-phase-filter="${opt.id}" aria-pressed="${state.membersPhaseFilter === opt.id ? 'true' : 'false'}">${opt.label} (${count})</button>`
+    }).join('')
   }
 
   function renderMembers(): void {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) {
-      dom.membersView.innerHTML = ''
+      dom.membersList.innerHTML = ''
+      state.lastMembersListSignature = ''
       return
     }
 
+    if (
+      dom.membersSearchInput.value !== state.membersSearchQuery &&
+      document.activeElement !== dom.membersSearchInput
+    ) {
+      dom.membersSearchInput.value = state.membersSearchQuery
+    }
+
+    renderMembersPhasePills(swarm.members)
+
+    const tailSeq =
+      swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1].seq : 0
+
+    const query = state.membersSearchQuery.trim().toLowerCase()
+    const filtered = swarm.members.filter((member) => {
+      if (state.membersPhaseFilter !== 'all') {
+        const cat = classifyMemberPhase(member)
+        if (cat !== state.membersPhaseFilter) return false
+      }
+      if (!query) return true
+      const modelLabel = formatModelLabel(member.model).toLowerCase()
+      const wsBase = decodeWorkspaceBasename(member.workspacePath).toLowerCase()
+      return (
+        member.name.toLowerCase().includes(query) ||
+        member.role.toLowerCase().includes(query) ||
+        member.model.toLowerCase().includes(query) ||
+        modelLabel.includes(query) ||
+        member.wakeMode.toLowerCase().includes(query) ||
+        member.workspaceMode.toLowerCase().includes(query) ||
+        wsBase.includes(query)
+      )
+    })
+
+    const sorted = [...filtered].sort((a, b) => {
+      const diff =
+        memberSortWeight(a.phase, a.killed, a.role) -
+        memberSortWeight(b.phase, b.killed, b.role)
+      return diff !== 0 ? diff : a.name.localeCompare(b.name)
+    })
+
+    const expandedEntry = state.expandedMember
+      ? state.transcripts.get(transcriptKey(swarm.swarmId, state.expandedMember))
+      : undefined
+    const expandedSteps = expandedEntry?.data?.steps ?? []
+    const lastStep = expandedSteps.length > 0 ? expandedSteps[expandedSteps.length - 1] : null
+
+    const sig = [
+      swarm.swarmId,
+      tailSeq,
+      state.expandedMember ?? '',
+      state.showTranscriptThinking ? '1' : '0',
+      state.transcriptExpanded ? '1' : '0',
+      state.transcriptCopiedFeedback ? '1' : '0',
+      expandedEntry
+        ? `${expandedEntry.loading ? 1 : 0}:${expandedEntry.error ?? ''}:${expandedSteps.length}:${expandedEntry.data?.truncatedFromTail ? 1 : 0}:${lastStep?.stepIndex ?? 0}:${lastStep?.status ?? ''}:${lastStep?.summary.length ?? 0}`
+        : 'none',
+      sorted
+        .map(
+          (m) =>
+            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.wakeMode}:${m.workspaceMode}:${m.workspacePath ?? ''}:${m.waitSince}:${m.lastReadSeq}`
+        )
+        .join(';')
+    ].join('|')
+
+    if (sig === state.lastMembersListSignature) {
+      return
+    }
+    state.lastMembersListSignature = sig
+
     if (swarm.members.length === 0) {
-      dom.membersView.innerHTML = '<div class="card muted-note">No members registered in this Swarm.</div>'
+      dom.membersList.innerHTML =
+        '<div class="card muted-note">No members registered in this Swarm.</div>'
+      return
+    }
+
+    if (sorted.length === 0) {
+      dom.membersList.innerHTML =
+        '<div class="card muted-note">No members match the current filter.</div>'
       return
     }
 
     const prevMainScroll = dom.main.scrollTop
     const existingTranscriptScrolls = new Map<string, number>()
-    dom.membersView.querySelectorAll('[data-transcript-scroll]').forEach((el) => {
+    dom.membersList.querySelectorAll('[data-transcript-scroll]').forEach((el) => {
       if (el instanceof HTMLElement && el.dataset.transcriptScroll) {
         existingTranscriptScrolls.set(el.dataset.transcriptScroll, el.scrollTop)
       }
     })
 
-    const sorted = [...swarm.members].sort((a, b) => {
-      const diff = memberSortWeight(a.phase, a.killed, a.role) - memberSortWeight(b.phase, b.killed, b.role)
-      return diff !== 0 ? diff : a.name.localeCompare(b.name)
-    })
-
-    dom.membersView.innerHTML = sorted
-      .map((member) => renderMemberCard(swarm.swarmId, member))
+    dom.membersList.innerHTML = sorted
+      .map((member) => renderMemberCard(swarm.swarmId, member, tailSeq))
       .join('')
 
-    dom.membersView.querySelectorAll('[data-transcript-scroll]').forEach((el) => {
+    dom.membersList.querySelectorAll('[data-transcript-scroll]').forEach((el) => {
       if (el instanceof HTMLElement && el.dataset.transcriptScroll) {
         const saved = existingTranscriptScrolls.get(el.dataset.transcriptScroll)
         if (typeof saved === 'number') {
@@ -2230,40 +3542,44 @@ function initPanel(): void {
     dom.main.scrollTop = prevMainScroll
   }
 
-  function renderMemberCard(swarmId: string, member: SwarmMember): string {
+  function renderMemberCard(swarmId: string, member: SwarmMember, tailSeq: number): string {
     const phaseCat = classifyMemberPhase(member)
     const phaseLabel = member.killed ? 'killed' : member.phase
     const phaseBadgeCls =
-      phaseCat === 'working'
-        ? 'is-success'
-        : phaseCat === 'waiting'
-          ? 'is-warn'
-          : ''
+      phaseCat === 'working' ? 'is-success' : phaseCat === 'waiting' ? 'is-warn' : ''
 
     const modelLabel = formatModelLabel(member.model)
     const wsBase = decodeWorkspaceBasename(member.workspacePath)
     const wsDecodedFull = member.workspacePath ? safeDecodeUriComponent(member.workspacePath) : ''
     const isExpanded = state.expandedMember === member.name
+    const unread = tailSeq > member.lastReadSeq ? tailSeq - member.lastReadSeq : 0
+    const waitLabel = member.waitSince > 0 ? formatWaitSince(member.waitSince) : ''
 
     const drawerHtml = isExpanded ? renderTranscriptDrawer(swarmId, member.name) : ''
 
     return `
-      <div class="card member-card">
-        <button type="button" class="member-toggle" data-toggle-member="${escapeHtml(member.name)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
-          <div class="member-row">
-            <span class="phase-dot is-${phaseCat}"></span>
-            <span class="member-name" title="${escapeHtml(member.name)}">${escapeHtml(member.name)}</span>
-            <span class="badge">${escapeHtml(member.role || 'worker')}</span>
-            <span class="badge ${phaseBadgeCls}">${escapeHtml(phaseLabel)}</span>
-            <span class="member-chevron">${isExpanded ? '▾' : '▸'}</span>
-          </div>
-          <div class="member-meta">
-            ${modelLabel ? `<span class="mono-tag" title="${escapeHtml(member.model)}">${escapeHtml(modelLabel)}</span>` : ''}
-            <span class="badge">${escapeHtml(member.workspaceMode || 'inherit')}</span>
-            ${member.workspacePath ? `<span class="mono-tag" title="${escapeHtml(wsDecodedFull)}">${escapeHtml(wsBase)}</span>` : ''}
-            <span>read #${member.lastReadSeq}</span>
-          </div>
-        </button>
+      <div class="card member-card" data-member-card="${escapeHtml(member.name)}">
+        <div class="member-header">
+          <button type="button" class="member-toggle" data-toggle-member="${escapeHtml(member.name)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+            <div class="member-row">
+              <span class="phase-dot is-${phaseCat}"></span>
+              <span class="member-name" title="${escapeHtml(member.name)}">${escapeHtml(member.name)}</span>
+              <span class="badge">${escapeHtml(member.role || 'worker')}</span>
+              <span class="badge ${phaseBadgeCls}">${escapeHtml(phaseLabel)}</span>
+              ${unread > 0 ? `<span class="badge is-warn" title="Unread board messages">+${unread} unread</span>` : ''}
+              <span class="member-chevron">${isExpanded ? '▾' : '▸'}</span>
+            </div>
+            <div class="member-meta">
+              ${modelLabel ? `<span class="mono-tag" title="${escapeHtml(member.model)}">${escapeHtml(modelLabel)}</span>` : ''}
+              <span class="badge">${escapeHtml(member.workspaceMode || 'inherit')}</span>
+              ${member.wakeMode ? `<span class="badge">wake: ${escapeHtml(member.wakeMode)}</span>` : ''}
+              ${member.workspacePath ? `<span class="mono-tag" title="${escapeHtml(wsDecodedFull)}">${escapeHtml(wsBase)}</span>` : ''}
+              <span>read #${member.lastReadSeq}</span>
+              ${waitLabel ? `<span>· ${escapeHtml(waitLabel)}</span>` : ''}
+            </div>
+          </button>
+          <button type="button" class="member-board-btn" data-member-board="${escapeHtml(member.name)}" title="Filter Board by ${escapeHtml(member.name)}">Board</button>
+        </div>
         ${drawerHtml}
       </div>
     `
@@ -2273,6 +3589,7 @@ function initPanel(): void {
     const key = transcriptKey(swarmId, memberName)
     const entry = state.transcripts.get(key)
     const escapedName = escapeHtml(memberName)
+    const hasSteps = Boolean(entry?.data && entry.data.steps.length > 0)
 
     let bodyHtml = ''
     if (!entry || entry.loading) {
@@ -2295,7 +3612,7 @@ function initPanel(): void {
       const steps = entry.data.steps
       bodyHtml = `
         ${entry.data.truncatedFromTail ? '<div class="muted-note">Showing tail window (latest steps from last 64 KiB).</div>' : ''}
-        <div class="transcript-steps" data-transcript-scroll="${escapedName}">
+        <div class="transcript-steps ${state.transcriptExpanded ? 'is-expanded' : ''}" data-transcript-scroll="${escapedName}">
           ${steps.map((step) => renderTranscriptStep(step)).join('')}
         </div>
       `
@@ -2305,7 +3622,12 @@ function initPanel(): void {
       <div class="transcript-drawer">
         <div class="transcript-head">
           <span class="transcript-title">Live Transcript</span>
-          <button type="button" class="icon-btn" data-refresh-transcript="${escapedName}" title="Refresh transcript" aria-label="Refresh transcript">${SVG_REFRESH}</button>
+          <div class="transcript-actions">
+            <button type="button" class="mini-btn" data-action="toggle-thinking" aria-pressed="${state.showTranscriptThinking ? 'true' : 'false'}" title="Toggle thinking preview">Thinking</button>
+            <button type="button" class="mini-btn" data-action="toggle-transcript-height" aria-pressed="${state.transcriptExpanded ? 'true' : 'false'}" title="Toggle transcript drawer height">${state.transcriptExpanded ? 'Compact' : 'Expand'}</button>
+            ${hasSteps ? `<button type="button" class="mini-btn" data-copy-transcript="${escapedName}" title="Copy transcript">${SVG_COPY}<span>${state.transcriptCopiedFeedback ? 'Copied' : 'Copy'}</span></button>` : ''}
+            <button type="button" class="icon-btn" data-refresh-transcript="${escapedName}" title="Refresh transcript" aria-label="Refresh transcript">${SVG_REFRESH}</button>
+          </div>
         </div>
         ${bodyHtml}
       </div>
@@ -2334,17 +3656,57 @@ function initPanel(): void {
           ${rel ? `<span style="margin-left:auto;">${escapeHtml(rel)}</span>` : ''}
         </div>
         ${step.summary ? `<div class="step-summary">${escapeHtml(step.summary)}</div>` : ''}
-        ${step.thinkingPreview ? `<div class="step-thinking">${escapeHtml(step.thinkingPreview)}</div>` : ''}
+        ${state.showTranscriptThinking && step.thinkingPreview ? `<div class="step-thinking">${escapeHtml(step.thinkingPreview)}</div>` : ''}
       </div>
     `
   }
 
   function renderBoardControls(): void {
-    if (dom.boardSearchInput.value !== state.searchQuery && document.activeElement !== dom.boardSearchInput) {
+    if (
+      dom.boardSearchInput.value !== state.searchQuery &&
+      document.activeElement !== dom.boardSearchInput
+    ) {
       dom.boardSearchInput.value = state.searchQuery
     }
     dom.boardAutoScrollBtn.setAttribute('aria-pressed', state.autoScroll ? 'true' : 'false')
-    dom.boardCopyBtn.innerHTML = `${SVG_COPY}<span>${state.copiedFeedback ? 'Copied' : 'Copy'}</span>`
+    const nextCopyText = state.copiedFeedback ? 'Copied' : 'Copy'
+    if (dom.boardCopyLabel.textContent !== nextCopyText) {
+      dom.boardCopyLabel.textContent = nextCopyText
+    }
+  }
+
+  function renderBoardKindChips(): void {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) {
+      dom.boardKindChips.innerHTML = ''
+      state.lastKindChipsSignature = ''
+      return
+    }
+
+    const counts: Record<BoardKindFilter, number> = {
+      all: swarm.messages.length,
+      brief: 0,
+      done: 0,
+      stall: 0,
+      escalate: 0,
+      message: 0
+    }
+    for (const msg of swarm.messages) {
+      counts[msg.kind] = (counts[msg.kind] ?? 0) + 1
+    }
+
+    const sig = `${state.filterKind}:${counts.all}:${counts.brief}:${counts.done}:${counts.stall}:${counts.escalate}`
+    if (sig === state.lastKindChipsSignature) {
+      return
+    }
+    state.lastKindChipsSignature = sig
+
+    dom.boardKindChips.innerHTML = BOARD_KIND_OPTIONS.map((kind) => {
+      const isActive = state.filterKind === kind
+      const count = counts[kind]
+      const label = kind === 'all' ? 'All' : count > 0 ? `${kind} (${count})` : kind
+      return `<button type="button" class="filter-chip ${isActive ? 'is-active' : ''}" data-kind-filter="${kind}" aria-pressed="${isActive ? 'true' : 'false'}">${escapeHtml(label)}</button>`
+    }).join('')
   }
 
   function renderBoardChips(): void {
@@ -2368,6 +3730,12 @@ function initPanel(): void {
         seen.add(msg.agent)
         agents.push(msg.agent)
       }
+      for (const mention of msg.mentions) {
+        if (mention && !seen.has(mention) && mention.toLowerCase() !== 'all') {
+          seen.add(mention)
+          agents.push(mention)
+        }
+      }
     }
 
     if (state.filterAgent !== 'all' && !seen.has(state.filterAgent)) {
@@ -2383,8 +3751,8 @@ function initPanel(): void {
     dom.boardChips.innerHTML = agents
       .map((agent) => {
         const activeCls = state.filterAgent === agent ? 'is-active' : ''
-        const label = agent === 'all' ? 'All' : agent
-        return `<button type="button" class="filter-chip ${activeCls}" data-agent-filter="${escapeHtml(agent)}">${escapeHtml(label)}</button>`
+        const label = agent === 'all' ? 'All agents' : agent
+        return `<button type="button" class="filter-chip ${activeCls}" data-agent-filter="${escapeHtml(agent)}" aria-pressed="${state.filterAgent === agent ? 'true' : 'false'}">${escapeHtml(label)}</button>`
       })
       .join('')
   }
@@ -2393,52 +3761,94 @@ function initPanel(): void {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) {
       dom.boardList.innerHTML = ''
+      state.lastBoardListSignature = ''
       return false
     }
 
     const filtered = filterBoardMessages(swarm.messages, {
       agent: state.filterAgent,
+      kind: state.filterKind,
       query: state.searchQuery
     })
 
-    const tailSeq = swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1].seq : 0
-    const hasNewMessages = tailSeq > state.lastRenderedBoardTailSeq
+    const prevTailSeq = state.lastRenderedBoardTailSeq
+    const tailSeq =
+      swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1].seq : 0
+    const newVisibleCount =
+      prevTailSeq > 0 ? filtered.filter((msg) => msg.seq > prevTailSeq).length : 0
+    const hasNewMessages = tailSeq > prevTailSeq
     state.lastRenderedBoardTailSeq = tailSeq
 
-    const truncatedNotice = swarm.messagesTruncated
-      ? `<div class="muted-note">Showing latest ${swarm.messages.length} of ${swarm.totalMessageCount} messages.</div>`
-      : ''
+    const expandedVisible = filtered
+      .filter((msg) => state.expandedMsgSeqs.has(msg.seq))
+      .map((msg) => msg.seq)
+      .join(',')
 
-    if (filtered.length === 0) {
-      const emptyMsg =
-        swarm.messages.length === 0
-          ? 'No board messages yet.'
-          : 'No board messages match the current filter.'
-      dom.boardList.innerHTML = `${truncatedNotice}<div class="card muted-note">${emptyMsg}</div>`
+    const sig = [
+      swarm.swarmId,
+      swarm.messagesTruncated ? '1' : '0',
+      swarm.totalMessageCount,
+      state.filterAgent,
+      state.filterKind,
+      state.searchQuery,
+      expandedVisible,
+      filtered
+        .map((m) => `${m.seq}:${m.agent}:${m.kind}:${m.truncated ? 1 : 0}:${m.time}:${m.text}`)
+        .join('\u001e')
+    ].join('\u001f')
+
+    if (sig !== state.lastBoardListSignature) {
+      state.lastBoardListSignature = sig
+
+      const truncatedNotice = swarm.messagesTruncated
+        ? `<div class="muted-note">Showing latest ${swarm.messages.length} of ${swarm.totalMessageCount} messages.</div>`
+        : ''
+
+      if (filtered.length === 0) {
+        const emptyMsg =
+          swarm.messages.length === 0
+            ? 'No board messages yet.'
+            : 'No board messages match the current filter.'
+        dom.boardList.innerHTML = `${truncatedNotice}<div class="card muted-note">${emptyMsg}</div>`
+      } else {
+        dom.boardList.innerHTML = `${truncatedNotice}${filtered.map((msg) => renderBoardMessageCard(msg)).join('')}`
+      }
+    }
+
+    if (state.activeTab !== 'board') {
       return false
     }
 
-    dom.boardList.innerHTML = `${truncatedNotice}${filtered.map((msg) => renderBoardMessageCard(msg)).join('')}`
-
-    if (allowAutoScroll && state.autoScroll && hasNewMessages && state.activeTab === 'board') {
-      dom.main.scrollTop = dom.main.scrollHeight
+    if (state.autoScroll && allowAutoScroll && hasNewMessages) {
+      scrollBoardToBottom(false)
       return true
     }
+
+    if (newVisibleCount > 0 && !isNearBottom()) {
+      state.unseenBoardCount += newVisibleCount
+      updateNewMsgsButton()
+    } else if (isNearBottom()) {
+      state.unseenBoardCount = 0
+      updateNewMsgsButton()
+    }
+
     return false
   }
 
   function renderBoardMessageCard(msg: BoardMessage): string {
     const kindCls = kindBadgeClass(msg.kind)
     const kindHtml =
-      msg.kind !== 'message'
-        ? `<span class="badge ${kindCls}">${escapeHtml(msg.kind)}</span>`
-        : ''
-    const truncHtml = msg.truncated
-      ? '<span class="badge is-warn">truncated</span>'
+      msg.kind !== 'message' ? `<span class="badge ${kindCls}">${escapeHtml(msg.kind)}</span>` : ''
+    const truncHtml = msg.truncated ? '<span class="badge is-warn">truncated</span>' : ''
+    const isLong = isLongBoardMessage(msg.text)
+    const isExpanded = state.expandedMsgSeqs.has(msg.seq)
+    const collapsedCls = isLong && !isExpanded ? 'is-collapsed' : ''
+    const expandBtnHtml = isLong
+      ? `<button type="button" class="msg-expand-btn" data-toggle-msg-seq="${msg.seq}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? 'Show less' : 'Show more'}</button>`
       : ''
 
     return `
-      <article class="card msg-card" data-msg-seq="${msg.seq}">
+      <article class="card msg-card kind-${escapeHtml(msg.kind)}" data-msg-seq="${msg.seq}">
         <div class="msg-head">
           <span class="msg-seq">#${msg.seq}</span>
           <span class="msg-agent">${escapeHtml(msg.agent)}</span>
@@ -2446,23 +3856,29 @@ function initPanel(): void {
           ${truncHtml}
           <span class="msg-time" title="${escapeHtml(msg.time)}">${escapeHtml(formatRelativeTime(msg.time))}</span>
         </div>
-        <div class="msg-body">${renderBoardTextHtml(msg.text)}</div>
+        <div class="msg-body ${collapsedCls}">${renderBoardMarkdownHtml(msg.text)}</div>
+        ${expandBtnHtml}
       </article>
     `
   }
 
   function render(): void {
     const prevScrollTop = dom.main.scrollTop
-    const wasNearBottom =
-      dom.main.scrollHeight - dom.main.scrollTop - dom.main.clientHeight < 36
+    const wasNearBottom = isNearBottom()
+    const switchedTab = state.lastRenderedTab !== state.activeTab
 
     renderHeaderControls()
     renderBanners()
 
     const showLoading = state.initialLoading && !state.snapshot
     const showErrorFull = !state.initialLoading && !state.snapshot && state.error !== null
-    const showEmpty = !showLoading && !showErrorFull && state.snapshot !== null && state.snapshot.activeSwarm === null
-    const activeSwarm = !showLoading && !showErrorFull ? state.snapshot?.activeSwarm ?? null : null
+    const showEmpty =
+      !showLoading &&
+      !showErrorFull &&
+      state.snapshot !== null &&
+      state.snapshot.activeSwarm === null
+    const activeSwarm =
+      !showLoading && !showErrorFull ? state.snapshot?.activeSwarm ?? null : null
 
     dom.loadingView.classList.toggle('is-hidden', !showLoading)
     dom.errorView.classList.toggle('is-hidden', !showErrorFull)
@@ -2487,6 +3903,7 @@ function initPanel(): void {
 
     const switchedSwarm = state.lastRenderedSwarmId !== activeSwarm.swarmId
     state.lastRenderedSwarmId = activeSwarm.swarmId
+    state.lastRenderedTab = state.activeTab
 
     let didAutoScroll = false
     if (state.activeTab === 'overview') {
@@ -2495,19 +3912,22 @@ function initPanel(): void {
       renderMembers()
     } else {
       renderBoardControls()
+      renderBoardKindChips()
       renderBoardChips()
-      didAutoScroll = renderBoardMessages(switchedSwarm || wasNearBottom)
+      didAutoScroll = renderBoardMessages(switchedSwarm || switchedTab || wasNearBottom)
     }
 
-    if (switchedSwarm) {
+    if (switchedSwarm || switchedTab) {
       if (state.activeTab === 'board' && state.autoScroll) {
-        dom.main.scrollTop = dom.main.scrollHeight
+        scrollBoardToBottom(false)
       } else {
         dom.main.scrollTop = 0
       }
-    } else if (!didAutoScroll) {
+    } else if (!didAutoScroll && dom.main.scrollTop !== prevScrollTop) {
       dom.main.scrollTop = prevScrollTop
     }
+
+    updateNewMsgsButton()
   }
 
   orca.on('theme', ({ colorScheme }) => {

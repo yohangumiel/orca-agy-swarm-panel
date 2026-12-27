@@ -12,12 +12,13 @@ import {
   collectSessionCorrelation,
   DEFAULT_ACTIVE_STALE_MS,
   discoverSwarms,
-  resolveBrainRoots,
+  resolveBrainRootsAsync,
   resolveFocusedWorkspace,
   resolveOrcaUserDataPath,
   type BrainRootConfig,
   type DiscoveredSwarmRecord,
-  type RecentAgentStatusEvent
+  type RecentAgentStatusEvent,
+  type SwarmDiscoveryCache
 } from './discovery'
 import {
   enforceSnapshotBudget,
@@ -37,8 +38,14 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000
 const WATCH_DEBOUNCE_MS = 150
 const RECENT_EVENT_TTL_MS = 10 * 60 * 1000
 const MAX_RECENT_EVENTS = 100
+const MAX_STATUS_BAR_TEXT_CHARS = 64
+const MAX_STATUS_BAR_TOOLTIP_CHARS = 256
+const MAX_WATCHED_SLOT_ROOTS = 8
+const VALID_PLUGIN_KEY_RE = /^[a-zA-Z0-9._-]+$/
 export const AUTO_OPENED_SWARM_IDS_STORAGE_KEY = 'autoOpenedSwarmIds'
 export const MAX_PERSISTED_AUTO_OPENED_IDS = 50
+export const AUTO_OPEN_MAX_ATTEMPTS = 3
+export const AUTO_OPEN_BASE_BACKOFF_MS = 5_000
 
 export interface PluginSettings {
   autoOpenOnSwarmStart: boolean
@@ -105,22 +112,27 @@ export function parsePluginSettings(raw: Record<string, JsonValue> | undefined):
 
 const defaultCliRunner: CliRunner = (command, args) =>
   new Promise((resolve) => {
-    execFile(command, [...args], { timeout: 5000, maxBuffer: 512 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const exitCode = isRecord(err) && typeof err.code === 'number' ? err.code : 1
+    execFile(
+      command,
+      [...args],
+      { timeout: 5000, maxBuffer: 512 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          const exitCode = isRecord(err) && typeof err.code === 'number' ? err.code : 1
+          resolve({
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' && stderr.length > 0 ? stderr : err.message,
+            exitCode
+          })
+          return
+        }
         resolve({
           stdout: typeof stdout === 'string' ? stdout : '',
-          stderr: typeof stderr === 'string' && stderr.length > 0 ? stderr : err.message,
-          exitCode
+          stderr: typeof stderr === 'string' ? stderr : '',
+          exitCode: 0
         })
-        return
       }
-      resolve({
-        stdout: typeof stdout === 'string' ? stdout : '',
-        stderr: typeof stderr === 'string' ? stderr : '',
-        exitCode: 0
-      })
-    })
+    )
   })
 
 export function resolveOrcaCliCommand(options?: {
@@ -144,6 +156,11 @@ export function resolveOrcaCliCommand(options?: {
     if (exists(winCli)) {
       return winCli
     }
+    const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || 'C:\\Program Files'
+    const programFilesCli = path.join(programFiles, 'orca', 'resources', 'bin', 'orca.exe')
+    if (exists(programFilesCli)) {
+      return programFilesCli
+    }
   }
   if (exists(DEFAULT_ORCA_MAC_CLI)) {
     return DEFAULT_ORCA_MAC_CLI
@@ -151,11 +168,22 @@ export function resolveOrcaCliCommand(options?: {
   return 'orca'
 }
 
+function sanitizePluginKey(raw: string | null): string | null {
+  if (!raw) {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || !VALID_PLUGIN_KEY_RE.test(trimmed)) {
+    return null
+  }
+  return trimmed
+}
+
 export function extractPluginKeyFromPath(modulePath: string): string | null {
   const normalized = modulePath.replace(/\\/g, '/')
   const match = /\/plugins\/([^/]+)\//.exec(normalized)
-  if (match && match[1] && match[1].trim().length > 0) {
-    return match[1].trim()
+  if (match && match[1]) {
+    return sanitizePluginKey(match[1])
   }
   return null
 }
@@ -188,7 +216,7 @@ function extractPluginKeyFromListJson(stdout: string): string | null {
 
   for (const item of entries) {
     if (!isRecord(item)) continue
-    const pluginKey = readNonEmptyString(item, 'pluginKey', 'key')
+    const pluginKey = sanitizePluginKey(readNonEmptyString(item, 'pluginKey', 'key'))
     const id =
       readNonEmptyString(item, 'id') ??
       (isRecord(item.manifest) ? readNonEmptyString(item.manifest, 'id') : null)
@@ -202,15 +230,15 @@ function extractPluginKeyFromListJson(stdout: string): string | null {
   return null
 }
 
-export async function resolveOwnPluginKey(options?: {
+async function resolveOwnPluginKeyWithStatus(options?: {
   modulePath?: string
   orcaCli?: string
   cliRunner?: CliRunner
-}): Promise<string> {
+}): Promise<{ pluginKey: string; fromFallback: boolean }> {
   const modulePath = options?.modulePath ?? getCurrentModulePath()
   const fromPath = extractPluginKeyFromPath(modulePath)
   if (fromPath) {
-    return fromPath
+    return { pluginKey: fromPath, fromFallback: false }
   }
 
   const orcaCli = options?.orcaCli ?? resolveOrcaCliCommand()
@@ -221,14 +249,23 @@ export async function resolveOwnPluginKey(options?: {
     if (res.exitCode === 0 && res.stdout.trim().length > 0) {
       const discovered = extractPluginKeyFromListJson(res.stdout)
       if (discovered) {
-        return discovered
+        return { pluginKey: discovered, fromFallback: false }
       }
     }
   } catch {
-    // Fall back to local key below.
+    // Fall back to local key below without caching it permanently.
   }
 
-  return FALLBACK_PLUGIN_KEY
+  return { pluginKey: FALLBACK_PLUGIN_KEY, fromFallback: true }
+}
+
+export async function resolveOwnPluginKey(options?: {
+  modulePath?: string
+  orcaCli?: string
+  cliRunner?: CliRunner
+}): Promise<string> {
+  const { pluginKey } = await resolveOwnPluginKeyWithStatus(options)
+  return pluginKey
 }
 
 function computeSnapshotFingerprint(snapshot: SwarmPanelSnapshot): string {
@@ -261,9 +298,14 @@ interface WorkerRuntime {
   lastSnapshotFingerprint: string
   lastStatusBarSignature: string
   autoOpenedSwarmIds: Set<string>
+  autoOpenInFlight: Set<string>
+  autoOpenFailures: Map<string, { attempts: number; nextRetryAtMs: number }>
+  discoveryCache: SwarmDiscoveryCache
   cachedPluginKey: string | null
   refreshInFlight: Promise<SwarmPanelSnapshot> | null
   refreshPending: boolean
+  refreshPendingPostIfChanged: boolean
+  refreshPendingForcePost: boolean
 }
 
 let activeRuntime: WorkerRuntime | null = null
@@ -285,11 +327,11 @@ function getNowMs(): number {
   return runtimeOverrides.now ? runtimeOverrides.now() : Date.now()
 }
 
-function getBrainRootsForRuntime(rt: WorkerRuntime): readonly BrainRootConfig[] {
+async function getBrainRootsForRuntime(rt: WorkerRuntime): Promise<readonly BrainRootConfig[]> {
   if (runtimeOverrides.brainRoots) {
     return runtimeOverrides.brainRoots
   }
-  return resolveBrainRoots({
+  return resolveBrainRootsAsync({
     extraBrainPaths: rt.settings.extraBrainPaths,
     env: runtimeOverrides.env,
     homeDir: runtimeOverrides.homeDir,
@@ -311,6 +353,13 @@ function pickActiveSwarmForWorkspace(
   swarms: readonly DiscoveredSwarmRecord[]
 ): DiscoveredSwarmRecord | null {
   return swarms.find((item) => item.summary.isActive && item.summary.matchesWorkspace) ?? null
+}
+
+function truncateStatusBarField(value: string, maxChars: number): string {
+  if (value.length <= maxChars) {
+    return value
+  }
+  return `${value.slice(0, Math.max(1, maxChars - 1))}…`
 }
 
 function computeStatusBarPayload(
@@ -357,9 +406,14 @@ function computeStatusBarPayload(
     tone = 'accent'
   }
 
-  const text =
-    totalWorkers > 0 ? `Swarm ${workingCount}/${totalWorkers}` : 'Swarm Active'
-  const tooltip = `${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`
+  const text = truncateStatusBarField(
+    totalWorkers > 0 ? `Swarm ${workingCount}/${totalWorkers}` : 'Swarm Active',
+    MAX_STATUS_BAR_TEXT_CHARS
+  )
+  const tooltip = truncateStatusBarField(
+    `${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`,
+    MAX_STATUS_BAR_TOOLTIP_CHARS
+  )
 
   return {
     id: 'swarm-status',
@@ -383,9 +437,11 @@ async function updateStatusBar(
   if (signature === rt.lastStatusBarSignature) {
     return
   }
-  rt.lastStatusBarSignature = signature
   try {
     await rt.orca.host.call('statusBar.update', payload)
+    if (!rt.disposed) {
+      rt.lastStatusBarSignature = signature
+    }
   } catch (err: unknown) {
     rt.orca.log(
       `statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`
@@ -399,23 +455,34 @@ async function openSwarmPanelViaCli(
   const orcaCli = resolveOrcaCliCommand()
   const runner = runtimeOverrides.cliRunner ?? defaultCliRunner
 
-  if (!rt.cachedPluginKey) {
-    rt.cachedPluginKey = await resolveOwnPluginKey({ orcaCli, cliRunner: runner })
+  let pluginKey = rt.cachedPluginKey
+  if (!pluginKey) {
+    const resolved = await resolveOwnPluginKeyWithStatus({ orcaCli, cliRunner: runner })
+    pluginKey = resolved.pluginKey
+    if (!resolved.fromFallback) {
+      rt.cachedPluginKey = pluginKey
+    }
   }
-  const pluginKey = rt.cachedPluginKey
+
+  const validatedKey = sanitizePluginKey(pluginKey)
+  if (!validatedKey) {
+    const errMsg = `Invalid plugin key: ${pluginKey}`
+    rt.orca.log(`Auto/command open panel aborted: ${errMsg}`)
+    return { opened: false, pluginKey, error: errMsg }
+  }
 
   try {
-    const res = await runner(orcaCli, ['plugin', 'open', pluginKey, '--panel', 'swarm'])
+    const res = await runner(orcaCli, ['plugin', 'open', validatedKey, '--panel', 'swarm'])
     if (res.exitCode !== 0) {
       const errMsg = res.stderr.trim() || `exit code ${res.exitCode}`
-      rt.orca.log(`Auto/command open panel failed (${pluginKey}): ${errMsg}`)
-      return { opened: false, pluginKey, error: errMsg }
+      rt.orca.log(`Auto/command open panel failed (${validatedKey}): ${errMsg}`)
+      return { opened: false, pluginKey: validatedKey, error: errMsg }
     }
-    return { opened: true, pluginKey }
+    return { opened: true, pluginKey: validatedKey }
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : String(err)
-    rt.orca.log(`Auto/command open panel threw (${pluginKey}): ${errMsg}`)
-    return { opened: false, pluginKey, error: errMsg }
+    rt.orca.log(`Auto/command open panel threw (${validatedKey}): ${errMsg}`)
+    return { opened: false, pluginKey: validatedKey, error: errMsg }
   }
 }
 
@@ -472,43 +539,89 @@ async function maybeAutoOpenSwarmPanel(
     return
   }
   const swarmId = activeSwarm.summary.swarmId
-  if (rt.autoOpenedSwarmIds.has(swarmId)) {
+  if (rt.autoOpenedSwarmIds.has(swarmId) || rt.autoOpenInFlight.has(swarmId)) {
     return
   }
-  // Mark opened synchronously before awaiting storage/CLI so concurrent refreshes cannot double-open.
-  rt.autoOpenedSwarmIds.add(swarmId)
-  await persistAutoOpenedSwarmIds(rt)
-  if (rt.disposed) {
+  const failState = rt.autoOpenFailures.get(swarmId)
+  if (
+    failState &&
+    (failState.attempts >= AUTO_OPEN_MAX_ATTEMPTS || getNowMs() < failState.nextRetryAtMs)
+  ) {
     return
   }
-  await openSwarmPanelViaCli(rt)
+  rt.autoOpenInFlight.add(swarmId)
+  try {
+    const result = await openSwarmPanelViaCli(rt)
+    if (rt.disposed) {
+      return
+    }
+    if (result.opened) {
+      rt.autoOpenFailures.delete(swarmId)
+      rt.autoOpenedSwarmIds.add(swarmId)
+      await persistAutoOpenedSwarmIds(rt)
+    } else {
+      const attempts = (failState?.attempts ?? 0) + 1
+      const backoffMs = AUTO_OPEN_BASE_BACKOFF_MS * Math.pow(3, attempts - 1)
+      rt.autoOpenFailures.set(swarmId, {
+        attempts,
+        nextRetryAtMs: getNowMs() + backoffMs
+      })
+    }
+  } finally {
+    rt.autoOpenInFlight.delete(swarmId)
+  }
 }
 
 function syncFileWatchers(
   rt: WorkerRuntime,
   roots: readonly BrainRootConfig[],
+  swarms: readonly DiscoveredSwarmRecord[],
   selectedRecord: DiscoveredSwarmRecord | null
 ): void {
   if (rt.disposed || runtimeOverrides.disableWatchers) {
     return
   }
 
+  const platform = runtimeOverrides.platform ?? process.platform
+  const agySessionsDir = path.join(
+    resolveOrcaUserDataPath({
+      env: runtimeOverrides.env,
+      homeDir: runtimeOverrides.homeDir,
+      platform
+    }),
+    'agy-sessions'
+  )
+  const agySessionsPrefix = `${path.resolve(agySessionsDir)}${path.sep}`
+  const isAgySessionSlot = (dirPath: string): boolean => {
+    const resolved = path.resolve(dirPath)
+    if (platform === 'win32' || platform === 'darwin') {
+      return resolved.toLowerCase().startsWith(agySessionsPrefix.toLowerCase())
+    }
+    return resolved.startsWith(agySessionsPrefix)
+  }
+
   const desiredDirs = new Set<string>()
-  if (!runtimeOverrides.brainRoots) {
-    const agySessionsDir = path.join(
-      resolveOrcaUserDataPath({
-        env: runtimeOverrides.env,
-        homeDir: runtimeOverrides.homeDir,
-        platform: runtimeOverrides.platform
-      }),
-      'agy-sessions'
-    )
-    if (existsSync(agySessionsDir)) {
-      desiredDirs.add(agySessionsDir)
+  if (!runtimeOverrides.brainRoots && existsSync(agySessionsDir)) {
+    desiredDirs.add(agySessionsDir)
+  }
+
+  // Only watch agy-sessions slot roots that hold active or recent swarms (bounded),
+  // avoiding unbounded OS file-watch handles across historical empty slots.
+  const activeOrRecentSlotRoots = new Set<string>()
+  for (const record of swarms) {
+    if (activeOrRecentSlotRoots.size >= MAX_WATCHED_SLOT_ROOTS) {
+      break
+    }
+    if (isAgySessionSlot(record.detail.brainRoot)) {
+      activeOrRecentSlotRoots.add(record.detail.brainRoot)
     }
   }
+
   for (const root of roots) {
-    if (existsSync(root.path)) {
+    if (!existsSync(root.path)) {
+      continue
+    }
+    if (!isAgySessionSlot(root.path) || activeOrRecentSlotRoots.has(root.path)) {
       desiredDirs.add(root.path)
     }
   }
@@ -542,13 +655,21 @@ function syncFileWatchers(
       const watcher = watch(dir, { persistent: false }, () => {
         scheduleDebouncedRefresh(rt)
       })
+      const removeWatcher = () => {
+        if (rt.watchers.get(dir) === watcher) {
+          rt.watchers.delete(dir)
+        }
+      }
       watcher.on('error', () => {
         try {
           watcher.close()
         } catch {
           // Ignore.
         }
-        rt.watchers.delete(dir)
+        removeWatcher()
+      })
+      watcher.on('close', () => {
+        removeWatcher()
       })
       rt.watchers.set(dir, watcher)
     } catch {
@@ -566,7 +687,13 @@ function scheduleDebouncedRefresh(rt: WorkerRuntime): void {
   }
   rt.debounceTimer = setTimeout(() => {
     rt.debounceTimer = null
-    void refreshState(rt, { postIfChanged: true })
+    void refreshState(rt, { postIfChanged: true }).catch((err: unknown) => {
+      if (!rt.disposed) {
+        rt.orca.log(
+          `Debounced refresh failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    })
   }, WATCH_DEBOUNCE_MS)
 }
 
@@ -580,7 +707,13 @@ function restartPollTimer(rt: WorkerRuntime): void {
   }
   rt.pollTimer = setInterval(() => {
     if (rt.disposed) return
-    void refreshState(rt, { postIfChanged: true })
+    void refreshState(rt, { postIfChanged: true }).catch((err: unknown) => {
+      if (!rt.disposed) {
+        rt.orca.log(
+          `Poll refresh failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    })
   }, rt.settings.pollIntervalMs)
   if (typeof rt.pollTimer.unref === 'function') {
     rt.pollTimer.unref()
@@ -591,6 +724,13 @@ async function performRefresh(
   rt: WorkerRuntime,
   options: { postIfChanged: boolean; forcePost?: boolean }
 ): Promise<SwarmPanelSnapshot> {
+  const hadPendingDebounce = rt.debounceTimer !== null
+  if (hadPendingDebounce) {
+    clearTimeout(rt.debounceTimer)
+    rt.debounceTimer = null
+  }
+  const shouldPostIfChanged = options.postIfChanged || hadPendingDebounce
+
   const nowMs = getNowMs()
   pruneRecentAgentEvents(rt, nowMs)
 
@@ -611,14 +751,18 @@ async function performRefresh(
     return rt.lastSnapshot
   }
 
-  const roots = getBrainRootsForRuntime(rt)
+  const roots = await getBrainRootsForRuntime(rt)
+  if (rt.disposed) {
+    return rt.lastSnapshot
+  }
   const discovery = await discoverSwarms({
     roots,
     workspace,
     correlation,
     nowMs,
     activeStaleMs: runtimeOverrides.activeStaleMs ?? DEFAULT_ACTIVE_STALE_MS,
-    platform: runtimeOverrides.platform
+    platform: runtimeOverrides.platform,
+    cache: rt.discoveryCache
   })
   if (rt.disposed) {
     return rt.lastSnapshot
@@ -679,10 +823,10 @@ async function performRefresh(
   rt.lastSnapshot = snapshot
   rt.lastSnapshotFingerprint = fingerprint
 
-  syncFileWatchers(rt, roots, selectedRecord)
+  syncFileWatchers(rt, roots, discovery.swarms, selectedRecord)
   await updateStatusBar(rt, activeSwarmRecord)
 
-  if (!rt.disposed && (options.forcePost || (options.postIfChanged && changed))) {
+  if (!rt.disposed && (options.forcePost || (shouldPostIfChanged && changed))) {
     try {
       rt.orca.panels.post('swarm.updated', snapshot)
     } catch (err: unknown) {
@@ -712,27 +856,59 @@ async function refreshState(
   }
   if (rt.refreshInFlight) {
     rt.refreshPending = true
-    const current = await rt.refreshInFlight
-    if (rt.refreshPending && !rt.disposed) {
-      rt.refreshPending = false
-      return refreshState(rt, options)
+    rt.refreshPendingPostIfChanged = rt.refreshPendingPostIfChanged || options.postIfChanged
+    rt.refreshPendingForcePost = rt.refreshPendingForcePost || Boolean(options.forcePost)
+
+    await rt.refreshInFlight
+    if (rt.disposed) {
+      return rt.lastSnapshot
     }
-    return current
+    if (rt.refreshInFlight) {
+      return rt.refreshInFlight
+    }
+    if (rt.refreshPending) {
+      const nextPostIfChanged = rt.refreshPendingPostIfChanged
+      const nextForcePost = rt.refreshPendingForcePost
+      rt.refreshPending = false
+      rt.refreshPendingPostIfChanged = false
+      rt.refreshPendingForcePost = false
+      return refreshState(rt, {
+        postIfChanged: nextPostIfChanged,
+        forcePost: nextForcePost
+      })
+    }
+    return rt.lastSnapshot
   }
 
-  const promise = performRefresh(rt, options).finally(() => {
+  const runLoop = async (initialOptions: {
+    postIfChanged: boolean
+    forcePost?: boolean
+  }): Promise<SwarmPanelSnapshot> => {
+    let nextOptions = initialOptions
+    let latest = rt.lastSnapshot
+    while (!rt.disposed) {
+      latest = await performRefresh(rt, nextOptions)
+      if (!rt.refreshPending || rt.disposed) {
+        break
+      }
+      nextOptions = {
+        postIfChanged: rt.refreshPendingPostIfChanged,
+        forcePost: rt.refreshPendingForcePost
+      }
+      rt.refreshPending = false
+      rt.refreshPendingPostIfChanged = false
+      rt.refreshPendingForcePost = false
+    }
+    return latest
+  }
+
+  const promise = runLoop(options).finally(() => {
     if (rt.refreshInFlight === promise) {
       rt.refreshInFlight = null
     }
   })
   rt.refreshInFlight = promise
-  const result = await promise
-
-  if (rt.refreshPending && !rt.disposed) {
-    rt.refreshPending = false
-    return refreshState(rt, { postIfChanged: true })
-  }
-  return result
+  return promise
 }
 
 async function reloadSettings(rt: WorkerRuntime): Promise<void> {
@@ -826,9 +1002,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     lastSnapshotFingerprint: '',
     lastStatusBarSignature: '',
     autoOpenedSwarmIds: new Set(),
+    autoOpenInFlight: new Set(),
+    autoOpenFailures: new Map(),
+    discoveryCache: new Map(),
     cachedPluginKey: null,
     refreshInFlight: null,
-    refreshPending: false
+    refreshPending: false,
+    refreshPendingPostIfChanged: false,
+    refreshPendingForcePost: false
   }
   activeRuntime = rt
 
@@ -911,7 +1092,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   rt.disposables.push(
-    orca.events.on('agent.status.changed', async (payload) => {
+    orca.events.on('agent.status.changed', (payload) => {
       rt.recentAgentEvents.push({
         workspaceId: payload.workspaceId,
         workspaceListId: payload.workspaceListId,
@@ -919,7 +1100,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         sessionId: payload.sessionId,
         receivedAt: payload.receivedAt || getNowMs()
       })
-      await refreshState(rt, { postIfChanged: true })
+      if (rt.recentAgentEvents.length > MAX_RECENT_EVENTS * 2) {
+        pruneRecentAgentEvents(rt, getNowMs())
+      }
+      scheduleDebouncedRefresh(rt)
     })
   )
 
@@ -934,7 +1118,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           restartPollTimer(rt)
         }
         await refreshState(rt, { postIfChanged: true })
-      })()
+      })().catch((err: unknown) => {
+        if (!rt.disposed) {
+          rt.orca.log(
+            `Settings change refresh failed: ${err instanceof Error ? err.message : String(err)}`
+          )
+        }
+      })
     })
   )
 
@@ -967,6 +1157,9 @@ export function deactivate(): void {
     }
   }
   rt.watchers.clear()
+  rt.autoOpenInFlight.clear()
+  rt.autoOpenFailures.clear()
+  rt.discoveryCache.clear()
 
   for (const disposable of rt.disposables) {
     try {

@@ -336,6 +336,22 @@ export function extractSeqRefs(text: string): number[] {
   return refs
 }
 
+function hasNonNegatedStall(text: string): boolean {
+  const stallRegex = /\bstall(?:ed|ing|s)?\b/gi
+  let match: RegExpExecArray | null = stallRegex.exec(text)
+  while (match !== null) {
+    const lookbehindStart = Math.max(0, match.index - 40)
+    const prefix = text.slice(lookbehindStart, match.index)
+    const clausePrefix = prefix.replace(/^.*[.!?\n;:,]/s, '')
+    const isNegated = /\b(?:no|not|without|zero|never)\b(?:\s+\w+){0,2}\s*$/i.test(clausePrefix)
+    if (!isNegated) {
+      return true
+    }
+    match = stallRegex.exec(text)
+  }
+  return false
+}
+
 export function classifyBoardMessageKind(
   rawKind: string | null,
   text: string,
@@ -347,22 +363,38 @@ export function classifyBoardMessageKind(
   if (normalized === 'stall') return 'stall'
   if (normalized === 'escalate' || normalized === 'escalation') return 'escalate'
 
+  // Prioritize explicit bracket tags at the beginning of the message or right after leading @mentions.
+  const leadingTagMatch =
+    /^\s*(?:@[a-zA-Z0-9][a-zA-Z0-9_-]*[\s,:;]*)*\[(brief|done|stall|escalat(?:e|ion))\]/i.exec(
+      text
+    )
+  if (leadingTagMatch) {
+    const tag = leadingTagMatch[1]?.toLowerCase() ?? ''
+    if (tag === 'brief') return 'brief'
+    if (tag === 'done') return 'done'
+    if (tag === 'stall') return 'stall'
+    if (tag.startsWith('escalat')) return 'escalate'
+  }
+
+  // Distinguish coordinator briefs (which may reference "ESCALATE IF:" or "[done]" instructions)
+  // before falling back to inline keyword heuristics.
+  const isBriefTemplate =
+    agent === 'coordinator' && /^\s*@[a-zA-Z0-9_-]+\s+(?:JOB:|You are|你是)/i.test(text)
+  if (isBriefTemplate) {
+    return 'brief'
+  }
+
   if (/\[done\]/i.test(text)) {
     return 'done'
   }
-  if (/\[stall\]/i.test(text) || (agent.toLowerCase().includes('monitor') && /\bstall(?:ed|ing)?\b/i.test(text))) {
+  if (/\[stall\]/i.test(text)) {
     return 'stall'
   }
   if (/\[escalat(?:e|ion)\]/i.test(text) || /(?:^|\n)\s*ESCALATE(?:\s+IF)?:/i.test(text)) {
-    // Distinguish coordinator briefs that contain an "ESCALATE IF:" template section from actual escalations.
-    const isBriefTemplate =
-      agent === 'coordinator' && /^\s*@[a-zA-Z0-9_-]+\s+(?:JOB:|You are|你是)/i.test(text)
-    if (!isBriefTemplate) {
-      return 'escalate'
-    }
+    return 'escalate'
   }
-  if (agent === 'coordinator' && /^\s*@[a-zA-Z0-9_-]+\s+(?:JOB:|You are|你是)/i.test(text)) {
-    return 'brief'
+  if (agent.toLowerCase().includes('monitor') && hasNonNegatedStall(text)) {
+    return 'stall'
   }
   return 'message'
 }

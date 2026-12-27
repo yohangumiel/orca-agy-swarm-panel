@@ -1,9 +1,11 @@
 import type {
   BoardMessage,
+  BoardMessageKind,
   MemberPhase,
   SwarmMember,
   SwarmPlan,
-  SwarmSourceKind
+  SwarmSourceKind,
+  TranscriptStep
 } from './protocol'
 
 export type BoardTextToken =
@@ -41,7 +43,44 @@ export interface PhaseProgressSummary {
 
 export interface BoardFilterOptions {
   agent?: string
+  kind?: BoardMessageKind | 'all'
   query?: string
+}
+
+export interface HandoffGraphNode {
+  id: string
+  label: string
+  role: string
+  phase: 'working' | 'waiting' | 'done' | 'unknown'
+  isCoordinator: boolean
+  isMember: boolean
+  x: number
+  y: number
+  sentCount: number
+  receivedCount: number
+}
+
+export interface HandoffGraphEdge {
+  from: string
+  to: string
+  count: number
+  lastSeq: number
+  isLatest: boolean
+}
+
+export interface HandoffEvent {
+  from: string
+  to: string
+  seq: number
+  kind: BoardMessageKind
+}
+
+export interface HandoffGraph {
+  width: number
+  height: number
+  nodes: HandoffGraphNode[]
+  edges: HandoffGraphEdge[]
+  recentHandoffs: HandoffEvent[]
 }
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
@@ -207,6 +246,220 @@ export function renderBoardTextHtml(text: string): string {
       }
     })
     .join('')
+}
+
+/**
+ * Renders compact, XSS-safe Markdown for board messages:
+ * fenced code blocks, compact headings (#/##/###), unordered/ordered lists,
+ * **bold**, *italic*, inline `code`, and clickable `@mention` / `#seq` buttons.
+ */
+export function renderBoardMarkdownHtml(text: string): string {
+  if (!text) {
+    return ''
+  }
+
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const blocks: string[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+
+    // Fenced code block
+    const fenceOpen = /^\s*```(?:\s*([A-Za-z0-9_.+-]{1,24}))?.*$/.exec(line)
+    if (fenceOpen) {
+      const lang = fenceOpen[1] ?? ''
+      const codeLines: string[] = []
+      i += 1
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i])
+        i += 1
+      }
+      if (i < lines.length) {
+        i += 1
+      }
+      const langAttr = lang ? ` data-lang="${escapeHtml(lang)}"` : ''
+      blocks.push(`<pre class="md-code-block"${langAttr}><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`)
+      continue
+    }
+
+    // Blank line separator
+    if (/^\s*$/.test(line)) {
+      i += 1
+      continue
+    }
+
+    // Compact heading (# / ## / ### followed by whitespace — preserves #seq refs like #4)
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line)
+    if (headingMatch) {
+      const level = headingMatch[1].length
+      blocks.push(
+        `<div class="md-heading md-h${level}">${renderInlineMarkdown(headingMatch[2].trim(), 0)}</div>`
+      )
+      i += 1
+      continue
+    }
+
+    // Unordered list (- or * followed by whitespace)
+    if (/^\s*[-*]\s+(.+)$/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const liMatch = /^\s*[-*]\s+(.+)$/.exec(lines[i])
+        if (!liMatch) break
+        items.push(`<li>${renderInlineMarkdown(liMatch[1], 0)}</li>`)
+        i += 1
+      }
+      blocks.push(`<ul class="md-list">${items.join('')}</ul>`)
+      continue
+    }
+
+    // Ordered list (1. followed by whitespace)
+    if (/^\s*\d+\.\s+(.+)$/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const liMatch = /^\s*\d+\.\s+(.+)$/.exec(lines[i])
+        if (!liMatch) break
+        items.push(`<li>${renderInlineMarkdown(liMatch[1], 0)}</li>`)
+        i += 1
+      }
+      blocks.push(`<ol class="md-list md-olist">${items.join('')}</ol>`)
+      continue
+    }
+
+    // Regular paragraph (group consecutive plain lines until blank or block starter)
+    const paraLines: string[] = []
+    while (i < lines.length) {
+      const cur = lines[i]
+      if (
+        /^\s*$/.test(cur) ||
+        /^\s*```/.test(cur) ||
+        /^(#{1,3})\s+/.test(cur) ||
+        /^\s*[-*]\s+/.test(cur) ||
+        /^\s*\d+\.\s+/.test(cur)
+      ) {
+        break
+      }
+      paraLines.push(renderInlineMarkdown(cur, 0))
+      i += 1
+    }
+    if (paraLines.length > 0) {
+      blocks.push(`<p class="md-p">${paraLines.join('<br>')}</p>`)
+    }
+  }
+
+  return blocks.join('')
+}
+
+function renderInlineMarkdown(text: string, depth: number): string {
+  if (!text) {
+    return ''
+  }
+  if (depth >= 4) {
+    return renderPlainRefsHtml(text)
+  }
+
+  const out: string[] = []
+  let pos = 0
+
+  while (pos < text.length) {
+    const rest = text.slice(pos)
+    const nextMatch = findNextInlineConstruct(rest)
+    if (!nextMatch) {
+      out.push(renderPlainRefsHtml(rest))
+      break
+    }
+
+    if (nextMatch.index > 0) {
+      out.push(renderPlainRefsHtml(rest.slice(0, nextMatch.index)))
+    }
+
+    if (nextMatch.kind === 'code') {
+      out.push(`<code class="tok-code">${escapeHtml(nextMatch.inner)}</code>`)
+    } else if (nextMatch.kind === 'bold') {
+      out.push(`<strong>${renderInlineMarkdown(nextMatch.inner, depth + 1)}</strong>`)
+    } else {
+      out.push(`<em>${renderInlineMarkdown(nextMatch.inner, depth + 1)}</em>`)
+    }
+
+    pos += nextMatch.index + nextMatch.length
+  }
+
+  return out.join('')
+}
+
+function findNextInlineConstruct(
+  segment: string
+): { kind: 'code' | 'bold' | 'italic'; index: number; length: number; inner: string } | null {
+  const candidates: Array<{
+    kind: 'code' | 'bold' | 'italic'
+    index: number
+    length: number
+    inner: string
+  }> = []
+
+  const codeMatch = /`([^`\n]+)`/.exec(segment)
+  if (codeMatch) {
+    candidates.push({
+      kind: 'code',
+      index: codeMatch.index,
+      length: codeMatch[0].length,
+      inner: codeMatch[1]
+    })
+  }
+
+  const boldMatch = /\*\*(?!\s)((?:(?!\*\*).)+?)(?<!\s)\*\*/.exec(segment)
+  if (boldMatch) {
+    candidates.push({
+      kind: 'bold',
+      index: boldMatch.index,
+      length: boldMatch[0].length,
+      inner: boldMatch[1]
+    })
+  }
+
+  const italicMatch = /(?<!\*)\*(?!\s|\*)((?:[^*\n]*?[^\s*])|[^\s*])\*(?!\*)/.exec(segment)
+  if (italicMatch) {
+    candidates.push({
+      kind: 'italic',
+      index: italicMatch.index,
+      length: italicMatch[0].length,
+      inner: italicMatch[1]
+    })
+  }
+
+  if (candidates.length === 0) {
+    return null
+  }
+
+  candidates.sort((a, b) => a.index - b.index)
+  return candidates[0]
+}
+
+function renderPlainRefsHtml(segment: string): string {
+  const tokens: BoardTextToken[] = []
+  pushPlainAndRefTokens(segment, tokens)
+  return tokens
+    .map((token) => {
+      switch (token.kind) {
+        case 'mention':
+          return `<button type="button" class="tok-mention" data-mention="${escapeHtml(token.target)}">${escapeHtml(token.value)}</button>`
+        case 'seq':
+          return `<button type="button" class="tok-seq" data-seq="${token.seq}">${escapeHtml(token.value)}</button>`
+        case 'code':
+          return `<code class="tok-code">${escapeHtml(token.value)}</code>`
+        case 'text':
+          return escapeHtml(token.value)
+      }
+    })
+    .join('')
+}
+
+/** Returns true when a board message exceeds the default auto-collapse threshold (>8 lines or >450 chars). */
+export function isLongBoardMessage(text: string): boolean {
+  if (!text) return false
+  if (text.length > 450) return true
+  return text.split(/\r?\n/).length > 8
 }
 
 /**
@@ -443,21 +696,26 @@ function countMemberPhases(members: readonly SwarmMember[]): {
   return { working, waiting, done }
 }
 
-/** Filters board messages by sender agent and/or case-insensitive search query. */
+/** Filters board messages by sender/mentioned agent, message kind, and/or case-insensitive search query. */
 export function filterBoardMessages(
   messages: readonly BoardMessage[],
   opts: BoardFilterOptions
 ): BoardMessage[] {
   const agentFilter = opts.agent?.trim()
   const useAgent = Boolean(agentFilter && agentFilter !== 'all')
+  const kindFilter = opts.kind?.trim()
+  const useKind = Boolean(kindFilter && kindFilter !== 'all')
   const query = opts.query?.trim().toLowerCase() ?? ''
 
-  if (!useAgent && !query) {
+  if (!useAgent && !useKind && !query) {
     return [...messages]
   }
 
   return messages.filter((msg) => {
-    if (useAgent && msg.agent !== agentFilter) {
+    if (useAgent && msg.agent !== agentFilter && !msg.mentions.includes(agentFilter!)) {
+      return false
+    }
+    if (useKind && msg.kind !== kindFilter) {
       return false
     }
     if (!query) {
@@ -529,4 +787,214 @@ export function memberSortWeight(phase: MemberPhase, killed: boolean, role: stri
   if (!killed && phase === 'waiting') return 2
   if (killed || phase === 'killed' || phase === 'stopped') return 4
   return 3
+}
+
+/** Formats `waitSince` whether represented as a board seq number, epoch seconds, or epoch milliseconds. */
+export function formatWaitSince(waitSince: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(waitSince) || waitSince <= 0) {
+    return ''
+  }
+  if (waitSince >= 1_000_000_000_000) {
+    return `waiting ${formatRelativeTime(waitSince, nowMs)}`
+  }
+  if (waitSince >= 1_000_000_000) {
+    return `waiting ${formatRelativeTime(waitSince * 1000, nowMs)}`
+  }
+  return `wait #${Math.floor(waitSince)}`
+}
+
+/** Formats transcript steps into plain text for clipboard export. */
+export function formatTranscriptPlainText(
+  steps: readonly TranscriptStep[],
+  includeThinking = true
+): string {
+  return steps
+    .map((step) => {
+      const meta = [
+        `#${step.stepIndex}`,
+        step.type || step.source || 'step',
+        step.status || '',
+        step.model ? formatModelLabel(step.model) : '',
+        formatTokenCount(step.inputTokens, step.outputTokens)
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      const lines = [`[${meta}]`]
+      if (step.summary) {
+        lines.push(step.summary)
+      }
+      if (includeThinking && step.thinkingPreview) {
+        lines.push(`Thinking: ${step.thinkingPreview}`)
+      }
+      return lines.join('\n')
+    })
+    .join('\n\n')
+}
+
+const BROADCAST_TARGETS = new Set(['all', 'everyone', 'swarm', 'here'])
+
+/**
+ * Builds a compact topology & handoff graph from Swarm members and board messages.
+ * Places the coordinator at the center and workers in a ring around it, with directed
+ * `@mention` edges counting interactions and highlighting the latest handoff.
+ */
+export function buildHandoffGraph(
+  members: readonly SwarmMember[],
+  messages: readonly BoardMessage[]
+): HandoffGraph {
+  const width = 280
+  const height = 180
+  const cx = width / 2
+  const cy = height / 2
+  const rx = 100
+  const ry = 60
+
+  const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
+  const coordinatorMember =
+    members.find((m) => m.role === 'coordinator') ??
+    members.find((m) => m.name === 'coordinator') ??
+    null
+
+  const workers = members
+    .filter((m) => m !== coordinatorMember)
+    .sort((a, b) => a.name.localeCompare(b.name))
+
+  const hasVirtualCoordinator =
+    !coordinatorMember &&
+    sortedMessages.some(
+      (msg) => msg.agent === 'coordinator' || msg.mentions.includes('coordinator')
+    )
+
+  const nodes: HandoffGraphNode[] = []
+  const nodeById = new Map<string, HandoffGraphNode>()
+
+  if (coordinatorMember) {
+    const coordNode: HandoffGraphNode = {
+      id: coordinatorMember.name,
+      label: coordinatorMember.name,
+      role: coordinatorMember.role || 'coordinator',
+      phase: classifyMemberPhase(coordinatorMember),
+      isCoordinator: true,
+      isMember: true,
+      x: cx,
+      y: cy,
+      sentCount: 0,
+      receivedCount: 0
+    }
+    nodes.push(coordNode)
+    nodeById.set(coordNode.id, coordNode)
+  } else if (hasVirtualCoordinator) {
+    const coordNode: HandoffGraphNode = {
+      id: 'coordinator',
+      label: 'coordinator',
+      role: 'coordinator',
+      phase: 'unknown',
+      isCoordinator: true,
+      isMember: false,
+      x: cx,
+      y: cy,
+      sentCount: 0,
+      receivedCount: 0
+    }
+    nodes.push(coordNode)
+    nodeById.set(coordNode.id, coordNode)
+  }
+
+  const workerCount = workers.length
+  for (let idx = 0; idx < workerCount; idx += 1) {
+    const member = workers[idx]
+    let x = cx
+    let y = cy
+    if (workerCount === 1 && !coordinatorMember && !hasVirtualCoordinator) {
+      x = cx
+      y = cy
+    } else {
+      const angle = -Math.PI / 2 + (2 * Math.PI * idx) / workerCount
+      x = Math.round((cx + Math.cos(angle) * rx) * 10) / 10
+      y = Math.round((cy + Math.sin(angle) * ry) * 10) / 10
+    }
+
+    const node: HandoffGraphNode = {
+      id: member.name,
+      label: member.name,
+      role: member.role || 'worker',
+      phase: classifyMemberPhase(member),
+      isCoordinator: false,
+      isMember: true,
+      x,
+      y,
+      sentCount: 0,
+      receivedCount: 0
+    }
+    nodes.push(node)
+    nodeById.set(node.id, node)
+  }
+
+  const edgeMap = new Map<string, HandoffGraphEdge>()
+  const handoffEvents: HandoffEvent[] = []
+
+  for (const msg of sortedMessages) {
+    const fromNode = nodeById.get(msg.agent)
+    if (!fromNode || msg.mentions.length === 0) {
+      continue
+    }
+    const seenTargets = new Set<string>()
+    for (const rawTarget of msg.mentions) {
+      const target = rawTarget.trim()
+      if (!target || target === msg.agent || seenTargets.has(target)) {
+        continue
+      }
+      if (BROADCAST_TARGETS.has(target.toLowerCase()) && !nodeById.has(target)) {
+        continue
+      }
+      const toNode = nodeById.get(target)
+      if (!toNode) {
+        continue
+      }
+      seenTargets.add(target)
+
+      fromNode.sentCount += 1
+      toNode.receivedCount += 1
+
+      const key = `${msg.agent}->${target}`
+      const existing = edgeMap.get(key)
+      if (existing) {
+        existing.count += 1
+        existing.lastSeq = msg.seq
+      } else {
+        edgeMap.set(key, {
+          from: msg.agent,
+          to: target,
+          count: 1,
+          lastSeq: msg.seq,
+          isLatest: false
+        })
+      }
+
+      handoffEvents.push({
+        from: msg.agent,
+        to: target,
+        seq: msg.seq,
+        kind: msg.kind
+      })
+    }
+  }
+
+  const latestEvent = handoffEvents.length > 0 ? handoffEvents[handoffEvents.length - 1] : null
+  const edges = [...edgeMap.values()].sort((a, b) => a.lastSeq - b.lastSeq)
+  if (latestEvent) {
+    const latestKey = `${latestEvent.from}->${latestEvent.to}`
+    const latestEdge = edgeMap.get(latestKey)
+    if (latestEdge) {
+      latestEdge.isLatest = true
+    }
+  }
+
+  return {
+    width,
+    height,
+    nodes,
+    edges,
+    recentHandoffs: handoffEvents.slice(-3).reverse()
+  }
 }

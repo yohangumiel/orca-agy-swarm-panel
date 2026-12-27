@@ -1,10 +1,14 @@
 import { existsSync, readdirSync, realpathSync } from 'node:fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
+  BoardMessage,
+  NarratorSummary,
   SwarmDetail,
+  SwarmMember,
+  SwarmPlan,
   SwarmSourceKind,
   SwarmSummaryItem
 } from './protocol'
@@ -21,6 +25,36 @@ import {
 export const MAX_RECENT_SWARMS = 20
 export const DEFAULT_ACTIVE_STALE_MS = 30 * 60 * 1000
 const DISCOVERY_CONCURRENCY = 12
+const CANONICAL_PATH_CACHE_TTL_MS = 30_000
+const CANONICAL_PATH_CACHE_MAX_SIZE = 512
+
+export interface ParsedSwarmCacheEntry {
+  signature: string
+  cachedAtMs: number
+  swarmDir: string
+  swarmMetaDir: string
+  viewDir: string
+  source: SwarmSourceKind
+  brainRoot: string
+  swarmId: string
+  createdAt: string | null
+  updatedAtMs: number
+  title: string
+  plan: SwarmPlan | null
+  members: SwarmMember[]
+  messages: BoardMessage[]
+  totalMessageCount: number
+  messagesTruncated: boolean
+  narrator: NarratorSummary | null
+  totalWorkerCount: number
+  activeWorkerCount: number
+  allKilled: boolean
+  candidateIds: string[]
+}
+
+export type SwarmDiscoveryCache = Map<string, ParsedSwarmCacheEntry>
+
+const canonicalPathCache = new Map<string, { value: string; expiresAt: number }>()
 
 export interface BrainRootConfig {
   source: SwarmSourceKind
@@ -90,17 +124,7 @@ function expandHomePath(raw: string, homeDir: string): string {
   return trimmed
 }
 
-export function canonicalizeFsPath(rawPath: string, platform: NodeJS.Platform = process.platform): string {
-  const decoded = safeDecodePath(rawPath)
-  if (!decoded) {
-    return ''
-  }
-  let resolved: string
-  try {
-    resolved = realpathSync(decoded)
-  } catch {
-    resolved = path.resolve(decoded)
-  }
+function normalizeResolvedFsPath(resolved: string, platform: NodeJS.Platform): string {
   const normalized = path.normalize(resolved)
   const root = path.parse(normalized).root
   let trimmed = normalized
@@ -111,6 +135,73 @@ export function canonicalizeFsPath(rawPath: string, platform: NodeJS.Platform = 
     return trimmed.toLowerCase()
   }
   return trimmed
+}
+
+function readCanonicalPathCache(cacheKey: string, nowMs: number): string | null {
+  const cached = canonicalPathCache.get(cacheKey)
+  if (!cached) {
+    return null
+  }
+  if (cached.expiresAt <= nowMs) {
+    canonicalPathCache.delete(cacheKey)
+    return null
+  }
+  return cached.value
+}
+
+function writeCanonicalPathCache(cacheKey: string, value: string, nowMs: number): void {
+  if (canonicalPathCache.size >= CANONICAL_PATH_CACHE_MAX_SIZE) {
+    canonicalPathCache.clear()
+  }
+  canonicalPathCache.set(cacheKey, {
+    value,
+    expiresAt: nowMs + CANONICAL_PATH_CACHE_TTL_MS
+  })
+}
+
+export function canonicalizeFsPath(rawPath: string, platform: NodeJS.Platform = process.platform): string {
+  const decoded = safeDecodePath(rawPath)
+  if (!decoded) {
+    return ''
+  }
+  const cacheKey = `${platform}\0${decoded}`
+  const nowMs = Date.now()
+  const cached = readCanonicalPathCache(cacheKey, nowMs)
+  if (cached !== null) {
+    return cached
+  }
+  try {
+    const resolved = realpathSync(decoded)
+    const normalized = normalizeResolvedFsPath(resolved, platform)
+    writeCanonicalPathCache(cacheKey, normalized, nowMs)
+    return normalized
+  } catch {
+    return normalizeResolvedFsPath(path.resolve(decoded), platform)
+  }
+}
+
+export async function canonicalizeFsPathAsync(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<string> {
+  const decoded = safeDecodePath(rawPath)
+  if (!decoded) {
+    return ''
+  }
+  const cacheKey = `${platform}\0${decoded}`
+  const nowMs = Date.now()
+  const cached = readCanonicalPathCache(cacheKey, nowMs)
+  if (cached !== null) {
+    return cached
+  }
+  try {
+    const resolved = await realpath(decoded)
+    const normalized = normalizeResolvedFsPath(resolved, platform)
+    writeCanonicalPathCache(cacheKey, normalized, nowMs)
+    return normalized
+  } catch {
+    return normalizeResolvedFsPath(path.resolve(decoded), platform)
+  }
 }
 
 export function resolveOrcaUserDataPath(options?: {
@@ -223,6 +314,115 @@ export function resolveBrainRoots(options?: ResolveBrainRootsOptions): BrainRoot
   return unique
 }
 
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await stat(targetPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function resolveBrainRootsAsync(
+  options?: ResolveBrainRootsOptions
+): Promise<BrainRootConfig[]> {
+  const env = options?.env ?? process.env
+  const homeDir = options?.homeDir ?? os.homedir()
+  const platform = options?.platform ?? process.platform
+
+  const candidates: BrainRootConfig[] = []
+
+  // 1. Orca ACP & isolated agy-sessions brain roots
+  const orcaUserData = resolveOrcaUserDataPath({ env, homeDir, platform })
+  candidates.push({
+    source: 'acp',
+    path: path.join(orcaUserData, 'antigravity-agy-chat', 'antigravity-acp', 'brain')
+  })
+
+  const directAcpBrain = path.join(orcaUserData, 'antigravity-acp', 'brain')
+  if (await pathExistsAsync(directAcpBrain)) {
+    candidates.push({
+      source: 'acp',
+      path: directAcpBrain
+    })
+  }
+
+  const agySessionsDir = path.join(orcaUserData, 'agy-sessions')
+  try {
+    const slotEntries = await readdir(agySessionsDir, { withFileTypes: true })
+    slotEntries.sort((a, b) => a.name.localeCompare(b.name))
+    const slotBrainPaths: string[] = []
+    for (const entry of slotEntries) {
+      if (entry.name.startsWith('.')) continue
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+      slotBrainPaths.push(path.join(agySessionsDir, entry.name, 'brain'))
+    }
+    const existingFlags = await runWithConcurrency(
+      slotBrainPaths,
+      DISCOVERY_CONCURRENCY,
+      (slotBrain) => pathExistsAsync(slotBrain)
+    )
+    for (let i = 0; i < slotBrainPaths.length; i += 1) {
+      if (existingFlags[i]) {
+        candidates.push({
+          source: 'acp',
+          path: slotBrainPaths[i]
+        })
+      }
+    }
+  } catch {
+    // agy-sessions directory may not exist yet on this host.
+  }
+
+  // 2. AgY CLI brain root
+  const agyCliBase = env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+    ? path.resolve(expandHomePath(env.ANTIGRAVITY_APP_DATA_DIR.trim(), homeDir))
+    : path.join(homeDir, '.gemini', 'antigravity-cli')
+  candidates.push({
+    source: 'cli',
+    path: path.join(agyCliBase, 'brain')
+  })
+
+  // 3. Antigravity App brain root
+  candidates.push({
+    source: 'app',
+    path: path.join(homeDir, '.gemini', 'antigravity', 'brain')
+  })
+
+  // 4. Extra comma-separated brain paths from settings
+  const extraRaw = options?.extraBrainPaths ?? ''
+  if (extraRaw.trim().length > 0) {
+    for (const part of extraRaw.split(',')) {
+      const expanded = expandHomePath(part, homeDir)
+      if (!expanded) continue
+      const decoded = safeDecodePath(expanded)
+      if (!decoded) continue
+      candidates.push({
+        source: 'extra',
+        path: path.resolve(decoded)
+      })
+    }
+  }
+
+  // Deduplicate by canonical path while keeping highest priority source.
+  const canonicalKeys = await runWithConcurrency(
+    candidates,
+    DISCOVERY_CONCURRENCY,
+    (item) => canonicalizeFsPathAsync(item.path, platform)
+  )
+  const seen = new Set<string>()
+  const unique: BrainRootConfig[] = []
+  for (let i = 0; i < candidates.length; i += 1) {
+    const key = canonicalKeys[i]
+    if (!key || seen.has(key)) {
+      continue
+    }
+    seen.add(key)
+    unique.push(candidates[i])
+  }
+  return unique
+}
+
 export function doesPathMatchWorkspace(
   memberWorkspacePath: string | null,
   focusedCanonicalPath: string | null,
@@ -296,7 +496,7 @@ export async function resolveFocusedWorkspace(
     }
   }
 
-  const canonicalPath = workspacePath ? canonicalizeFsPath(workspacePath) : null
+  const canonicalPath = workspacePath ? await canonicalizeFsPathAsync(workspacePath) : null
   return {
     workspace: {
       workspaceId,
@@ -317,9 +517,11 @@ export async function collectSessionCorrelation(
   const focusedSessionIds = new Set<string>()
   const liveRunningSessionIds = new Set<string>()
   const lastEventAtBySession = new Map<string, number>()
+  const hostStateTsBySession = new Map<string, number>()
   const warnings: string[] = []
 
   // 1. agents.list — pass { workspaceId } ONLY if host API minor >= 10.
+  //    Host API items do not carry `workspaceId`; the list is already scoped to the focused workspace.
   if (orca.host.has('agents.list')) {
     try {
       const canPassWorkspaceId =
@@ -342,13 +544,25 @@ export async function collectSessionCorrelation(
           continue
         }
         const agentWorkspaceId =
-          isRecord(agent) && typeof agent.workspaceId === 'string' ? agent.workspaceId.trim() : null
+          isRecord(agent) &&
+          typeof agent.workspaceId === 'string' &&
+          agent.workspaceId.trim().length > 0
+            ? agent.workspaceId.trim()
+            : null
         const matchesFocusedAgent =
-          workspaceId !== null
-            ? canPassWorkspaceId || (agentWorkspaceId !== null && agentWorkspaceId === workspaceId)
-            : agentWorkspaceId === null
+          workspaceId !== null && (agentWorkspaceId === null || agentWorkspaceId === workspaceId)
         if (matchesFocusedAgent) {
           focusedSessionIds.add(sessionId)
+        }
+        if (
+          typeof agent.stateStartedAt === 'number' &&
+          Number.isFinite(agent.stateStartedAt) &&
+          agent.stateStartedAt > 0
+        ) {
+          const prevTs = hostStateTsBySession.get(sessionId) ?? 0
+          if (agent.stateStartedAt > prevTs) {
+            hostStateTsBySession.set(sessionId, agent.stateStartedAt)
+          }
         }
         if (agent.state === 'working' || agent.state === 'waiting' || agent.state === 'blocked') {
           liveRunningSessionIds.add(sessionId)
@@ -374,10 +588,20 @@ export async function collectSessionCorrelation(
         if (!sessionId) {
           continue
         }
-        const matchesFocused =
-          workspaceId === null ? session.workspaceId === null : session.workspaceId === workspaceId
+        // Never mark workspaceId=null sessions as focused indiscriminately when no workspace is focused.
+        const matchesFocused = workspaceId !== null && session.workspaceId === workspaceId
         if (matchesFocused) {
           focusedSessionIds.add(sessionId)
+        }
+        if (
+          typeof session.updatedAt === 'number' &&
+          Number.isFinite(session.updatedAt) &&
+          session.updatedAt > 0
+        ) {
+          const prevTs = hostStateTsBySession.get(sessionId) ?? 0
+          if (session.updatedAt > prevTs) {
+            hostStateTsBySession.set(sessionId, session.updatedAt)
+          }
         }
         if (session.running) {
           liveRunningSessionIds.add(sessionId)
@@ -390,7 +614,9 @@ export async function collectSessionCorrelation(
     }
   }
 
-  // 3. Fold in recent agent.status.changed events (latest state per sessionId wins).
+  // 3. Fold in recent agent.status.changed events (latest state per sessionId wins),
+  //    reconciling timestamps so obsolete events never overwrite newer host state and
+  //    `done` transitions never bump lastEventAtBySession over active chats.
   const latestBySession = new Map<string, RecentAgentStatusEvent>()
   for (const evt of recentEvents) {
     const sid = evt.sessionId?.trim()
@@ -402,15 +628,21 @@ export async function collectSessionCorrelation(
   }
   for (const [sid, evt] of latestBySession.entries()) {
     const matchesFocused =
-      workspaceId !== null
-        ? evt.workspaceId === workspaceId || evt.workspaceListId === workspaceId
-        : evt.workspaceId === null && !evt.workspaceListId
+      workspaceId !== null &&
+      (evt.workspaceId === workspaceId || evt.workspaceListId === workspaceId)
     if (matchesFocused) {
       focusedSessionIds.add(sid)
-      lastEventAtBySession.set(sid, evt.receivedAt)
+    }
+    const hostTs = hostStateTsBySession.get(sid)
+    const isObsolete = hostTs !== undefined && evt.receivedAt < hostTs
+    if (isObsolete) {
+      continue
     }
     if (evt.state === 'working' || evt.state === 'waiting' || evt.state === 'blocked') {
       liveRunningSessionIds.add(sid)
+      if (matchesFocused) {
+        lastEventAtBySession.set(sid, evt.receivedAt)
+      }
     } else if (evt.state === 'done') {
       liveRunningSessionIds.delete(sid)
     }
@@ -419,13 +651,33 @@ export async function collectSessionCorrelation(
   return { focusedSessionIds, liveRunningSessionIds, lastEventAtBySession, warnings }
 }
 
-async function readTextIfExists(filePath: string): Promise<{ text: string; mtimeMs: number } | null> {
+interface FileStatMeta {
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+}
+
+const SWARM_CACHE_ACTIVE_TTL_MS = 60_000
+
+async function statFileMeta(filePath: string): Promise<FileStatMeta | null> {
   try {
-    const [fileStat, text] = await Promise.all([stat(filePath), readFile(filePath, 'utf8')])
-    return { text, mtimeMs: fileStat.mtimeMs }
+    const fileStat = await stat(filePath)
+    return { mtimeMs: fileStat.mtimeMs, ctimeMs: fileStat.ctimeMs, size: fileStat.size }
   } catch {
     return null
   }
+}
+
+async function readTextSafe(filePath: string): Promise<string | null> {
+  try {
+    return await readFile(filePath, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+function formatFileMetaSig(meta: FileStatMeta | null): string {
+  return meta ? `${meta.mtimeMs}:${meta.ctimeMs}:${meta.size}` : '-'
 }
 
 async function runWithConcurrency<T, R>(
@@ -453,6 +705,86 @@ async function runWithConcurrency<T, R>(
   return results
 }
 
+function buildDiscoveredRecordFromEntry(
+  entry: ParsedSwarmCacheEntry,
+  workspace: FocusedWorkspaceInfo,
+  correlation: SessionCorrelation,
+  nowMs: number,
+  activeStaleMs: number,
+  platform: NodeJS.Platform
+): DiscoveredSwarmRecord {
+  let matchedBySession = false
+  let hasLiveSession = false
+  let lastEventAtMs = 0
+  for (const id of entry.candidateIds) {
+    if (correlation.focusedSessionIds.has(id)) {
+      matchedBySession = true
+    }
+    if (correlation.liveRunningSessionIds.has(id)) {
+      hasLiveSession = true
+    }
+    const evtTime = correlation.lastEventAtBySession.get(id) ?? 0
+    if (evtTime > lastEventAtMs) {
+      lastEventAtMs = evtTime
+    }
+  }
+
+  let matchedByPath = false
+  if (!matchedBySession && workspace.canonicalPath) {
+    for (const member of entry.members) {
+      if (doesPathMatchWorkspace(member.workspacePath, workspace.canonicalPath, platform)) {
+        matchedByPath = true
+        break
+      }
+    }
+  }
+
+  const matchesWorkspace = matchedBySession || matchedByPath
+  const isFreshOnDisk = entry.updatedAtMs > 0 && nowMs - entry.updatedAtMs <= activeStaleMs
+  const isActive =
+    !entry.allKilled && (hasLiveSession || (entry.activeWorkerCount > 0 && isFreshOnDisk))
+
+  const summary: SwarmSummaryItem = {
+    swarmId: entry.swarmId,
+    title: entry.title,
+    source: entry.source,
+    brainRoot: entry.brainRoot,
+    createdAt: entry.createdAt,
+    updatedAtMs: entry.updatedAtMs,
+    isActive,
+    matchesWorkspace,
+    activeWorkerCount: entry.activeWorkerCount,
+    totalWorkerCount: entry.totalWorkerCount,
+    messageCount: entry.totalMessageCount
+  }
+
+  const detail: SwarmDetail = {
+    swarmId: entry.swarmId,
+    title: entry.title,
+    source: entry.source,
+    brainRoot: entry.brainRoot,
+    createdAt: entry.createdAt,
+    updatedAtMs: entry.updatedAtMs,
+    isActive,
+    matchesWorkspace,
+    plan: entry.plan,
+    members: entry.members,
+    messages: entry.messages,
+    totalMessageCount: entry.totalMessageCount,
+    messagesTruncated: entry.messagesTruncated,
+    narrator: entry.narrator
+  }
+
+  return {
+    swarmDir: entry.swarmDir,
+    swarmMetaDir: entry.swarmMetaDir,
+    viewDir: entry.viewDir,
+    lastEventAtMs,
+    detail,
+    summary
+  }
+}
+
 async function parseSwarmCandidate(
   root: BrainRootConfig,
   entryName: string,
@@ -460,45 +792,90 @@ async function parseSwarmCandidate(
   correlation: SessionCorrelation,
   nowMs: number,
   activeStaleMs: number,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  cache?: SwarmDiscoveryCache
 ): Promise<DiscoveredSwarmRecord | null> {
   const swarmDir = path.join(root.path, entryName)
   const swarmMetaDir = path.join(swarmDir, '.system_generated', 'swarm')
   const viewDir = path.join(swarmDir, '.system_generated', 'swarm_view')
   const swarmJsonPath = path.join(swarmMetaDir, 'swarm.json')
+  const membersPath = path.join(swarmMetaDir, 'members.json')
+  const planPath = path.join(swarmMetaDir, 'plan.json')
+  const boardPath = path.join(swarmMetaDir, 'board.jsonl')
+  const viewPath = path.join(viewDir, 'view.json')
 
-  const swarmJsonFile = await readTextIfExists(swarmJsonPath)
-  if (!swarmJsonFile) {
+  const swarmStat = await statFileMeta(swarmJsonPath)
+  if (!swarmStat) {
+    cache?.delete(swarmDir)
     return null
   }
 
-  const meta = parseSwarmJson(swarmJsonFile.text, entryName)
-  if (!meta) {
-    return null
-  }
-
-  const [membersFile, planFile, boardFile, viewFile] = await Promise.all([
-    readTextIfExists(path.join(swarmMetaDir, 'members.json')),
-    readTextIfExists(path.join(swarmMetaDir, 'plan.json')),
-    readTextIfExists(path.join(swarmMetaDir, 'board.jsonl')),
-    readTextIfExists(path.join(viewDir, 'view.json'))
+  const [membersStat, planStat, boardStat, viewStat] = await Promise.all([
+    statFileMeta(membersPath),
+    statFileMeta(planPath),
+    statFileMeta(boardPath),
+    statFileMeta(viewPath)
   ])
 
-  const parsedMembers = membersFile
-    ? parseMembersJson(membersFile.text)
+  const signature = [
+    root.source,
+    formatFileMetaSig(swarmStat),
+    formatFileMetaSig(membersStat),
+    formatFileMetaSig(planStat),
+    formatFileMetaSig(boardStat),
+    formatFileMetaSig(viewStat)
+  ].join('|')
+
+  const cached = cache?.get(swarmDir)
+  const cacheStillFresh =
+    cached &&
+    cached.signature === signature &&
+    (cached.allKilled || nowMs - cached.cachedAtMs <= SWARM_CACHE_ACTIVE_TTL_MS)
+  if (cacheStillFresh) {
+    return buildDiscoveredRecordFromEntry(
+      cached,
+      workspace,
+      correlation,
+      nowMs,
+      activeStaleMs,
+      platform
+    )
+  }
+
+  const [swarmJsonText, membersText, planText, boardText, viewText] = await Promise.all([
+    readTextSafe(swarmJsonPath),
+    membersStat ? readTextSafe(membersPath) : Promise.resolve(null),
+    planStat ? readTextSafe(planPath) : Promise.resolve(null),
+    boardStat ? readTextSafe(boardPath) : Promise.resolve(null),
+    viewStat ? readTextSafe(viewPath) : Promise.resolve(null)
+  ])
+
+  if (!swarmJsonText) {
+    cache?.delete(swarmDir)
+    return null
+  }
+
+  const meta = parseSwarmJson(swarmJsonText, entryName)
+  if (!meta) {
+    cache?.delete(swarmDir)
+    return null
+  }
+
+  const parsedMembers = membersText
+    ? parseMembersJson(membersText)
     : { title: null, members: [] }
-  const plan = planFile ? parsePlanJson(planFile.text) : null
-  const parsedBoard = boardFile
-    ? parseBoardJsonl(boardFile.text)
+  const plan = planText ? parsePlanJson(planText) : null
+  const parsedBoard = boardText
+    ? parseBoardJsonl(boardText)
     : { messages: [], totalMessageCount: 0, messagesTruncated: false, skippedLines: 0 }
-  const narrator = viewFile ? parseNarratorViewJson(viewFile.text) : null
+  const narrator = viewText ? parseNarratorViewJson(viewText) : null
 
   const mtimes = [
-    swarmJsonFile.mtimeMs,
-    membersFile?.mtimeMs ?? 0,
-    planFile?.mtimeMs ?? 0,
-    boardFile?.mtimeMs ?? 0,
-    viewFile?.mtimeMs ?? 0
+    swarmStat.mtimeMs,
+    membersStat?.mtimeMs ?? 0,
+    planStat?.mtimeMs ?? 0,
+    boardStat?.mtimeMs ?? 0,
+    viewStat?.mtimeMs ?? 0
   ]
   const maxMtimeMs = Math.max(...mtimes)
   const createdAtMs = meta.createdAt ? Date.parse(meta.createdAt) : Number.NaN
@@ -515,91 +892,60 @@ async function parseSwarmCandidate(
     (m) => !m.killed && (m.phase === 'working' || m.phase === 'waiting' || m.phase === 'running')
   ).length
 
-  const candidateIds = new Set<string>([meta.swarmId, entryName])
+  // Evaluate worker kill state when workers exist so swarms whose workers are all killed
+  // do not stay "Live 0/N" merely because the coordinator remains RUNNING.
+  const allKilled =
+    totalWorkerCount > 0
+      ? workers.every((m) => m.killed || m.phase === 'killed')
+      : parsedMembers.members.length > 0 &&
+        parsedMembers.members.every((m) => m.killed || m.phase === 'killed')
+
+  const candidateIdSet = new Set<string>([meta.swarmId, entryName])
   for (const member of parsedMembers.members) {
     if (member.conversationId) {
-      candidateIds.add(member.conversationId)
+      candidateIdSet.add(member.conversationId)
     }
   }
-
-  let matchedBySession = false
-  let hasLiveSession = false
-  let lastEventAtMs = 0
-  for (const id of candidateIds) {
-    if (correlation.focusedSessionIds.has(id)) {
-      matchedBySession = true
-    }
-    if (correlation.liveRunningSessionIds.has(id)) {
-      hasLiveSession = true
-    }
-    const evtTime = correlation.lastEventAtBySession.get(id) ?? 0
-    if (evtTime > lastEventAtMs) {
-      lastEventAtMs = evtTime
-    }
-  }
-
-  let matchedByPath = false
-  if (!matchedBySession && workspace.canonicalPath) {
-    for (const member of parsedMembers.members) {
-      if (doesPathMatchWorkspace(member.workspacePath, workspace.canonicalPath, platform)) {
-        matchedByPath = true
-        break
-      }
-    }
-  }
-
-  const matchesWorkspace = matchedBySession || matchedByPath
-
-  const allKilled =
-    parsedMembers.members.length > 0 && parsedMembers.members.every((m) => m.killed || m.phase === 'killed')
-  const isFreshOnDisk = updatedAtMs > 0 && nowMs - updatedAtMs <= activeStaleMs
-  const isActive =
-    !allKilled && (hasLiveSession || (activeWorkerCount > 0 && isFreshOnDisk))
 
   const title =
     parsedMembers.title ??
     (plan && plan.goalTitle.trim().length > 0 ? plan.goalTitle.trim() : null) ??
     `Swarm ${meta.swarmId.slice(0, 8)}`
 
-  const summary: SwarmSummaryItem = {
-    swarmId: meta.swarmId,
-    title,
+  const entry: ParsedSwarmCacheEntry = {
+    signature,
+    cachedAtMs: nowMs,
+    swarmDir,
+    swarmMetaDir,
+    viewDir,
     source: root.source,
     brainRoot: root.path,
-    createdAt: meta.createdAt,
-    updatedAtMs,
-    isActive,
-    matchesWorkspace,
-    activeWorkerCount,
-    totalWorkerCount,
-    messageCount: parsedBoard.totalMessageCount
-  }
-
-  const detail: SwarmDetail = {
     swarmId: meta.swarmId,
-    title,
-    source: root.source,
-    brainRoot: root.path,
     createdAt: meta.createdAt,
     updatedAtMs,
-    isActive,
-    matchesWorkspace,
+    title,
     plan,
     members: parsedMembers.members,
     messages: parsedBoard.messages,
     totalMessageCount: parsedBoard.totalMessageCount,
     messagesTruncated: parsedBoard.messagesTruncated,
-    narrator
+    narrator,
+    totalWorkerCount,
+    activeWorkerCount,
+    allKilled,
+    candidateIds: Array.from(candidateIdSet)
   }
 
-  return {
-    swarmDir,
-    swarmMetaDir,
-    viewDir,
-    lastEventAtMs,
-    detail,
-    summary
-  }
+  cache?.set(swarmDir, entry)
+
+  return buildDiscoveredRecordFromEntry(
+    entry,
+    workspace,
+    correlation,
+    nowMs,
+    activeStaleMs,
+    platform
+  )
 }
 
 export async function discoverSwarms(params: {
@@ -609,6 +955,7 @@ export async function discoverSwarms(params: {
   nowMs?: number
   activeStaleMs?: number
   platform?: NodeJS.Platform
+  cache?: SwarmDiscoveryCache
 }): Promise<DiscoveryResult> {
   const nowMs = params.nowMs ?? Date.now()
   const activeStaleMs = params.activeStaleMs ?? DEFAULT_ACTIVE_STALE_MS
@@ -616,16 +963,20 @@ export async function discoverSwarms(params: {
   const warnings: string[] = [...params.correlation.warnings]
 
   const scanTasks: { root: BrainRootConfig; entryName: string }[] = []
+  const scannedRootPaths = new Set<string>()
+  const seenSwarmDirs = new Set<string>()
 
   for (const root of params.roots) {
     try {
       const entries = await readdir(root.path, { withFileTypes: true })
+      scannedRootPaths.add(root.path)
       for (const entry of entries) {
         if (entry.name.startsWith('.')) {
           continue
         }
         if (entry.isDirectory() || entry.isSymbolicLink()) {
           scanTasks.push({ root, entryName: entry.name })
+          seenSwarmDirs.add(path.join(root.path, entry.name))
         }
       }
     } catch (err: unknown) {
@@ -638,6 +989,18 @@ export async function discoverSwarms(params: {
     }
   }
 
+  if (params.cache) {
+    const configuredRootPaths = new Set(params.roots.map((r) => r.path))
+    for (const [swarmDir, cached] of params.cache.entries()) {
+      if (
+        !configuredRootPaths.has(cached.brainRoot) ||
+        (scannedRootPaths.has(cached.brainRoot) && !seenSwarmDirs.has(swarmDir))
+      ) {
+        params.cache.delete(swarmDir)
+      }
+    }
+  }
+
   const rawDiscovered = await runWithConcurrency(scanTasks, DISCOVERY_CONCURRENCY, (task) =>
     parseSwarmCandidate(
       task.root,
@@ -646,7 +1009,8 @@ export async function discoverSwarms(params: {
       params.correlation,
       nowMs,
       activeStaleMs,
-      platform
+      platform,
+      params.cache
     )
   )
 

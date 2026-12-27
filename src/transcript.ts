@@ -4,10 +4,12 @@ import type { MemberTranscriptResponse, TranscriptStep } from './protocol'
 import { isRecord, readNumber, readString, safeJsonParse } from './parser'
 
 export const TRANSCRIPT_TAIL_MAX_BYTES = 65536
+export const TRANSCRIPT_TAIL_HARD_CAP_BYTES = 512 * 1024
 export const DEFAULT_TRANSCRIPT_STEP_LIMIT = 20
 export const MAX_TRANSCRIPT_STEP_LIMIT = 100
 const MAX_SUMMARY_CHARS = 320
 const MAX_THINKING_PREVIEW_CHARS = 240
+const VALID_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/
 
 function clampLimit(limit: number | undefined): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
@@ -131,10 +133,8 @@ export function resolveMemberTranscriptPath(
     trimmedId.length === 0 ||
     trimmedId === '.' ||
     trimmedId === '..' ||
-    trimmedId.includes('/') ||
-    trimmedId.includes('\\') ||
     trimmedId.includes('..') ||
-    trimmedId.includes('\0')
+    !VALID_CONVERSATION_ID_RE.test(trimmedId)
   ) {
     return null
   }
@@ -161,15 +161,17 @@ export interface TailReadResult {
 }
 
 /**
- * Reads ONLY the tail `<= maxTailBytes` (default 64 KiB) of a transcript.jsonl file using
- * `fs.open` + positioned `fs.read` from `Math.max(0, size - maxTailBytes)`.
+ * Reads the tail of a transcript.jsonl file starting at `<= maxTailBytes` (default 64 KiB) using
+ * `fs.open` + positioned `fs.read` from `Math.max(0, size - windowBytes)`.
+ * If the initial tail window lands inside a single oversized line (`steps.length === 0 && startOffset > 0`),
+ * progressively doubles the window up to `TRANSCRIPT_TAIL_HARD_CAP_BYTES` (512 KiB).
  */
 export async function readTranscriptTail(
   transcriptPath: string,
   options?: { limit?: number; maxTailBytes?: number }
 ): Promise<TailReadResult> {
   const limit = clampLimit(options?.limit)
-  const maxTailBytes = Math.max(
+  const initialTailBytes = Math.max(
     1024,
     Math.min(TRANSCRIPT_TAIL_MAX_BYTES, options?.maxTailBytes ?? TRANSCRIPT_TAIL_MAX_BYTES)
   )
@@ -182,50 +184,72 @@ export async function readTranscriptTail(
       return { steps: [], truncatedFromTail: false, bytesRead: 0, fileSize: 0 }
     }
 
-    const startOffset = Math.max(0, fileSize - maxTailBytes)
-    const lengthToRead = fileSize - startOffset
-    const buffer = Buffer.allocUnsafe(lengthToRead)
-    let totalBytesRead = 0
-
-    while (totalBytesRead < lengthToRead) {
-      const { bytesRead } = await fileHandle.read(
-        buffer,
-        totalBytesRead,
-        lengthToRead - totalBytesRead,
-        startOffset + totalBytesRead
-      )
-      if (bytesRead <= 0) {
-        break
-      }
-      totalBytesRead += bytesRead
-    }
-
-    let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
-    const truncatedFromTail = startOffset > 0
-
-    if (truncatedFromTail) {
-      // Drop the leading partial line cut at the tail window boundary.
-      const firstNewline = chunk.indexOf('\n')
-      chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
-    }
-
-    const parsedSteps: TranscriptStep[] = []
-    for (const line of chunk.split(/\r?\n/)) {
-      const step = parseTranscriptLine(line)
-      if (step !== null) {
-        parsedSteps.push(step)
-      }
-    }
-
-    const steps =
-      parsedSteps.length > limit ? parsedSteps.slice(parsedSteps.length - limit) : parsedSteps
-
-    return {
-      steps,
-      truncatedFromTail,
-      bytesRead: totalBytesRead,
+    let windowBytes = initialTailBytes
+    let result: TailReadResult = {
+      steps: [],
+      truncatedFromTail: false,
+      bytesRead: 0,
       fileSize
     }
+
+    while (true) {
+      const startOffset = Math.max(0, fileSize - windowBytes)
+      const lengthToRead = fileSize - startOffset
+      const buffer = Buffer.allocUnsafe(lengthToRead)
+      let totalBytesRead = 0
+
+      while (totalBytesRead < lengthToRead) {
+        const { bytesRead } = await fileHandle.read(
+          buffer,
+          totalBytesRead,
+          lengthToRead - totalBytesRead,
+          startOffset + totalBytesRead
+        )
+        if (bytesRead <= 0) {
+          break
+        }
+        totalBytesRead += bytesRead
+      }
+
+      let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
+      const truncatedFromTail = startOffset > 0
+
+      if (truncatedFromTail) {
+        // Drop the leading partial line cut at the tail window boundary.
+        const firstNewline = chunk.indexOf('\n')
+        chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
+      }
+
+      const parsedSteps: TranscriptStep[] = []
+      for (const line of chunk.split(/\r?\n/)) {
+        const step = parseTranscriptLine(line)
+        if (step !== null) {
+          parsedSteps.push(step)
+        }
+      }
+
+      const steps =
+        parsedSteps.length > limit ? parsedSteps.slice(parsedSteps.length - limit) : parsedSteps
+
+      result = {
+        steps,
+        truncatedFromTail,
+        bytesRead: totalBytesRead,
+        fileSize
+      }
+
+      if (
+        steps.length > 0 ||
+        startOffset === 0 ||
+        windowBytes >= TRANSCRIPT_TAIL_HARD_CAP_BYTES
+      ) {
+        break
+      }
+
+      windowBytes = Math.min(TRANSCRIPT_TAIL_HARD_CAP_BYTES, windowBytes * 2)
+    }
+
+    return result
   } finally {
     await fileHandle.close()
   }

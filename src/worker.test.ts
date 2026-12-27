@@ -12,6 +12,7 @@ import {
 } from 'orca/testing'
 import type { MemberPhase, SwarmPanelSnapshot } from './protocol'
 import {
+  classifyBoardMessageKind,
   enforceSnapshotBudget,
   isRecord,
   MAX_INLINE_BOARD_MESSAGES,
@@ -28,9 +29,15 @@ import {
   getMemberTranscript,
   readTranscriptTail,
   resolveMemberTranscriptPath,
+  TRANSCRIPT_TAIL_HARD_CAP_BYTES,
   TRANSCRIPT_TAIL_MAX_BYTES
 } from './transcript'
-import { resolveBrainRoots } from './discovery'
+import {
+  discoverSwarms,
+  resolveBrainRoots,
+  resolveBrainRootsAsync,
+  type SwarmDiscoveryCache
+} from './discovery'
 import * as worker from './worker'
 
 let tempDirs: string[] = []
@@ -728,9 +735,12 @@ describe('worker: integration with mountWorker & mockHost', () => {
     assert.equal(liveSnap.activeSwarm?.matchesWorkspace, true)
     assert.equal(liveSnap.activeSwarm?.members.length, 2)
 
-    // Auto-open runs non-blocking after panels.post; wait briefly for its async CLI dispatch.
+    // Auto-open runs non-blocking after panels.post; wait briefly for its async CLI dispatch and persistence.
     const openDeadline = Date.now() + 1000
-    while (cliCalls.length < 1 && Date.now() < openDeadline) {
+    while (
+      (cliCalls.length < 1 || !host.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY]) &&
+      Date.now() < openDeadline
+    ) {
       await new Promise((r) => setTimeout(r, 10))
     }
 
@@ -1222,14 +1232,29 @@ describe('worker: integration with mountWorker & mockHost', () => {
     }
     assert.equal(slowCliStarted, true)
 
+    // While CLI is still in flight, swarm-slow-open must NOT yet be persisted in storage:own.
+    const savedBeforeOpen = slowHost.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY]
+    assert.ok(Array.isArray(savedBeforeOpen))
+    assert.ok(!savedBeforeOpen.includes('swarm-slow-open'))
+
+    if (resolveSlowCli) {
+      resolveSlowCli()
+    }
+
+    const persistDeadline = Date.now() + 1000
+    while (Date.now() < persistDeadline) {
+      const current = slowHost.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY]
+      if (Array.isArray(current) && current[current.length - 1] === 'swarm-slow-open') {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 10))
+    }
+
     const saved = slowHost.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY]
     assert.ok(Array.isArray(saved))
     assert.equal(saved.length, worker.MAX_PERSISTED_AUTO_OPENED_IDS)
     assert.equal(saved[saved.length - 1], 'swarm-slow-open')
 
-    if (resolveSlowCli) {
-      resolveSlowCli()
-    }
     await w2.deactivate()
   })
 
@@ -1551,6 +1576,789 @@ describe('worker: integration with mountWorker & mockHost', () => {
     })
     const snapA2 = await w.request('swarm.getState')
     assert.equal(snapA2.activeSwarmId, 'swarm-chat-a')
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+  })
+
+  test('v0.2.0: allKilled marks swarm inactive when coordinator is RUNNING but all workers are killed', async () => {
+    const tmpRoot = await createTempDir('agy-all-killed-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 20, 0, 0)
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-workers-dead',
+      title: 'Finished Swarm',
+      mtimeMs: nowMs - 1000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-workers-dead',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        'worker-1': {
+          conversation_id: 'conv-dead-1',
+          role: 'worker',
+          phase: 'KILLED',
+          killed: true
+        },
+        'worker-2': {
+          conversation_id: 'conv-dead-2',
+          role: 'worker',
+          phase: 'KILLED',
+          killed: true
+        }
+      }
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-dead',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-dead',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': {
+          agents: [
+            {
+              terminalId: 'term-coord',
+              title: 'AgY',
+              agent: 'antigravity',
+              state: 'working',
+              stateStartedAt: nowMs - 500,
+              sessionId: 'swarm-workers-dead'
+            }
+          ]
+        },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    const snap = await w.request('swarm.getState')
+    assert.equal(snap.activeSwarmId, null)
+    assert.equal(snap.recentSwarms.length, 1)
+    assert.equal(snap.recentSwarms[0]?.swarmId, 'swarm-workers-dead')
+    assert.equal(snap.recentSwarms[0]?.isActive, false)
+    assert.equal(snap.recentSwarms[0]?.activeWorkerCount, 0)
+    assert.equal(snap.recentSwarms[0]?.totalWorkerCount, 2)
+    await w.deactivate()
+  })
+
+  test('v0.2.0: classifyBoardMessageKind avoids negated stall false positives and prioritizes explicit leading tags', () => {
+    assert.equal(
+      classifyBoardMessageKind(null, 'Health check ok: no stall detected across workers.', 'monitor'),
+      'message'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, 'All workers are not stalled right now.', 'monitor'),
+      'message'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, 'Completed batch without stalling.', 'monitor'),
+      'message'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, 'Zero stalls reported in last 10m.', 'monitor'),
+      'message'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, 'Pipeline never stalled during run.', 'monitor'),
+      'message'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, '@coordinator worker-a stalled on #4', 'monitor'),
+      'stall'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, '@coordinator [done] Finished check, no stall detected', 'monitor'),
+      'done'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, '@worker [brief] Report [done] when finished or [stall] if stuck', 'coordinator'),
+      'brief'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, '@coordinator [stall] Worker stuck > 5m', 'monitor'),
+      'stall'
+    )
+    assert.equal(
+      classifyBoardMessageKind(null, '@coordinator [escalate] Need decision', 'worker-a'),
+      'escalate'
+    )
+  })
+
+  test('v0.2.0: discovery cache by (mtimeMs, size) reuses unchanged swarms and updates when board.jsonl changes', async () => {
+    const tmpRoot = await createTempDir('agy-discovery-cache-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 20, 30, 0)
+    const swarmDir = await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-cached-1',
+      title: 'Cached Swarm',
+      mtimeMs: nowMs - 2000,
+      members: {
+        worker1: {
+          conversation_id: 'conv-c1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      },
+      boardLines: [
+        JSON.stringify({
+          seq: 1,
+          agent: 'coordinator',
+          kind: 'brief',
+          text: '@worker1 JOB: Initial task',
+          time: '2026-12-02 20:30:00'
+        })
+      ]
+    })
+
+    const cache: SwarmDiscoveryCache = new Map()
+    const baseCorrelation = {
+      focusedSessionIds: new Set<string>(),
+      liveRunningSessionIds: new Set<string>(),
+      lastEventAtBySession: new Map<string, number>(),
+      warnings: []
+    }
+    const wsFocused = {
+      workspaceId: 'ws-1',
+      displayName: 'Repo',
+      branch: 'main',
+      path: workspaceDir,
+      canonicalPath: workspaceDir.toLowerCase()
+    }
+    const wsOther = {
+      workspaceId: 'ws-2',
+      displayName: 'Other',
+      branch: 'main',
+      path: path.join(tmpRoot, 'Other'),
+      canonicalPath: path.join(tmpRoot, 'Other').toLowerCase()
+    }
+
+    const res1 = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: wsFocused,
+      correlation: baseCorrelation,
+      nowMs,
+      cache
+    })
+    assert.equal(cache.size, 1)
+    assert.equal(res1.swarms[0]?.detail.totalMessageCount, 1)
+    assert.equal(res1.swarms[0]?.summary.matchesWorkspace, true)
+    const cachedEntryRef1 = cache.get(swarmDir)
+    assert.ok(cachedEntryRef1)
+
+    // Second discovery with unchanged files reuses cached entry while recomputing dynamic matchesWorkspace.
+    const res2 = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: wsOther,
+      correlation: baseCorrelation,
+      nowMs,
+      cache
+    })
+    assert.equal(cache.get(swarmDir), cachedEntryRef1, 'should reuse cached ParsedSwarmCacheEntry')
+    assert.equal(res2.swarms[0]?.summary.matchesWorkspace, false)
+
+    // Mutate board.jsonl -> cache must invalidate and return the updated board messages.
+    const boardPath = path.join(swarmDir, '.system_generated', 'swarm', 'board.jsonl')
+    await writeFile(
+      boardPath,
+      [
+        JSON.stringify({
+          seq: 1,
+          agent: 'coordinator',
+          kind: 'brief',
+          text: '@worker1 JOB: Initial task',
+          time: '2026-12-02 20:30:00'
+        }),
+        JSON.stringify({
+          seq: 2,
+          agent: 'worker1',
+          text: '@coordinator [done] Updated board content',
+          time: '2026-12-02 20:31:00'
+        })
+      ].join('\n'),
+      'utf8'
+    )
+
+    const res3 = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: wsFocused,
+      correlation: baseCorrelation,
+      nowMs,
+      cache
+    })
+    assert.notEqual(cache.get(swarmDir), cachedEntryRef1, 'should re-parse after board.jsonl changes')
+    assert.equal(res3.swarms[0]?.detail.totalMessageCount, 2)
+    assert.equal(res3.swarms[0]?.detail.messages[1]?.kind, 'done')
+
+    // Async brain root resolution matches sync resolution for agy-sessions slots.
+    const appData = path.join(tmpRoot, 'Roaming')
+    const slotBrain = path.join(appData, 'orca', 'agy-sessions', 'slot-async-1', 'brain')
+    await mkdir(slotBrain, { recursive: true })
+    const asyncRoots = await resolveBrainRootsAsync({
+      platform: 'win32',
+      homeDir: tmpRoot,
+      env: { APPDATA: appData }
+    })
+    assert.ok(asyncRoots.some((r) => r.path === slotBrain))
+  })
+
+  test('v0.2.0: autoOpen does not persist when CLI fails, retries later, and does not cache fallback pluginKey permanently', async () => {
+    const tmpRoot = await createTempDir('agy-autoopen-retry-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 21, 0, 0)
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-retry-open',
+      title: 'Retry Open Swarm',
+      mtimeMs: nowMs - 1000,
+      members: {
+        worker1: {
+          conversation_id: 'conv-r1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+
+    let currentNowMs = nowMs
+    let shouldFailCli = true
+    let listCalls = 0
+    const openKeys: string[] = []
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'cli', path: brainRoot }],
+      now: () => currentNowMs,
+      // Use a dev modulePath (not under /plugins/<key>/) so pluginKey is resolved via `orca plugin list --json`.
+      modulePath: '/Users/dev/repos/orca-agy-swarm-panel/src/worker.ts',
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async (_cmd, args) => {
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          listCalls += 1
+          if (shouldFailCli) {
+            return { exitCode: 1, stdout: '', stderr: 'orca starting up' }
+          }
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              result: {
+                plugins: [{ id: 'agy-swarm-panel', pluginKey: '999.agy-swarm-panel' }]
+              }
+            })
+          }
+        }
+        if (args[0] === 'plugin' && args[1] === 'open') {
+          openKeys.push(args[2] ?? '')
+          if (shouldFailCli) {
+            return { exitCode: 1, stdout: '', stderr: 'window not ready' }
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+        return { exitCode: 0, stdout: '', stderr: '' }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: true,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-r1',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-r1',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    const failDeadline = Date.now() + 1000
+    while (openKeys.length < 1 && Date.now() < failDeadline) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    // Wait briefly for in-flight maybeAutoOpenSwarmPanel to settle.
+    await new Promise((r) => setTimeout(r, 30))
+
+    assert.ok(listCalls >= 1, 'should attempt plugin list')
+    assert.ok(openKeys.length >= 1, 'should attempt plugin open')
+    assert.ok(
+      openKeys.every((k) => k === worker.FALLBACK_PLUGIN_KEY),
+      'should use fallback pluginKey while plugin list fails'
+    )
+    assert.equal(
+      host.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY],
+      undefined,
+      'failed auto-open must NOT persist swarmId in storage'
+    )
+
+    const listCallsBeforeRecovery = listCalls
+    const openCallsBeforeRecovery = openKeys.length
+
+    // During backoff window, an immediate refresh must NOT re-spawn CLI.
+    await w.request('swarm.refresh')
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(openKeys.length, openCallsBeforeRecovery, 'should respect backoff after failure')
+
+    // Now CLI recovers and backoff elapses -> next refresh retries both plugin list and open!
+    currentNowMs += worker.AUTO_OPEN_BASE_BACKOFF_MS + 100
+    shouldFailCli = false
+    await w.request('swarm.refresh')
+    const okDeadline = Date.now() + 1000
+    while (
+      (openKeys.length < openCallsBeforeRecovery + 1 ||
+        !host.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY]) &&
+      Date.now() < okDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+
+    assert.equal(
+      listCalls,
+      listCallsBeforeRecovery + 1,
+      'should re-query plugin list after earlier fallback'
+    )
+    assert.equal(openKeys.length, openCallsBeforeRecovery + 1)
+    assert.equal(openKeys[openKeys.length - 1], '999.agy-swarm-panel')
+    assert.deepEqual(host.data().storage[worker.AUTO_OPENED_SWARM_IDS_STORAGE_KEY], [
+      'swarm-retry-open'
+    ])
+
+    // Once persisted, further refreshes must not re-open.
+    await w.request('swarm.refresh')
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(openKeys.length, openCallsBeforeRecovery + 1)
+
+    // Verify invalid plugin keys from CLI output or path are rejected by allowlist.
+    const sanitizedKey = await worker.resolveOwnPluginKey({
+      modulePath: '/Users/dev/plugins/bad key;rm -rf/src/worker.ts',
+      orcaCli: 'orca',
+      cliRunner: async () => ({
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          plugins: [{ id: 'agy-swarm-panel', pluginKey: 'evil/../../key' }]
+        })
+      })
+    })
+    assert.equal(sanitizedKey, worker.FALLBACK_PLUGIN_KEY)
+
+    // Verify ProgramFiles fallback on Windows in resolveOrcaCliCommand.
+    const expectedProgramFilesCli = path.join(
+      'C:\\Program Files',
+      'orca',
+      'resources',
+      'bin',
+      'orca.exe'
+    )
+    assert.equal(
+      worker.resolveOrcaCliCommand({
+        platform: 'win32',
+        homeDir: 'C:\\Users\\dev',
+        env: { ProgramFiles: 'C:\\Program Files' },
+        exists: (p) => p === expectedProgramFilesCli
+      }),
+      expectedProgramFilesCli
+    )
+
+    await w.deactivate()
+  })
+
+  test('v0.2.0: statusBar.update truncates tooltip <= 256 chars and text <= 64 chars, and retries after error', async () => {
+    const tmpRoot = await createTempDir('agy-statusbar-limits-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 21, 30, 0)
+    const veryLongTitle = 'LongSwarmTitle '.repeat(40)
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-long-tooltip',
+      title: veryLongTitle,
+      mtimeMs: nowMs - 1000,
+      members: {
+        worker1: {
+          conversation_id: 'conv-lt1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'cli', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    let statusCallCount = 0
+    let failStatusBar = true
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-sb',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-sb',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': () => {
+          statusCallCount += 1
+          if (failStatusBar) {
+            throw new Error('transient statusBar error')
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    assert.ok(statusCallCount >= 1)
+    const callsWhileFailing = statusCallCount
+
+    // Because prior calls threw, lastStatusBarSignature was NOT updated -> next refresh retries!
+    failStatusBar = false
+    await w.request('swarm.refresh')
+    assert.equal(statusCallCount, callsWhileFailing + 1)
+
+    // Subsequent refresh with identical payload is deduplicated once update succeeded.
+    await w.request('swarm.refresh')
+    assert.equal(statusCallCount, callsWhileFailing + 1)
+
+    const calls = host.callsOf('statusBar.update')
+    const lastPayload = calls[calls.length - 1]
+    assert.ok(isRecord(lastPayload))
+    assert.equal(typeof lastPayload.text, 'string')
+    assert.equal(typeof lastPayload.tooltip, 'string')
+    assert.ok((lastPayload.text as string).length <= 64)
+    assert.ok((lastPayload.tooltip as string).length <= 256)
+    assert.ok((lastPayload.tooltip as string).endsWith('…'))
+
+    await w.deactivate()
+  })
+
+  test('v0.2.0: transcript rejects colon/ADS conversationId and expands tail adaptively for lines > 64 KiB', async () => {
+    const brainDir = await createTempDir('agy-transcript-v2-')
+    assert.equal(resolveMemberTranscriptPath(brainDir, 'C:evil'), null)
+    assert.equal(resolveMemberTranscriptPath(brainDir, 'conv:stream'), null)
+    assert.equal(resolveMemberTranscriptPath(brainDir, 'conv..id'), null)
+    assert.equal(resolveMemberTranscriptPath(brainDir, 'conv id with space'), null)
+    assert.ok(resolveMemberTranscriptPath(brainDir, 'conv_valid-1.2') !== null)
+
+    const badColonRes = await getMemberTranscript({
+      swarmId: 's-1',
+      memberName: 'ads-worker',
+      brainRoot: brainDir,
+      conversationId: 'conv:alternate-stream'
+    })
+    assert.equal(badColonRes.steps.length, 0)
+    assert.match(badColonRes.error ?? '', /Invalid member conversation id/i)
+
+    // Write a transcript where earlier lines precede a single > 90 KiB final JSON line.
+    const convId = 'conv-oversized-line'
+    const logDir = path.join(brainDir, convId, '.system_generated', 'logs')
+    await mkdir(logDir, { recursive: true })
+    const transcriptPath = path.join(logDir, 'transcript.jsonl')
+
+    const prefixLines: string[] = []
+    for (let i = 1; i <= 120; i += 1) {
+      prefixLines.push(
+        JSON.stringify({
+          step_index: i,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Prefix step ${i} ` + 'a'.repeat(500)
+        })
+      )
+    }
+    const oversizedLine = JSON.stringify({
+      step_index: 999,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-4-neon-high',
+      content: 'Huge single step payload: ' + 'Z'.repeat(90 * 1024)
+    })
+    await writeFile(transcriptPath, `${prefixLines.join('\n')}\n${oversizedLine}\n`, 'utf8')
+
+    const tail = await readTranscriptTail(transcriptPath, { limit: 5 })
+    assert.ok(tail.bytesRead > TRANSCRIPT_TAIL_MAX_BYTES, 'should expand past 64 KiB')
+    assert.ok(tail.bytesRead <= TRANSCRIPT_TAIL_HARD_CAP_BYTES, 'should stay within 512 KiB hard cap')
+    assert.equal(tail.truncatedFromTail, true)
+    assert.ok(tail.steps.length >= 1)
+    assert.equal(tail.steps[tail.steps.length - 1]?.stepIndex, 999)
+  })
+
+  test('v0.2.0: agent.status.changed done does not overwrite active chat priority, obsolete events do not overwrite host state, and concurrent swarm.select wins', async () => {
+    const tmpRoot = await createTempDir('agy-done-and-race-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Project')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 2, 22, 0, 0)
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-active-a',
+      title: 'Active Chat A',
+      mtimeMs: nowMs - 4000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-active-a',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        'worker-a': {
+          conversation_id: 'conv-aa',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-finishing-b',
+      title: 'Finishing Chat B',
+      mtimeMs: nowMs - 1000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-finishing-b',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        'worker-b': {
+          conversation_id: 'conv-bb',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      }
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    let releaseDelayedList: (() => void) | null = null
+    let delayNextWorkspaceList = false
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-proj',
+          branch: 'main',
+          displayName: 'Project',
+          terminals: []
+        },
+        'workspace.list': async () => {
+          if (delayNextWorkspaceList) {
+            delayNextWorkspaceList = false
+            await new Promise<void>((resolve) => {
+              releaseDelayedList = resolve
+            })
+          }
+          return {
+            workspaces: [
+              {
+                id: 'ws-proj',
+                kind: 'folder',
+                name: 'Project',
+                path: workspaceDir,
+                branch: 'main',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }
+        },
+        'agents.list': {
+          agents: [
+            {
+              terminalId: 'term-a',
+              title: 'AgY A',
+              agent: 'antigravity',
+              state: 'working',
+              stateStartedAt: nowMs - 100,
+              sessionId: 'swarm-active-a'
+            }
+          ]
+        },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // 1. Chat A is working at nowMs - 200; Chat B emits `done` at a newer timestamp nowMs - 10.
+    //    `done` must NOT bump Chat B's lastEventAtMs above Chat A!
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-proj',
+      paneKey: 'pane-a',
+      state: 'working',
+      receivedAt: nowMs - 50,
+      sessionId: 'swarm-active-a'
+    })
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-proj',
+      paneKey: 'pane-b',
+      state: 'done',
+      receivedAt: nowMs - 10,
+      sessionId: 'swarm-finishing-b'
+    })
+
+    // Also emit an obsolete `done` event for Chat A (receivedAt < stateStartedAt) — must NOT kill live status.
+    await w.emit('agent.status.changed', {
+      workspaceId: 'ws-proj',
+      paneKey: 'pane-a',
+      state: 'done',
+      receivedAt: nowMs - 500,
+      sessionId: 'swarm-active-a'
+    })
+
+    const snap = await w.request('swarm.getState')
+    assert.equal(snap.activeSwarmId, 'swarm-active-a')
+
+    // 2. Concurrent swarm.select during an in-flight refresh coalesces forcePost and returns the newly selected swarm.
+    delayNextWorkspaceList = true
+    const inFlightRefresh = w.request('swarm.getState')
+    const waitListDeadline = Date.now() + 500
+    while (!releaseDelayedList && Date.now() < waitListDeadline) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.ok(releaseDelayedList, 'expected first refresh to be paused in workspace.list')
+
+    const postsBeforeSelect = w.posts.length
+    const selectPromise = w.request('swarm.select', { swarmId: 'swarm-finishing-b' })
+    releaseDelayedList()
+
+    await inFlightRefresh
+    const selectSnap = await selectPromise
+    assert.equal(selectSnap.selectionMode, 'manual')
+    assert.equal(selectSnap.selectedSwarmId, 'swarm-finishing-b')
+    assert.equal(selectSnap.activeSwarm?.swarmId, 'swarm-finishing-b')
+    assert.ok(w.posts.length > postsBeforeSelect, 'coalesced forcePost should emit swarm.updated')
 
     assert.deepEqual(w.refusals, [])
     await w.deactivate()

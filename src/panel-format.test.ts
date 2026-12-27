@@ -1,6 +1,7 @@
 import { assert, describe, test } from 'orca/testing'
-import type { BoardMessage, SwarmMember, SwarmPlan } from './protocol'
+import type { BoardMessage, SwarmMember, SwarmPlan, TranscriptStep } from './protocol'
 import {
+  buildHandoffGraph,
   computePhaseProgress,
   decodeWorkspaceBasename,
   escapeHtml,
@@ -10,6 +11,10 @@ import {
   formatRelativeTime,
   formatSourceBadge,
   formatTokenCount,
+  formatTranscriptPlainText,
+  formatWaitSince,
+  isLongBoardMessage,
+  renderBoardMarkdownHtml,
   renderBoardTextHtml,
   tokenizeBoardText
 } from './panel-format'
@@ -232,5 +237,244 @@ describe('filterBoardMessages & misc formatters', () => {
     assert.equal(formatTokenCount(null, null), '')
     const exported = formatBoardPlainText([messages[0]])
     assert.match(exported, /^\[#1\] coordinator \(brief · /)
+  })
+
+  test('filters by kind and matches agent on both sender and mentions', () => {
+    const richMessages: BoardMessage[] = [
+      makeMessage({
+        seq: 1,
+        agent: 'coordinator',
+        kind: 'brief',
+        text: 'Brief for @author-panel',
+        mentions: ['author-panel']
+      }),
+      makeMessage({
+        seq: 2,
+        agent: 'author-panel',
+        kind: 'done',
+        text: 'Completed @coordinator',
+        mentions: ['coordinator']
+      }),
+      makeMessage({
+        seq: 3,
+        agent: 'reviewer',
+        kind: 'escalate',
+        text: 'Escalating @author-panel issue #2',
+        mentions: ['author-panel']
+      }),
+      makeMessage({
+        seq: 4,
+        agent: 'reviewer',
+        kind: 'stall',
+        text: 'Waiting for build',
+        mentions: []
+      })
+    ]
+
+    assert.deepEqual(
+      filterBoardMessages(richMessages, { agent: 'author-panel' }).map((m) => m.seq),
+      [1, 2, 3]
+    )
+    assert.deepEqual(
+      filterBoardMessages(richMessages, { kind: 'escalate' }).map((m) => m.seq),
+      [3]
+    )
+    assert.deepEqual(
+      filterBoardMessages(richMessages, { kind: 'stall' }).map((m) => m.seq),
+      [4]
+    )
+    assert.deepEqual(
+      filterBoardMessages(richMessages, { agent: 'author-panel', kind: 'brief' }).map((m) => m.seq),
+      [1]
+    )
+    assert.deepEqual(
+      filterBoardMessages(richMessages, { agent: 'reviewer', kind: 'escalate', query: '#2' }).map(
+        (m) => m.seq
+      ),
+      [3]
+    )
+    assert.equal(filterBoardMessages(richMessages, { kind: 'all' }).length, 4)
+  })
+
+  test('formats waitSince and transcript plain text', () => {
+    const now = Date.UTC(2026, 11, 2, 14, 0, 0)
+    assert.equal(formatWaitSince(0, now), '')
+    assert.equal(formatWaitSince(12, now), 'wait #12')
+    assert.equal(formatWaitSince(Math.floor((now - 120_000) / 1000), now), 'waiting 2m ago')
+    assert.equal(formatWaitSince(now - 30_000, now), 'waiting 30s ago')
+
+    const steps: TranscriptStep[] = [
+      {
+        stepIndex: 1,
+        source: 'model',
+        type: 'assistant',
+        status: 'done',
+        createdAt: '2026-12-02T13:59:00Z',
+        model: 'gemini-4-neon-high',
+        summary: 'Implemented feature',
+        thinkingPreview: 'Checked edge cases',
+        inputTokens: 1200,
+        outputTokens: 300
+      }
+    ]
+    const withThinking = formatTranscriptPlainText(steps, true)
+    assert.equal(withThinking.includes('Implemented feature'), true)
+    assert.equal(withThinking.includes('Thinking: Checked edge cases'), true)
+    const withoutThinking = formatTranscriptPlainText(steps, false)
+    assert.equal(withoutThinking.includes('Thinking:'), false)
+  })
+})
+
+describe('renderBoardMarkdownHtml & long message detection', () => {
+  test('renders headings, bold, italic, lists, fenced code, inline code, and clickable @mention / #seq buttons', () => {
+    const md = [
+      '## Audit Summary',
+      'Hi **@reviewer** please inspect *critical* fix in #12 and run `npm test @ignored #99`.',
+      '- First **item** with @worker-1',
+      '- Second item',
+      '1. Step one',
+      '2. Step two',
+      '```ts',
+      'const x = a < b && c > d',
+      '```'
+    ].join('\n')
+
+    const html = renderBoardMarkdownHtml(md)
+    assert.equal(html.includes('<div class="md-heading md-h2">Audit Summary</div>'), true)
+    assert.equal(
+      html.includes(
+        '<strong><button type="button" class="tok-mention" data-mention="reviewer">@reviewer</button></strong>'
+      ),
+      true
+    )
+    assert.equal(html.includes('<em>critical</em>'), true)
+    assert.equal(
+      html.includes('<button type="button" class="tok-seq" data-seq="12">#12</button>'),
+      true
+    )
+    assert.equal(html.includes('<code class="tok-code">npm test @ignored #99</code>'), true)
+    assert.equal(html.includes('<ul class="md-list"><li>First <strong>item</strong> with <button type="button" class="tok-mention" data-mention="worker-1">@worker-1</button></li><li>Second item</li></ul>'), true)
+    assert.equal(html.includes('<ol class="md-list md-olist"><li>Step one</li><li>Step two</li></ol>'), true)
+    assert.equal(
+      html.includes('<pre class="md-code-block" data-lang="ts"><code>const x = a &lt; b &amp;&amp; c &gt; d</code></pre>'),
+      true
+    )
+  })
+
+  test('does not mistake leading #seq ref for a markdown heading', () => {
+    const html = renderBoardMarkdownHtml('#4 looks good to @coordinator')
+    assert.equal(html.includes('md-heading'), false)
+    assert.equal(
+      html.includes('<button type="button" class="tok-seq" data-seq="4">#4</button>'),
+      true
+    )
+  })
+
+  test('strictly escapes XSS payloads across all markdown constructs', () => {
+    const xss = [
+      '# <img src=x onerror=alert(1)>',
+      '**<script>alert(1)</script>** *<svg onload=alert(2)>*',
+      '- <a href="javascript:alert(3)">click</a>',
+      '```html" onmouseover="alert(4)',
+      '<script>evil()</script>',
+      '```',
+      'inline `<img src=x onerror=1>` and @<script>x</script>'
+    ].join('\n')
+
+    const html = renderBoardMarkdownHtml(xss)
+    assert.equal(html.includes('<script>'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.equal(html.includes('<svg'), false)
+    assert.equal(html.includes('<a '), false)
+    assert.equal(html.includes('onmouseover='), false)
+    assert.equal(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), true)
+    assert.equal(html.includes('&lt;script&gt;evil()&lt;/script&gt;'), true)
+  })
+
+  test('detects long board messages (>8 lines or >450 chars)', () => {
+    assert.equal(isLongBoardMessage('short message'), false)
+    assert.equal(isLongBoardMessage('a'.repeat(450)), false)
+    assert.equal(isLongBoardMessage('a'.repeat(451)), true)
+    assert.equal(isLongBoardMessage(Array.from({ length: 8 }, () => 'line').join('\n')), false)
+    assert.equal(isLongBoardMessage(Array.from({ length: 9 }, () => 'line').join('\n')), true)
+  })
+})
+
+describe('buildHandoffGraph', () => {
+  test('places coordinator at center, workers in a ring, counts mention edges, and highlights latest handoff', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'waiting' }),
+      makeMember({ name: 'worker-a', role: 'worker', phase: 'working' }),
+      makeMember({ name: 'worker-b', role: 'worker', phase: 'stopped' })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', mentions: ['worker-a', 'all'] }),
+      makeMessage({ seq: 2, agent: 'coordinator', kind: 'brief', mentions: ['worker-a', 'worker-b'] }),
+      makeMessage({ seq: 3, agent: 'worker-a', kind: 'done', mentions: ['worker-a', 'coordinator'] }),
+      makeMessage({ seq: 4, agent: 'worker-b', kind: 'done', mentions: ['coordinator'] })
+    ]
+
+    const graph = buildHandoffGraph(members, messages)
+    assert.equal(graph.nodes.length, 3)
+
+    const coord = graph.nodes.find((n) => n.id === 'coordinator')
+    assert.ok(coord)
+    assert.equal(coord.isCoordinator, true)
+    assert.equal(coord.x, graph.width / 2)
+    assert.equal(coord.y, graph.height / 2)
+    assert.equal(coord.phase, 'waiting')
+    assert.equal(coord.sentCount, 3)
+    assert.equal(coord.receivedCount, 2)
+
+    const workerA = graph.nodes.find((n) => n.id === 'worker-a')
+    assert.ok(workerA)
+    assert.equal(workerA.phase, 'working')
+    assert.equal(workerA.isCoordinator, false)
+
+    const coordToA = graph.edges.find((e) => e.from === 'coordinator' && e.to === 'worker-a')
+    assert.ok(coordToA)
+    assert.equal(coordToA.count, 2)
+    assert.equal(coordToA.lastSeq, 2)
+    assert.equal(coordToA.isLatest, false)
+
+    // Self-mention worker-a -> worker-a and broadcast @all are ignored
+    assert.equal(graph.edges.some((e) => e.from === 'worker-a' && e.to === 'worker-a'), false)
+    assert.equal(graph.edges.some((e) => e.to === 'all'), false)
+
+    const latestEdge = graph.edges.find((e) => e.isLatest)
+    assert.ok(latestEdge)
+    assert.equal(latestEdge.from, 'worker-b')
+    assert.equal(latestEdge.to, 'coordinator')
+    assert.equal(latestEdge.lastSeq, 4)
+
+    // Last 3 handoffs in reverse chronological order
+    assert.equal(graph.recentHandoffs.length, 3)
+    assert.deepEqual(
+      graph.recentHandoffs.map((h) => `${h.from}->${h.to}#${h.seq}`),
+      ['worker-b->coordinator#4', 'worker-a->coordinator#3', 'coordinator->worker-b#2']
+    )
+  })
+
+  test('synthesizes virtual coordinator when mentioned/sending without a coordinator member', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'worker-1', role: 'worker', phase: 'working' })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', mentions: ['worker-1'] })
+    ]
+    const graph = buildHandoffGraph(members, messages)
+    const coord = graph.nodes.find((n) => n.id === 'coordinator')
+    assert.ok(coord)
+    assert.equal(coord.isCoordinator, true)
+    assert.equal(coord.isMember, false)
+    assert.equal(graph.edges.length, 1)
+    assert.equal(graph.edges[0].isLatest, true)
+  })
+
+  test('handles empty members and messages safely', () => {
+    const graph = buildHandoffGraph([], [])
+    assert.deepEqual(graph.nodes, [])
+    assert.deepEqual(graph.edges, [])
+    assert.deepEqual(graph.recentHandoffs, [])
   })
 })
