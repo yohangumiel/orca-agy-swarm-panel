@@ -463,6 +463,8 @@ export function parseBoardJsonl(
     })
   }
 
+  allMessages.sort((a, b) => a.seq - b.seq)
+
   const totalMessageCount = allMessages.length
   const messagesTruncated = totalMessageCount > maxInlineMessages
   const messages = messagesTruncated

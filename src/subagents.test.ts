@@ -11,6 +11,7 @@ import {
 } from './discovery'
 import { enforceSnapshotBudget } from './parser'
 import {
+  assignUniqueChildNames,
   clearSubagentCachesForTest,
   discoverFocusedSoloActivity,
   extractPrimaryWorkspacePath,
@@ -620,7 +621,7 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.equal(subB.taskBrief, 'Write unit tests for workspace URI matching and fallback behavior.')
     assert.equal(subB.memberOrigin, 'parallel')
 
-    assert.equal(subC.name, 'Security Audit')
+    assert.equal(subC.name, 'revisor')
     assert.equal(subC.phase, 'stopped')
     assert.equal(subC.model, 'claude-opus-5-5-high')
     assert.equal(subC.taskBrief, 'Audit SQL queries for injection')
@@ -1604,7 +1605,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
       })
     ]
     const fallbackInfo = parseTurnActivityFromLines(fallbackLines)
-    assert.equal(fallbackInfo.currentActivity, 'Editando worker.ts')
+    assert.equal(fallbackInfo.currentActivity, 'Editing worker.ts')
 
     // run_command uses toolSummary when present and generic fallback when absent; NEVER exposes CommandLine
     const cmdWithSummary = parseTurnActivityFromLines([
@@ -1638,7 +1639,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
         ]
       })
     ])
-    assert.equal(cmdNoSummary.currentActivity, 'Executando comando')
+    assert.equal(cmdNoSummary.currentActivity, 'Running command')
 
     // Sensitive paths (.env and segredo) must be redacted on read_file / edit_file / write_file
     const envRead = parseTurnActivityFromLines([
@@ -1653,7 +1654,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
         ]
       })
     ])
-    assert.equal(envRead.currentActivity, 'Lendo arquivo')
+    assert.equal(envRead.currentActivity, 'Reading file')
 
     const segredoEdit = parseTurnActivityFromLines([
       JSON.stringify({
@@ -1667,7 +1668,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
         ]
       })
     ])
-    assert.equal(segredoEdit.currentActivity, 'Editando arquivo')
+    assert.equal(segredoEdit.currentActivity, 'Editing file')
 
     const segredoWrite = parseTurnActivityFromLines([
       JSON.stringify({
@@ -1681,7 +1682,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
         ]
       })
     ])
-    assert.equal(segredoWrite.currentActivity, 'Criando arquivo')
+    assert.equal(segredoWrite.currentActivity, 'Creating file')
 
     // Cap activeSkills at 3 most recent, deduplicated
     const manySkills = parseTurnActivityFromLines([
@@ -1698,7 +1699,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
       })
     ])
     assert.deepEqual(manySkills.activeSkills, ['skill-b', 'skill-d', 'skill-c'])
-    assert.equal(manySkills.currentActivity, 'Lendo skill skill-b')
+    assert.equal(manySkills.currentActivity, 'Reading skill skill-b')
   })
 
   test('extractTurnActivityFromTail reads <= 64 KiB tail, caches by (mtimeMs, size), and rejects traversal/ADS', async () => {
@@ -1758,7 +1759,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     const first = await extractTurnActivityFromTail(brainRoot, convId)
     assert.equal(first.model, 'MODEL_TAIL_V1')
     assert.deepEqual(first.activeSkills, ['orca-cli'])
-    assert.equal(first.currentActivity, 'Delegando: coder')
+    assert.equal(first.currentActivity, 'Delegating: coder')
 
     // Second call hits cache (returns defensive copy)
     const cached = await extractTurnActivityFromTail(brainRoot, convId)
@@ -1970,7 +1971,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     const oldDoneW = parallelRun.detail.members.find((m) => m.conversationId === 'par-old-done')
 
     assert.deepEqual(orch?.activeSkills, ['orchestration'])
-    assert.equal(orch?.currentActivity, 'Delegando: coder')
+    assert.equal(orch?.currentActivity, 'Delegating: coder')
     assert.deepEqual(activeW?.activeSkills, ['orca-cli'])
     assert.equal(activeW?.currentActivity, 'Escrevendo parser de atividade')
     assert.equal(killedW?.activeSkills, undefined)
@@ -1984,7 +1985,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     const swarmKilled = pureSwarm.detail.members.find((m) => m.name === 'retired')
     assert.equal(swarmActive?.model, 'MODEL_SWARM_FALLBACK')
     assert.deepEqual(swarmActive?.activeSkills, ['pubmed-database'])
-    assert.equal(swarmActive?.currentActivity, 'Pesquisando na web')
+    assert.equal(swarmActive?.currentActivity, 'Searching the web')
     assert.equal(swarmKilled?.activeSkills, undefined)
     assert.equal(swarmKilled?.currentActivity, undefined)
 
@@ -2005,7 +2006,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
         model: 'MODEL_SOLO',
         isWorking: true,
         activeSkills: ['orca-cli'],
-        currentActivity: 'Editando panel.ts',
+        currentActivity: 'Editing panel.ts',
         updatedAtMs: nowMs
       },
       isRecentlyFinished: false,
@@ -2018,7 +2019,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     assert.deepEqual(budgetedActive?.activeSkills, ['orca-cli'])
     assert.equal(budgetedActive?.currentActivity, 'Escrevendo parser de atividade')
     assert.deepEqual(budgeted.soloActivity?.activeSkills, ['orca-cli'])
-    assert.equal(budgeted.soloActivity?.currentActivity, 'Editando panel.ts')
+    assert.equal(budgeted.soloActivity?.currentActivity, 'Editing panel.ts')
   })
 
   test('discoverFocusedSoloActivity selects focused top-level conversation by priority (running > lastEvent > recent 24h) and ignores other workspaces', async () => {
@@ -2115,7 +2116,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     assert.equal(solo.model, 'MODEL_SOLO_PRO')
     assert.equal(solo.isWorking, true)
     assert.deepEqual(solo.activeSkills, ['orca-cli'])
-    assert.equal(solo.currentActivity, 'Editando app.ts')
+    assert.equal(solo.currentActivity, 'Editing app.ts')
   })
 
   test('v0.12.0 regressions: idle Solo clears stale currentActivity and tail expands adaptively past >64 KiB trailing line', async () => {
@@ -2153,7 +2154,7 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     const adaptiveInfo = await extractTurnActivityFromTail(brainRoot, 'conv-huge-tail')
     assert.equal(adaptiveInfo.model, 'MODEL_ADAPTIVE_PRO')
     assert.deepEqual(adaptiveInfo.activeSkills, ['orca-cli'])
-    assert.equal(adaptiveInfo.currentActivity, 'Editando big.ts')
+    assert.equal(adaptiveInfo.currentActivity, 'Editing big.ts')
 
     // 2. Idle top-level Solo conversation must return currentActivity: null (never stale gerund)
     const wsUri = JSON.stringify([toFileUri(projectDir)])
@@ -2185,5 +2186,265 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     assert.equal(soloIdle.isWorking, false)
     assert.equal(soloIdle.currentActivity, null)
     assert.deepEqual(soloIdle.activeSkills, ['orca-cli'])
+  })
+
+  test('v0.13.0: assignUniqueChildNames is case-insensitive and never renames by async title with spaces', () => {
+    const initial = assignUniqueChildNames(
+      [
+        { conversationId: 'aaaa1111-0000', agentName: 'Research', title: '' },
+        { conversationId: 'bbbb2222-0000', agentName: 'research', title: 'Deep Code Review' },
+        { conversationId: 'cccc3333-0000', agentName: 'Coder', title: 'Fix Auth Flow' },
+        { conversationId: 'dddd4444-0000', agentName: 'Tester', title: 'Run Unit Tests' }
+      ],
+      new Set(['coder'])
+    )
+
+    // Case-insensitive collision between "Research" and "research" anchors both deterministically.
+    assert.equal(initial.get('aaaa1111-0000'), 'Research-aaaa')
+    assert.equal(initial.get('bbbb2222-0000'), 'research-bbbb')
+    // Case-insensitive collision with existingNames ('coder' vs 'Coder') avoids duplicate name.
+    assert.equal(initial.get('cccc3333-0000'), 'Coder-cccc')
+    // Unique agentName keeps its base name without being replaced by title containing spaces.
+    assert.equal(initial.get('dddd4444-0000'), 'Tester')
+    for (const assignedName of initial.values()) {
+      assert.ok(!assignedName.includes(' '), `assigned name must not contain spaces: ${assignedName}`)
+    }
+
+    // Adding an async title later does NOT change any assigned member name.
+    const afterAsyncTitles = assignUniqueChildNames(
+      [
+        { conversationId: 'aaaa1111-0000', agentName: 'Research', title: 'Updated Async Title' },
+        { conversationId: 'bbbb2222-0000', agentName: 'research', title: 'Another Async Title' },
+        { conversationId: 'cccc3333-0000', agentName: 'Coder', title: 'Changed Title' },
+        { conversationId: 'dddd4444-0000', agentName: 'Tester', title: 'Renamed Title' }
+      ],
+      new Set(['coder'])
+    )
+    assert.deepEqual(afterAsyncTitles, initial)
+  })
+
+  test('v0.13.0: hybrid mergedMembers sorts added subagents deterministically and pure swarm populates orchestratorState', async () => {
+    const tmpRoot = await createTempDir('agy-v013-order-orch-')
+    const sessionDir = path.join(tmpRoot, 'slot-v13')
+    const brainRoot = path.join(sessionDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'OrderRepo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 27, 20, 0, 0)
+    const wsUris = JSON.stringify([toFileUri(projectDir)])
+
+    // 1. Hybrid swarm with 3 extra invoke_subagent children arriving in reverse mtime order
+    const hybridId = 'swarm-hybrid-sort'
+    const hybridMeta = path.join(brainRoot, hybridId, '.system_generated', 'swarm')
+    await mkdir(hybridMeta, { recursive: true })
+    await writeFile(
+      path.join(hybridMeta, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'local', swarm_id: hybridId }),
+      'utf8'
+    )
+    await writeFile(
+      path.join(hybridMeta, 'members.json'),
+      JSON.stringify({
+        title: 'Hybrid Sort Swarm',
+        members: {
+          coordinator: {
+            conversation_id: hybridId,
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            workspace: projectDir,
+            killed: false
+          },
+          'base-worker': {
+            conversation_id: 'conv-base-w',
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            workspace: projectDir,
+            killed: false
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    // 2. Pure swarm with coordinator running and all workers stopped (finishing synthesis)
+    const pureFinishingId = 'swarm-pure-finishing'
+    const pureFinishingMeta = path.join(brainRoot, pureFinishingId, '.system_generated', 'swarm')
+    await mkdir(pureFinishingMeta, { recursive: true })
+    await writeFile(
+      path.join(pureFinishingMeta, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'local', swarm_id: pureFinishingId }),
+      'utf8'
+    )
+    await writeFile(
+      path.join(pureFinishingMeta, 'members.json'),
+      JSON.stringify({
+        title: 'Pure Finishing Swarm',
+        members: {
+          coordinator: {
+            conversation_id: pureFinishingId,
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            workspace: projectDir,
+            killed: false
+          },
+          worker1: {
+            conversation_id: 'conv-pf-w1',
+            role: 'worker',
+            phase: 'STOPPED',
+            workspace: projectDir,
+            killed: false
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    await createConversationSummariesDb(path.join(sessionDir, 'conversation_summaries.db'), [
+      {
+        conversation_id: hybridId,
+        title: 'Hybrid Sort Swarm',
+        last_modified_time: '2026-12-27 19:59:50+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'sub-zeta',
+        title: 'Zeta Task',
+        last_modified_time: '2026-12-27 19:59:59+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        agent_name: 'zeta',
+        spawner_conversation_id: hybridId,
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'sub-alpha',
+        title: 'Alpha Task',
+        last_modified_time: '2026-12-27 19:59:10+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        agent_name: 'alpha',
+        spawner_conversation_id: hybridId,
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'sub-mid',
+        title: 'Mid Task',
+        last_modified_time: '2026-12-27 19:59:30+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        agent_name: 'middle',
+        spawner_conversation_id: hybridId,
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: pureFinishingId,
+        title: 'Pure Finishing Swarm',
+        last_modified_time: '2026-12-27 19:59:55+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        not_fully_idle: 1
+      }
+    ])
+
+    const correlation = emptyCorrelation()
+    correlation.focusedSessionIds.add(pureFinishingId)
+    correlation.liveRunningSessionIds.add(pureFinishingId)
+
+    const workspace: FocusedWorkspaceInfo = {
+      workspaceId: 'ws-order',
+      displayName: 'OrderRepo',
+      branch: 'main',
+      path: projectDir,
+      canonicalPath: canonicalizeFsPath(projectDir)
+    }
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace,
+      correlation,
+      nowMs
+    })
+
+    const hybrid = res.swarms.find((s) => s.summary.swarmId === hybridId)
+    assert.ok(hybrid)
+    // Existing members first (coordinator, base-worker), then addedMembers sorted alphabetically.
+    assert.deepEqual(
+      hybrid.detail.members.map((m) => m.name),
+      ['coordinator', 'base-worker', 'alpha', 'middle', 'zeta']
+    )
+
+    const pureFinishing = res.swarms.find((s) => s.summary.swarmId === pureFinishingId)
+    assert.ok(pureFinishing)
+    assert.equal(pureFinishing.detail.isActive, true)
+    assert.equal(pureFinishing.detail.orchestratorState, 'running')
+  })
+
+  test('v0.13.0: extractTurnActivityFromTail preserves skill read at start of a long > 64 KiB turn', async () => {
+    clearTurnActivityCacheForTest()
+    const tmpRoot = await createTempDir('agy-long-turn-skill-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    await mkdir(brainRoot, { recursive: true })
+
+    const convId = 'conv-long-turn-skill'
+    const fillerBlocks = Array.from({ length: 8 }, (_, idx) => ({
+      step_index: idx + 3,
+      type: 'GENERIC',
+      source: 'TOOL_RESULT',
+      output: 'F'.repeat(10 * 1024)
+    }))
+
+    await writeTranscript(brainRoot, convId, [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: 'Previous turn'
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '/skills/stale-prev-skill/SKILL.md' } }]
+      },
+      // Current turn starts > 80 KiB before EOF and loads `orca-cli` skill at turn start
+      {
+        step_index: 2,
+        type: 'USER_INPUT',
+        content: 'Start long turn with skill'
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_START',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\orca-cli\\SKILL.md') }
+          }
+        ]
+      },
+      ...fillerBlocks,
+      // Recent step in the last 64 KiB has model + currentActivity, but NO USER_INPUT and NO skill read
+      {
+        step_index: 20,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_LATEST',
+        tool_calls: [
+          {
+            name: 'edit_file',
+            args: { Path: JSON.stringify('D:\\repos\\proj\\src\\worker.ts') }
+          }
+        ]
+      }
+    ])
+
+    const info = await extractTurnActivityFromTail(brainRoot, convId)
+    assert.equal(info.model, 'MODEL_LATEST')
+    assert.equal(info.currentActivity, 'Editing worker.ts')
+    assert.deepEqual(info.activeSkills, ['orca-cli'])
   })
 })

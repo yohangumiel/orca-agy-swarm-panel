@@ -529,15 +529,17 @@ export async function collectSessionCorrelation(
   const warnings: string[] = []
 
   // 1. agents.list — pass { workspaceId } ONLY if host API minor >= 10.
-  //    Host API items do not carry `workspaceId`; the list is already scoped to the focused workspace.
+  //    On host API >= 1.10 the response is already filtered to `workspaceId` even when items
+  //    omit `workspaceId`; on older unscoped APIs, never assume `agentWorkspaceId === null`
+  //    belongs to the focused workspace.
   if (orca.host.has('agents.list')) {
     try {
       const canPassWorkspaceId =
         orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10)
-      const agentsRes =
-        canPassWorkspaceId && workspaceId
-          ? await orca.host.call('agents.list', { workspaceId })
-          : await orca.host.call('agents.list')
+      const scopedByHostQuery = Boolean(canPassWorkspaceId && workspaceId)
+      const agentsRes = scopedByHostQuery
+        ? await orca.host.call('agents.list', { workspaceId: workspaceId as string })
+        : await orca.host.call('agents.list')
 
       for (const agent of agentsRes.agents) {
         const agentKind = typeof agent.agent === 'string' ? agent.agent.toLowerCase() : ''
@@ -558,7 +560,10 @@ export async function collectSessionCorrelation(
             ? agent.workspaceId.trim()
             : null
         const matchesFocusedAgent =
-          workspaceId !== null && (agentWorkspaceId === null || agentWorkspaceId === workspaceId)
+          workspaceId !== null &&
+          (agentWorkspaceId !== null
+            ? agentWorkspaceId === workspaceId
+            : scopedByHostQuery)
         if (matchesFocusedAgent) {
           focusedSessionIds.add(sessionId)
           openAgentSessionIds.add(sessionId)
@@ -1083,17 +1088,11 @@ export async function discoverSwarms(params: {
 
   const swarms = Array.from(bySwarmId.values())
   swarms.sort((a, b) => {
-    const aScore = (a.summary.isActive && a.summary.matchesWorkspace ? 4 : 0) +
-      (a.summary.isActive ? 2 : 0) +
-      (a.summary.matchesWorkspace ? 1 : 0)
-    const bScore = (b.summary.isActive && b.summary.matchesWorkspace ? 4 : 0) +
-      (b.summary.isActive ? 2 : 0) +
-      (b.summary.matchesWorkspace ? 1 : 0)
-    if (aScore !== bScore) {
-      return bScore - aScore
+    if (a.summary.matchesWorkspace !== b.summary.matchesWorkspace) {
+      return a.summary.matchesWorkspace ? -1 : 1
     }
-    if (a.lastEventAtMs !== b.lastEventAtMs) {
-      return b.lastEventAtMs - a.lastEventAtMs
+    if (a.summary.isActive !== b.summary.isActive) {
+      return a.summary.isActive ? -1 : 1
     }
     if (a.summary.updatedAtMs !== b.summary.updatedAtMs) {
       return b.summary.updatedAtMs - a.summary.updatedAtMs
@@ -1101,7 +1100,18 @@ export async function discoverSwarms(params: {
     return a.summary.swarmId.localeCompare(b.summary.swarmId)
   })
 
-  const recentSwarms = swarms.slice(0, MAX_RECENT_SWARMS).map((item) => item.summary)
+  // Guarantee focused-workspace quota first before filling remaining slots up to MAX_RECENT_SWARMS
+  // with runs from other workspaces, so other projects never evict the current workspace history.
+  const focusedRuns: SwarmSummaryItem[] = []
+  const otherRuns: SwarmSummaryItem[] = []
+  for (const item of swarms) {
+    if (item.summary.matchesWorkspace) {
+      focusedRuns.push(item.summary)
+    } else {
+      otherRuns.push(item.summary)
+    }
+  }
+  const recentSwarms = [...focusedRuns, ...otherRuns].slice(0, MAX_RECENT_SWARMS)
 
   return {
     swarms,

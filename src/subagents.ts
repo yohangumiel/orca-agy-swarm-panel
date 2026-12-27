@@ -33,7 +33,6 @@ const MAX_TOP_LEVEL_ROWS = 40
 const SOLO_RECENCY_WINDOW_MS = 24 * 60 * 60 * 1000
 const DEFAULT_SOLO_ACTIVE_STALE_MS = 30 * 60 * 1000
 const DB_CACHE_MAX_SIZE = 64
-const MAX_CLEAN_TITLE_NAME_CHARS = 36
 const TURN_TIMESTAMP_TOLERANCE_MS = 2_000
 const FALLBACK_WAVE_WINDOW_MS = 5 * 60_000
 
@@ -101,10 +100,14 @@ export function invalidateSubagentDbCache(): void {
   dbCache.clear()
 }
 
-export function clearSubagentCachesForTest(): void {
+export function clearAllSubagentCaches(): void {
   dbCache.clear()
   transcriptHeadCache.clear()
   clearTurnActivityCacheForTest()
+}
+
+export function clearSubagentCachesForTest(): void {
+  clearAllSubagentCaches()
 }
 
 async function loadDatabaseSync(): Promise<DatabaseSyncCtor | null> {
@@ -963,20 +966,6 @@ async function queryConversationSummariesDb(
   }
 }
 
-function isCleanShortTitle(rawTitle: string): boolean {
-  const trimmed = rawTitle.trim()
-  if (trimmed.length < 2 || trimmed.length > MAX_CLEAN_TITLE_NAME_CHARS) {
-    return false
-  }
-  if (/[\r\n<>{}\[\]]/.test(trimmed)) {
-    return false
-  }
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(trimmed)) {
-    return false
-  }
-  return true
-}
-
 function sanitizeAgentBaseName(agentName: string): string {
   const cleaned = agentName.trim().replace(/\s+/g, '-')
   if (cleaned.length === 0 || cleaned.toLowerCase() === 'coordinator') {
@@ -985,55 +974,61 @@ function sanitizeAgentBaseName(agentName: string): string {
   return cleaned
 }
 
-function assignUniqueChildNames(
-  rows: readonly ConversationSummaryRow[],
+export function assignUniqueChildNames(
+  rows: readonly Pick<ConversationSummaryRow, 'conversationId' | 'agentName' | 'title'>[],
   existingNames: ReadonlySet<string>
 ): Map<string, string> {
-  // Anchor duplicate names with a short conversationId suffix (e.g. coder-a1b2)
-  // so adding a new subagent with a smaller UUID never shifts existing names or
-  // breaks transcript caches / expanded drawers in the panel.
+  // Never derive member identity from async row.title (which arrives late and may contain
+  // spaces, breaking @mentions and expandedMember state; title/brief lives in taskBrief).
+  // Anchor duplicate names with a short conversationId suffix (e.g. coder-a1b2) using
+  // strictly case-insensitive collision tracking so names stay stable across ticks.
   const ordered = [...rows].sort((a, b) => a.conversationId.localeCompare(b.conversationId))
 
-  const baseCandidates = ordered.map((row) => ({
-    conversationId: row.conversationId,
-    base: sanitizeAgentBaseName(row.agentName),
-    cleanTitle: isCleanShortTitle(row.title) ? row.title.trim() : null
-  }))
+  const baseCandidates = ordered.map((row) => {
+    const base = sanitizeAgentBaseName(row.agentName)
+    return {
+      conversationId: row.conversationId,
+      base,
+      baseLower: base.toLowerCase()
+    }
+  })
 
   const baseCounts = new Map<string, number>()
   for (const item of baseCandidates) {
-    const key = item.cleanTitle ?? item.base
-    baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1)
+    baseCounts.set(item.baseLower, (baseCounts.get(item.baseLower) ?? 0) + 1)
   }
 
-  const usedNames = new Set<string>(existingNames)
+  const usedNamesLower = new Set<string>()
+  for (const name of existingNames) {
+    usedNamesLower.add(name.toLowerCase())
+  }
   const assigned = new Map<string, string>()
 
   for (const item of baseCandidates) {
-    const preferred = item.cleanTitle ?? item.base
-    const count = baseCounts.get(preferred) ?? 1
+    const count = baseCounts.get(item.baseLower) ?? 1
     let chosen: string
 
-    if (count === 1 && !usedNames.has(preferred)) {
-      chosen = preferred
+    if (count === 1 && !usedNamesLower.has(item.baseLower)) {
+      chosen = item.base
     } else {
-      const shortId = item.conversationId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toLowerCase() || '0000'
+      const cleanedId = item.conversationId.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
+      const shortId = cleanedId.slice(0, 4) || '0000'
       let candidate = `${item.base}-${shortId}`
       let suffixLen = 4
-      while (usedNames.has(candidate) && suffixLen < 8) {
+      while (usedNamesLower.has(candidate.toLowerCase()) && suffixLen < 8) {
         suffixLen += 2
-        const longerId = item.conversationId.replace(/[^a-zA-Z0-9]/g, '').slice(0, suffixLen).toLowerCase()
+        const longerId = cleanedId.slice(0, suffixLen) || shortId
         candidate = `${item.base}-${longerId}`
       }
       let bump = 2
-      while (usedNames.has(candidate)) {
+      while (usedNamesLower.has(candidate.toLowerCase())) {
         candidate = `${item.base}-${shortId}-${bump}`
         bump += 1
       }
       chosen = candidate
     }
 
-    usedNames.add(chosen)
+    usedNamesLower.add(chosen.toLowerCase())
     assigned.set(item.conversationId, chosen)
   }
 
@@ -1153,6 +1148,7 @@ export async function discoverParallelRuns(params: {
   } = params
 
   const seenDbPaths = new Set<string>()
+  const dbRowsById = new Map<string, ConversationSummaryRow>()
 
   for (const root of roots) {
     const resolvedBrainPath = path.resolve(root.path)
@@ -1167,7 +1163,22 @@ export async function discoverParallelRuns(params: {
     seenDbPaths.add(dbKey)
 
     const queryResult = await queryConversationSummariesDb(dbPath, nowMs)
-    if (!queryResult || queryResult.childRows.length === 0) {
+    if (!queryResult) {
+      continue
+    }
+    for (const [id, row] of queryResult.parentRowsById.entries()) {
+      const prev = dbRowsById.get(id)
+      if (!prev || row.lastModifiedMs >= prev.lastModifiedMs) {
+        dbRowsById.set(id, row)
+      }
+    }
+    for (const row of queryResult.topLevelRows) {
+      const prev = dbRowsById.get(row.conversationId)
+      if (!prev || row.lastModifiedMs >= prev.lastModifiedMs) {
+        dbRowsById.set(row.conversationId, row)
+      }
+    }
+    if (queryResult.childRows.length === 0) {
       continue
     }
 
@@ -1324,6 +1335,10 @@ export async function discoverParallelRuns(params: {
             maxAddedEventAtMs = evtMs
           }
         }
+
+        // Sort added subagents deterministically by stable name (matching pure Parallel mode)
+        // so Room desks and member lists never shuffle between SQLite ticks.
+        addedMembers.sort((a, b) => a.name.localeCompare(b.name))
 
         const mergedMembers: SwarmMember[] = [...existing.detail.members, ...addedMembers]
         const workers = mergedMembers.filter((m) => m.role !== 'coordinator')
@@ -1627,6 +1642,48 @@ export async function discoverParallelRuns(params: {
         }
       }
     }
+  }
+
+  // Populate orchestratorState for pure /swarm runs (without extraChildRows) using SQLite
+  // parentRow when available or coordinator phase from members.json, for status bar parity.
+  for (const [swarmId, record] of bySwarmId.entries()) {
+    if (record.detail.runKind !== 'swarm' || record.detail.orchestratorState !== undefined) {
+      continue
+    }
+    const activeWorkerCount = record.detail.members.filter(
+      (m) =>
+        m.role !== 'coordinator' &&
+        !m.killed &&
+        (m.phase === 'working' || m.phase === 'waiting' || m.phase === 'running')
+    ).length
+    const coord = record.detail.members.find((m) => m.role === 'coordinator')
+    const coordRunningFromMembers = Boolean(
+      coord && !coord.killed && (coord.phase === 'working' || coord.phase === 'running')
+    )
+    const parentRow = dbRowsById.get(swarmId)
+    const parentRunningFromDb = parentRow
+      ? isParentLiveRunning(parentRow, swarmId, correlation, nowMs, activeStaleMs)
+      : false
+
+    let orchestratorState: 'running' | 'waiting' | 'idle'
+    if (record.detail.isActive && activeWorkerCount > 0) {
+      orchestratorState = 'waiting'
+    } else if (
+      record.detail.isActive &&
+      (parentRow ? parentRunningFromDb || coordRunningFromMembers : true)
+    ) {
+      orchestratorState = 'running'
+    } else {
+      orchestratorState = 'idle'
+    }
+
+    bySwarmId.set(swarmId, {
+      ...record,
+      detail: {
+        ...record.detail,
+        orchestratorState
+      }
+    })
   }
 
   // Enrich active runs (Pure Swarm, Hybrid Swarm, and Pure Parallel) with live activeSkills

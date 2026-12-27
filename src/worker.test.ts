@@ -34,9 +34,12 @@ import {
   TRANSCRIPT_TAIL_MAX_BYTES
 } from './transcript'
 import {
+  collectSessionCorrelation,
   discoverSwarms,
+  MAX_RECENT_SWARMS,
   resolveBrainRoots,
   resolveBrainRootsAsync,
+  type DiscoveredSwarmRecord,
   type SwarmDiscoveryCache
 } from './discovery'
 import { clearSubagentCachesForTest } from './subagents'
@@ -3490,8 +3493,434 @@ describe('worker: integration with mountWorker & mockHost', () => {
     assert.equal(swarmSnap.soloActivity, null)
     const coderMember = swarmSnap.activeSwarm.members.find((m) => m.name === 'coder')
     assert.deepEqual(coderMember?.activeSkills, ['maestri'])
-    assert.equal(coderMember?.currentActivity, 'Editando index.ts')
+    assert.equal(coderMember?.currentActivity, 'Editing index.ts')
     assert.equal(coderMember?.model, 'MODEL_CODER_PRO')
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+  })
+
+  test('v0.13.0: parseBoardJsonl sorts out-of-order concurrent writes strictly by seq before slicing', () => {
+    const outOfOrder = [
+      JSON.stringify({ seq: 5, agent: 'worker-b', text: 'Fifth', time: '2026-12-27 20:05:00' }),
+      JSON.stringify({ seq: 2, agent: 'worker-a', text: 'Second', time: '2026-12-27 20:02:00' }),
+      JSON.stringify({ seq: 4, agent: 'worker-a', text: 'Fourth', time: '2026-12-27 20:04:00' }),
+      JSON.stringify({ seq: 1, agent: 'coordinator', text: 'First', time: '2026-12-27 20:01:00' }),
+      JSON.stringify({ seq: 3, agent: 'worker-b', text: 'Third', time: '2026-12-27 20:03:00' })
+    ].join('\n')
+
+    const full = parseBoardJsonl(outOfOrder)
+    assert.deepEqual(
+      full.messages.map((m) => m.seq),
+      [1, 2, 3, 4, 5]
+    )
+
+    const sliced = parseBoardJsonl(outOfOrder, { maxInlineMessages: 3 })
+    assert.equal(sliced.totalMessageCount, 5)
+    assert.equal(sliced.messagesTruncated, true)
+    assert.deepEqual(
+      sliced.messages.map((m) => m.seq),
+      [3, 4, 5]
+    )
+  })
+
+  test('v0.13.0: recentSwarms preserves focused workspace history even with 25 active runs in other workspaces', async () => {
+    const tmpRoot = await createTempDir('agy-v13-recent-quota-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const focusedDir = path.join(tmpRoot, 'FocusedRepo')
+    const otherDir = path.join(tmpRoot, 'OtherRepo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(focusedDir, { recursive: true })
+    await mkdir(otherDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 27, 20, 0, 0)
+
+    // 25 active swarms in another workspace with newer timestamps
+    for (let i = 1; i <= 25; i += 1) {
+      await writeSwarmFixture({
+        brainRoot,
+        swarmId: `other-active-${String(i).padStart(2, '0')}`,
+        title: `Other Active ${i}`,
+        mtimeMs: nowMs - i * 1000,
+        members: {
+          worker1: {
+            conversation_id: `conv-other-${i}`,
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            workspace: otherDir,
+            killed: false
+          }
+        }
+      })
+    }
+
+    // 3 older finished swarms in the focused workspace
+    for (let i = 1; i <= 3; i += 1) {
+      await writeSwarmFixture({
+        brainRoot,
+        swarmId: `focused-hist-${i}`,
+        title: `Focused History ${i}`,
+        mtimeMs: nowMs - (3600 + i * 60) * 1000,
+        members: {
+          coordinator: {
+            conversation_id: `focused-hist-${i}`,
+            role: 'coordinator',
+            phase: 'STOPPED',
+            workspace: focusedDir,
+            killed: false
+          },
+          worker1: {
+            conversation_id: `conv-foc-${i}`,
+            role: 'worker',
+            phase: 'KILLED',
+            workspace: focusedDir,
+            killed: true
+          }
+        }
+      })
+    }
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: {
+        workspaceId: 'ws-focused',
+        displayName: 'FocusedRepo',
+        branch: 'main',
+        path: focusedDir,
+        canonicalPath: focusedDir.toLowerCase()
+      },
+      correlation: {
+        focusedSessionIds: new Set<string>(),
+        liveRunningSessionIds: new Set<string>(),
+        openAgentSessionIds: new Set<string>(),
+        lastEventAtBySession: new Map<string, number>(),
+        warnings: []
+      },
+      nowMs
+    })
+
+    assert.equal(res.recentSwarms.length, MAX_RECENT_SWARMS)
+    // First 3 slots MUST be the 3 focused-workspace runs in descending updatedAtMs order
+    assert.deepEqual(
+      res.recentSwarms.slice(0, 3).map((s) => s.swarmId),
+      ['focused-hist-1', 'focused-hist-2', 'focused-hist-3']
+    )
+    assert.ok(res.recentSwarms.slice(0, 3).every((s) => s.matchesWorkspace))
+    assert.ok(res.recentSwarms.slice(3).every((s) => !s.matchesWorkspace))
+  })
+
+  test('v0.13.0: computeStatusBarPayload counts phase running as working alongside working', () => {
+    const nowMs = Date.UTC(2026, 11, 27, 20, 0, 0)
+    const record: DiscoveredSwarmRecord = {
+      swarmDir: '/tmp/brain/s-run',
+      swarmMetaDir: '/tmp/brain/s-run/.system_generated/swarm',
+      viewDir: '/tmp/brain/s-run/.system_generated/swarm_view',
+      lastEventAtMs: 0,
+      hasOpenSession: true,
+      summary: {
+        swarmId: 's-run',
+        title: 'Running Phase Swarm',
+        runKind: 'swarm',
+        source: 'acp',
+        brainRoot: '/tmp/brain',
+        createdAt: '2026-12-27T19:59:00Z',
+        updatedAtMs: nowMs,
+        isActive: true,
+        matchesWorkspace: true,
+        activeWorkerCount: 3,
+        totalWorkerCount: 3,
+        messageCount: 2
+      },
+      detail: {
+        swarmId: 's-run',
+        title: 'Running Phase Swarm',
+        runKind: 'swarm',
+        source: 'acp',
+        brainRoot: '/tmp/brain',
+        createdAt: '2026-12-27T19:59:00Z',
+        updatedAtMs: nowMs,
+        isActive: true,
+        matchesWorkspace: true,
+        orchestratorState: 'waiting',
+        plan: null,
+        members: [
+          {
+            name: 'coordinator',
+            conversationId: 's-run',
+            role: 'coordinator',
+            phase: 'waiting',
+            wakeMode: 'mentions',
+            model: '',
+            workspaceMode: 'inherit',
+            workspacePath: null,
+            waitSince: 0,
+            lastReadSeq: 0,
+            killed: false
+          },
+          {
+            name: 'w-working',
+            conversationId: 'c1',
+            role: 'worker',
+            phase: 'working',
+            wakeMode: 'working',
+            model: '',
+            workspaceMode: 'inherit',
+            workspacePath: null,
+            waitSince: 0,
+            lastReadSeq: 0,
+            killed: false
+          },
+          {
+            name: 'w-running',
+            conversationId: 'c2',
+            role: 'worker',
+            phase: 'running',
+            wakeMode: '',
+            model: '',
+            workspaceMode: 'inherit',
+            workspacePath: null,
+            waitSince: 0,
+            lastReadSeq: 0,
+            killed: false
+          },
+          {
+            name: 'w-waiting',
+            conversationId: 'c3',
+            role: 'worker',
+            phase: 'waiting',
+            wakeMode: 'mentions',
+            model: '',
+            workspaceMode: 'inherit',
+            workspacePath: null,
+            waitSince: 0,
+            lastReadSeq: 0,
+            killed: false
+          }
+        ],
+        messages: [],
+        totalMessageCount: 2,
+        messagesTruncated: false,
+        narrator: null,
+        screenshots: []
+      }
+    }
+
+    const payload = worker.computeStatusBarPayload(record, worker.parsePluginSettings(undefined))
+    assert.equal(payload.visible, true)
+    assert.equal(payload.text, 'Swarm 2/3')
+    assert.equal(payload.tone, 'accent')
+    assert.match(payload.tooltip ?? '', /2 working, 1 waiting/)
+  })
+
+  test('v0.13.0: workspace.changed preserves manual selection on same workspace or transient null, resets on different workspace, and discards stale in-flight refresh', async () => {
+    const tmpRoot = await createTempDir('agy-v13-ws-changed-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const wsADir = path.join(tmpRoot, 'RepoA')
+    const wsBDir = path.join(tmpRoot, 'RepoB')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(wsADir, { recursive: true })
+    await mkdir(wsBDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 27, 20, 10, 0)
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-a-hist',
+      title: 'RepoA History',
+      mtimeMs: nowMs - 60_000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-a-hist',
+          role: 'coordinator',
+          phase: 'STOPPED',
+          workspace: wsADir,
+          killed: false
+        },
+        worker1: {
+          conversation_id: 'conv-ah1',
+          role: 'worker',
+          phase: 'KILLED',
+          workspace: wsADir,
+          killed: true
+        }
+      }
+    })
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-b-live',
+      title: 'RepoB Live',
+      mtimeMs: nowMs - 5_000,
+      members: {
+        worker1: {
+          conversation_id: 'conv-bl1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: wsBDir,
+          killed: false
+        }
+      }
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    let delayWorkspaceList = false
+    let releaseWorkspaceList: (() => void) | null = null
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'RepoA',
+          terminals: []
+        },
+        'workspace.list': async () => {
+          if (delayWorkspaceList) {
+            delayWorkspaceList = false
+            await new Promise<void>((resolve) => {
+              releaseWorkspaceList = resolve
+            })
+          }
+          return {
+            workspaces: [
+              {
+                id: 'ws-a',
+                kind: 'folder',
+                name: 'RepoA',
+                path: wsADir,
+                branch: 'main',
+                hostId: 'local'
+              },
+              {
+                id: 'ws-b',
+                kind: 'folder',
+                name: 'RepoB',
+                path: wsBDir,
+                branch: 'dev',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // Select a historical swarm manually in ws-a
+    const selectedSnap = await w.request('swarm.select', { swarmId: 'swarm-a-hist' })
+    assert.equal(selectedSnap.selectionMode, 'manual')
+    assert.equal(selectedSnap.selectedSwarmId, 'swarm-a-hist')
+
+    // 1. First workspace.changed for the SAME workspace (ws-a) must NOT clear manual selection
+    await w.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-a',
+        branch: 'main',
+        displayName: 'RepoA',
+        terminals: []
+      }
+    })
+    const afterSameWs = await w.request('swarm.getState')
+    assert.equal(afterSameWs.selectionMode, 'manual')
+    assert.equal(afterSameWs.selectedSwarmId, 'swarm-a-hist')
+
+    // 2. Transient null context (window switch / blur) must NOT clear manual selection
+    await w.emit('workspace.changed', { context: null })
+    const afterNullCtx = await w.request('swarm.getState')
+    assert.equal(afterNullCtx.selectionMode, 'manual')
+    assert.equal(afterNullCtx.selectedSwarmId, 'swarm-a-hist')
+
+    // Returning to the same workspace (ws-a) keeps manual selection intact
+    await w.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-a',
+        branch: 'main',
+        displayName: 'RepoA',
+        terminals: []
+      }
+    })
+    const afterReturnSame = await w.request('swarm.getState')
+    assert.equal(afterReturnSame.selectionMode, 'manual')
+    assert.equal(afterReturnSame.selectedSwarmId, 'swarm-a-hist')
+
+    // 3. Switching to a DIFFERENT workspace (ws-b) while a refresh is in flight resets to auto
+    //    and never publishes a stale ws-a snapshot after the switch.
+    delayWorkspaceList = true
+    const postsBeforeSwitch = w.posts.length
+    const staleRefreshPromise = w.request('swarm.refresh')
+    const waitDeadline = Date.now() + 500
+    while (!releaseWorkspaceList && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.ok(releaseWorkspaceList)
+
+    const wsChangePromise = w.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-b',
+        branch: 'dev',
+        displayName: 'RepoB',
+        terminals: []
+      }
+    })
+    releaseWorkspaceList()
+    await staleRefreshPromise
+    await wsChangePromise
+
+    const newPosts = w.posts.slice(postsBeforeSwitch)
+    assert.ok(newPosts.length >= 1)
+    const lastPosted = newPosts[newPosts.length - 1]?.payload as SwarmPanelSnapshot
+    assert.equal(lastPosted.workspace.workspaceId, 'ws-b')
+    assert.equal(lastPosted.selectionMode, 'auto')
+    assert.equal(lastPosted.activeSwarmId, 'swarm-b-live')
+    // No post emitted after the workspace switch should belong to stale ws-a
+    assert.ok(
+      newPosts.every(
+        (p) => (p.payload as SwarmPanelSnapshot).workspace.workspaceId === 'ws-b'
+      )
+    )
+
+    // 4. Legacy agents.list (host API < 1.10 without workspaceId filter) with agentWorkspaceId=null
+    //    must NOT falsely mark focusedSessionIds.
+    const legacyOrca = {
+      api: { major: 1, minor: 9 },
+      host: {
+        has: (method: string) => method === 'agents.list',
+        call: async () => ({
+          agents: [
+            {
+              terminalId: 't-legacy',
+              title: 'AgY',
+              agent: 'antigravity',
+              state: 'working',
+              stateStartedAt: nowMs,
+              sessionId: 'unscoped-legacy-session'
+            }
+          ]
+        })
+      }
+    } as unknown as Parameters<typeof collectSessionCorrelation>[0]
+
+    const legacyCorr = await collectSessionCorrelation(legacyOrca, 'ws-a', [])
+    assert.equal(legacyCorr.focusedSessionIds.has('unscoped-legacy-session'), false)
+    assert.equal(legacyCorr.liveRunningSessionIds.has('unscoped-legacy-session'), true)
 
     assert.deepEqual(w.refusals, [])
     await w.deactivate()

@@ -8,6 +8,15 @@ import type {
   SwarmSummaryItem,
   TranscriptStep
 } from './protocol'
+import {
+  BROADCAST_TARGETS,
+  escapeHtml,
+  getPlanTaskSafe,
+  isOrchestratorOrCoordinator,
+  phaseOrderWeight
+} from './shared/agent-utils'
+
+export { escapeHtml }
 
 export type BoardTextToken =
   | { kind: 'text'; value: string }
@@ -168,14 +177,6 @@ export interface FanoutLayout {
   lanes: FanoutLaneItem[]
 }
 
-const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-}
-
 const MODEL_TIER_LABELS: Readonly<Record<string, string>> = {
   high: 'High',
   xhigh: 'XHigh',
@@ -217,11 +218,6 @@ const SOURCE_LABELS: Readonly<Record<SwarmSourceKind, string>> = {
   cli: 'CLI',
   app: 'APP',
   extra: 'EXTRA'
-}
-
-/** Escapes untrusted text so it is safe to interpolate into HTML text or attribute values. */
-export function escapeHtml(text: string): string {
-  return String(text).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch] ?? ch)
 }
 
 /**
@@ -938,8 +934,6 @@ export function filterSwarmHistory(
   })
 }
 
-const BROADCAST_TARGETS = new Set(['all', 'everyone', 'swarm', 'here'])
-
 /**
  * Builds a compact topology & handoff graph from Swarm members and board messages.
  * Places the coordinator at the center and workers in a ring around it, with directed
@@ -1148,14 +1142,8 @@ function toHiveMemberItem(member: SwarmMember, isCoordinator: boolean): HiveMemb
 }
 
 function sortHiveMembers(items: readonly HiveMemberItem[]): HiveMemberItem[] {
-  const weight = (phase: HiveMemberItem['phase']): number => {
-    if (phase === 'working') return 0
-    if (phase === 'waiting') return 1
-    if (phase === 'unknown') return 2
-    return 3
-  }
   return [...items].sort((a, b) => {
-    const diff = weight(a.phase) - weight(b.phase)
+    const diff = phaseOrderWeight(a.phase) - phaseOrderWeight(b.phase)
     return diff !== 0 ? diff : a.name.localeCompare(b.name)
   })
 }
@@ -1208,15 +1196,7 @@ export function buildHiveLayout(
   const activeMaxSeq = latestMessage ? latestMessage.seq : null
 
   const coordinatorMember =
-    effectiveMembers.find((m) => {
-      const r = m.role.toLowerCase()
-      return r === 'coordinator' || r === 'orchestrator'
-    }) ??
-    effectiveMembers.find((m) => {
-      const n = m.name.toLowerCase()
-      return n === 'coordinator' || n === 'orchestrator'
-    }) ??
-    null
+    effectiveMembers.find((m) => isOrchestratorOrCoordinator(m)) ?? null
 
   const workers = effectiveMembers.filter((m) => m !== coordinatorMember)
 
@@ -1501,32 +1481,6 @@ export function buildHiveLayout(
   }
 }
 
-function isOrchestratorOrCoordinatorMember(member: Pick<SwarmMember, 'name' | 'role'>): boolean {
-  const roleLower = member.role.trim().toLowerCase()
-  const nameLower = member.name.trim().toLowerCase()
-  return (
-    roleLower === 'coordinator' ||
-    roleLower === 'orchestrator' ||
-    nameLower === 'coordinator' ||
-    nameLower === 'orchestrator'
-  )
-}
-
-function getSafePlanTask(plan: SwarmPlan | null, key: string): string {
-  if (!plan || !plan.tasks || !Object.hasOwn(plan.tasks, key)) {
-    return ''
-  }
-  const value = plan.tasks[key]
-  return typeof value === 'string' ? value.trim() : ''
-}
-
-function fanoutPhaseWeight(category: FanoutLaneItem['phaseCategory']): number {
-  if (category === 'working') return 0
-  if (category === 'waiting') return 1
-  if (category === 'unknown') return 2
-  return 3
-}
-
 /**
  * Builds a dedicated 1->N fan-out layout for Parallel subagent runs:
  * - Single root `orchestrator` node with live working/waiting/done/total counts;
@@ -1537,14 +1491,14 @@ export function buildFanoutLayout(
   members: readonly SwarmMember[],
   plan: SwarmPlan | null
 ): FanoutLayout {
-  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinatorMember(m)) ?? null
+  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
   const workers = members.filter((m) => m !== orchestratorMember)
 
   const lanes: FanoutLaneItem[] = workers
     .map((member) => {
       const phaseCategory = classifyMemberPhase(member)
       const explicitBrief = member.taskBrief?.trim() ?? ''
-      const brief = explicitBrief || getSafePlanTask(plan, member.name)
+      const brief = explicitBrief || getPlanTaskSafe(plan, member.name)
       return {
         name: member.name,
         role: member.role || 'worker',
@@ -1556,7 +1510,7 @@ export function buildFanoutLayout(
       }
     })
     .sort((a, b) => {
-      const diff = fanoutPhaseWeight(a.phaseCategory) - fanoutPhaseWeight(b.phaseCategory)
+      const diff = phaseOrderWeight(a.phaseCategory) - phaseOrderWeight(b.phaseCategory)
       return diff !== 0 ? diff : a.name.localeCompare(b.name)
     })
 
@@ -1593,7 +1547,7 @@ export function buildParallelReplayEvents(
   members: readonly SwarmMember[],
   plan: SwarmPlan | null
 ): BoardMessage[] {
-  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinatorMember(m)) ?? null
+  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
   const workers = members
     .filter((m) => m !== orchestratorMember)
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -1608,7 +1562,7 @@ export function buildParallelReplayEvents(
   // 1. Dispatch phase: Orchestrator -> each subagent
   for (const worker of workers) {
     const explicitBrief = worker.taskBrief?.trim() ?? ''
-    const brief = explicitBrief || getSafePlanTask(plan, worker.name)
+    const brief = explicitBrief || getPlanTaskSafe(plan, worker.name)
     events.push({
       seq,
       agent: 'orchestrator',
@@ -1628,7 +1582,7 @@ export function buildParallelReplayEvents(
       continue
     }
     const explicitBrief = worker.taskBrief?.trim() ?? ''
-    const brief = explicitBrief || getSafePlanTask(plan, worker.name)
+    const brief = explicitBrief || getPlanTaskSafe(plan, worker.name)
     events.push({
       seq,
       agent: worker.name,

@@ -32,7 +32,11 @@ import {
   safeJsonParse
 } from './parser'
 import { getMemberTranscript } from './transcript'
-import { discoverFocusedSoloActivity, invalidateSubagentDbCache } from './subagents'
+import {
+  clearAllSubagentCaches,
+  discoverFocusedSoloActivity,
+  invalidateSubagentDbCache
+} from './subagents'
 
 export { RECENTLY_FINISHED_WINDOW_MS }
 
@@ -320,6 +324,8 @@ interface WorkerRuntime {
       }
     | null
     | undefined
+  lastFocusedWorkspaceKey: string | null
+  stateRevision: number
   recentAgentEvents: RecentAgentStatusEvent[]
   selectionMode: 'auto' | 'manual'
   selectedSwarmId: string | null
@@ -386,10 +392,50 @@ function pruneRecentAgentEvents(rt: WorkerRuntime, nowMs: number): void {
   }
 }
 
+function computeWorkspaceKey(
+  workspaceId: string | null | undefined,
+  canonicalPath?: string | null
+): string | null {
+  const trimmedId = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  if (trimmedId.length > 0) {
+    return `id:${trimmedId}`
+  }
+  const trimmedPath = typeof canonicalPath === 'string' ? canonicalPath.trim() : ''
+  if (trimmedPath.length > 0) {
+    return `path:${trimmedPath}`
+  }
+  return null
+}
+
 function pickActiveSwarmForWorkspace(
   swarms: readonly DiscoveredSwarmRecord[]
 ): DiscoveredSwarmRecord | null {
-  return swarms.find((item) => item.summary.isActive && item.summary.matchesWorkspace) ?? null
+  let best: DiscoveredSwarmRecord | null = null
+  for (const item of swarms) {
+    if (!item.summary.isActive || !item.summary.matchesWorkspace) {
+      continue
+    }
+    if (!best) {
+      best = item
+      continue
+    }
+    if (item.lastEventAtMs !== best.lastEventAtMs) {
+      if (item.lastEventAtMs > best.lastEventAtMs) {
+        best = item
+      }
+      continue
+    }
+    if (item.summary.updatedAtMs !== best.summary.updatedAtMs) {
+      if (item.summary.updatedAtMs > best.summary.updatedAtMs) {
+        best = item
+      }
+      continue
+    }
+    if (item.summary.swarmId.localeCompare(best.summary.swarmId) < 0) {
+      best = item
+    }
+  }
+  return best
 }
 
 function pickRecentlyFinishedSwarmForWorkspace(
@@ -548,7 +594,7 @@ function truncateStatusBarField(value: string, maxChars: number): string {
   return `${value.slice(0, Math.max(1, maxChars - 1))}…`
 }
 
-function computeStatusBarPayload(
+export function computeStatusBarPayload(
   activeSwarm: DiscoveredSwarmRecord | null,
   settings: PluginSettings
 ): {
@@ -579,10 +625,10 @@ function computeStatusBarPayload(
     ? allWorkers.filter((m) => m.inCurrentTurn !== false)
     : allWorkers
   const workers = waveWorkers.length > 0 ? waveWorkers : allWorkers
-  const workingCount = workers.filter((m) => !m.killed && m.phase === 'working').length
-  const waitingCount = workers.filter(
-    (m) => !m.killed && (m.phase === 'waiting' || m.phase === 'running')
+  const workingCount = workers.filter(
+    (m) => !m.killed && (m.phase === 'working' || m.phase === 'running')
   ).length
+  const waitingCount = workers.filter((m) => !m.killed && m.phase === 'waiting').length
   const totalWorkers = workers.length
   const isFinishing =
     activeSwarm.detail.isActive &&
@@ -813,7 +859,7 @@ function syncFileWatchers(
     desiredDirs.add(agySessionsDir)
   }
 
-  // Only watch agy-sessions slot roots that hold active or recent swarms (bounded),
+  // Only watch agy-sessions slot roots that hold active or recent swarms (or active WAL DBs, bounded),
   // avoiding unbounded OS file-watch handles across historical empty slots.
   const activeOrRecentSlotRoots = new Set<string>()
   for (const record of swarms) {
@@ -825,12 +871,54 @@ function syncFileWatchers(
     }
   }
 
+  // Fill remaining bounded slot quota with active agy-sessions slots that have a live
+  // conversation_summaries.db-wal (first) or conversation_summaries.db (second) so Solo
+  // and fresh Parallel sessions react promptly without waiting for the 2s poll.
+  if (activeOrRecentSlotRoots.size < MAX_WATCHED_SLOT_ROOTS) {
+    const walSlotRoots: string[] = []
+    const dbSlotRoots: string[] = []
+    for (const root of roots) {
+      if (!isAgySessionSlot(root.path) || activeOrRecentSlotRoots.has(root.path)) {
+        continue
+      }
+      const resolvedBrain = path.resolve(root.path)
+      if (path.basename(resolvedBrain).toLowerCase() !== 'brain') {
+        continue
+      }
+      const parentDir = path.dirname(resolvedBrain)
+      if (existsSync(path.join(parentDir, 'conversation_summaries.db-wal'))) {
+        walSlotRoots.push(root.path)
+      } else if (existsSync(path.join(parentDir, 'conversation_summaries.db'))) {
+        dbSlotRoots.push(root.path)
+      }
+    }
+    for (const candidate of [...walSlotRoots, ...dbSlotRoots]) {
+      if (activeOrRecentSlotRoots.size >= MAX_WATCHED_SLOT_ROOTS) {
+        break
+      }
+      activeOrRecentSlotRoots.add(candidate)
+    }
+  }
+
+  const dbParentDirs = new Set<string>()
   for (const root of roots) {
     if (!existsSync(root.path)) {
       continue
     }
     if (!isAgySessionSlot(root.path) || activeOrRecentSlotRoots.has(root.path)) {
       desiredDirs.add(root.path)
+      const resolvedBrain = path.resolve(root.path)
+      if (path.basename(resolvedBrain).toLowerCase() === 'brain') {
+        const parentDir = path.dirname(resolvedBrain)
+        if (
+          existsSync(parentDir) &&
+          (activeOrRecentSlotRoots.has(root.path) ||
+            existsSync(path.join(parentDir, 'conversation_summaries.db')))
+        ) {
+          desiredDirs.add(parentDir)
+          dbParentDirs.add(parentDir)
+        }
+      }
     }
   }
   if (selectedRecord) {
@@ -859,8 +947,18 @@ function syncFileWatchers(
     if (rt.watchers.has(dir)) {
       continue
     }
+    const isDbParent = dbParentDirs.has(dir)
     try {
-      const watcher = watch(dir, { persistent: false }, () => {
+      const watcher = watch(dir, { persistent: false }, (_eventType, filename) => {
+        if (isDbParent) {
+          if (typeof filename === 'string' && filename.length > 0) {
+            const lower = filename.toLowerCase()
+            if (!lower.startsWith('conversation_summaries.db') && lower !== 'brain') {
+              return
+            }
+          }
+          invalidateSubagentDbCache()
+        }
         scheduleDebouncedRefresh(rt)
       })
       const removeWatcher = () => {
@@ -932,12 +1030,26 @@ async function performRefresh(
   rt: WorkerRuntime,
   options: { postIfChanged: boolean; forcePost?: boolean }
 ): Promise<SwarmPanelSnapshot> {
+  const startRevision = rt.stateRevision
   const hadPendingDebounce = rt.debounceTimer !== null
   if (hadPendingDebounce) {
     clearTimeout(rt.debounceTimer)
     rt.debounceTimer = null
   }
   const shouldPostIfChanged = options.postIfChanged || hadPendingDebounce
+
+  const isStale = (): boolean => {
+    if (rt.disposed) {
+      return true
+    }
+    if (rt.stateRevision !== startRevision) {
+      rt.refreshPending = true
+      rt.refreshPendingPostIfChanged = rt.refreshPendingPostIfChanged || shouldPostIfChanged
+      rt.refreshPendingForcePost = rt.refreshPendingForcePost || Boolean(options.forcePost)
+      return true
+    }
+    return false
+  }
 
   const nowMs = getNowMs()
   pruneRecentAgentEvents(rt, nowMs)
@@ -946,8 +1058,21 @@ async function performRefresh(
     rt.orca,
     rt.cachedWorkspaceContext
   )
-  if (rt.disposed) {
+  if (isStale()) {
     return rt.lastSnapshot
+  }
+
+  const resolvedWorkspaceKey = computeWorkspaceKey(workspace.workspaceId, workspace.canonicalPath)
+  if (resolvedWorkspaceKey !== null) {
+    if (
+      rt.lastFocusedWorkspaceKey !== null &&
+      rt.lastFocusedWorkspaceKey !== resolvedWorkspaceKey
+    ) {
+      rt.selectionMode = 'auto'
+      rt.selectedSwarmId = null
+      rt.dismissedFinishedSwarmId = null
+    }
+    rt.lastFocusedWorkspaceKey = resolvedWorkspaceKey
   }
 
   const correlation = await collectSessionCorrelation(
@@ -955,12 +1080,12 @@ async function performRefresh(
     workspace.workspaceId,
     rt.recentAgentEvents
   )
-  if (rt.disposed) {
+  if (isStale()) {
     return rt.lastSnapshot
   }
 
   const roots = await getBrainRootsForRuntime(rt)
-  if (rt.disposed) {
+  if (isStale()) {
     return rt.lastSnapshot
   }
   const discovery = await discoverSwarms({
@@ -972,7 +1097,7 @@ async function performRefresh(
     platform: runtimeOverrides.platform,
     cache: rt.discoveryCache
   })
-  if (rt.disposed) {
+  if (isStale()) {
     return rt.lastSnapshot
   }
 
@@ -1043,7 +1168,7 @@ async function performRefresh(
           platform: runtimeOverrides.platform
         })
       : null
-  if (rt.disposed) {
+  if (isStale()) {
     return rt.lastSnapshot
   }
 
@@ -1079,7 +1204,11 @@ async function performRefresh(
   syncFileWatchers(rt, roots, discovery.swarms, selectedRecord)
   await updateStatusBar(rt, activeSwarmRecord)
 
-  if (!rt.disposed && (options.forcePost || (shouldPostIfChanged && changed))) {
+  if (isStale()) {
+    return rt.lastSnapshot
+  }
+
+  if (options.forcePost || (shouldPostIfChanged && changed)) {
     try {
       rt.orca.panels.post('swarm.updated', snapshot)
     } catch (err: unknown) {
@@ -1427,6 +1556,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     debounceTimer: null,
     settings: parsePluginSettings(undefined),
     cachedWorkspaceContext: undefined,
+    lastFocusedWorkspaceKey: null,
+    stateRevision: 0,
     recentAgentEvents: [],
     selectionMode: 'auto',
     selectedSwarmId: null,
@@ -1466,9 +1597,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (typeof input.selectedSwarmId === 'string' && input.selectedSwarmId.trim().length > 0) {
           rt.selectionMode = 'manual'
           rt.selectedSwarmId = input.selectedSwarmId.trim()
+          rt.stateRevision += 1
         } else if (input.selectedSwarmId === null) {
           rt.selectionMode = 'auto'
           rt.selectedSwarmId = null
+          rt.stateRevision += 1
         }
       }
       return refreshState(rt, { postIfChanged: false })
@@ -1495,6 +1628,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         rt.selectedSwarmId = null
         rt.dismissedFinishedSwarmId = null
       }
+      rt.stateRevision += 1
       return refreshState(rt, { postIfChanged: true, forcePost: true })
     })
   )
@@ -1536,14 +1670,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Events
   rt.disposables.push(
     orca.events.on('workspace.changed', async (payload) => {
-      const prevId = rt.cachedWorkspaceContext?.workspaceId ?? null
+      const prevKey =
+        rt.lastFocusedWorkspaceKey ??
+        computeWorkspaceKey(rt.cachedWorkspaceContext?.workspaceId)
       rt.cachedWorkspaceContext = payload.context
-      const nextId = payload.context?.workspaceId ?? null
-      if (prevId !== nextId) {
+      const nextKey = computeWorkspaceKey(payload.context?.workspaceId)
+      if (prevKey !== null && nextKey !== null && prevKey !== nextKey) {
         rt.selectionMode = 'auto'
         rt.selectedSwarmId = null
         rt.dismissedFinishedSwarmId = null
       }
+      if (nextKey !== null) {
+        rt.lastFocusedWorkspaceKey = nextKey
+      }
+      rt.stateRevision += 1
       await refreshState(rt, { postIfChanged: true })
     })
   )
@@ -1620,6 +1760,8 @@ export function deactivate(): void {
   rt.discoveryCache.clear()
   rt.prevActiveSwarmIds.clear()
   rt.notifiedKeys.clear()
+  rt.lastFocusedWorkspaceKey = null
+  clearAllSubagentCaches()
 
   for (const disposable of rt.disposables) {
     try {

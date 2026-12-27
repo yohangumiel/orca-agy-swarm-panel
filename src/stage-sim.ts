@@ -1,6 +1,9 @@
 // Pure, deterministic 2D simulation engine for the optional Swarm Stage panel.
 // Zero DOM or Canvas dependencies so every physics/layout rule is unit-testable.
 import type { BoardMessage, BoardMessageKind, MemberPhase, SwarmDetail, SwarmMember } from './protocol'
+import { isOrchestratorOrCoordinator, summarizeBubbleText } from './shared/agent-utils'
+
+export { summarizeBubbleText }
 
 export const STAGE_VISIT_DURATION_MS = 2400
 export const STAGE_BUBBLE_TTL_MS = 3400
@@ -121,24 +124,13 @@ function hashName(name: string): number {
   return h >>> 0
 }
 
-function isCoordinatorRole(member: { role: string; name: string }): boolean {
-  const roleLower = member.role.toLowerCase()
-  const nameLower = member.name.toLowerCase()
-  return (
-    roleLower === 'coordinator' ||
-    roleLower === 'orchestrator' ||
-    nameLower === 'coordinator' ||
-    nameLower === 'orchestrator'
-  )
-}
-
 /** Picks a distinct pixel-art color palette by role and model family. */
 export function pickActorPalette(member: {
   role: string
   model: string
   name: string
 }): StagePalette {
-  if (isCoordinatorRole(member)) {
+  if (isOrchestratorOrCoordinator(member)) {
     return COORDINATOR_PALETTE
   }
   const modelLower = (member.model || '').toLowerCase()
@@ -157,49 +149,6 @@ export function pickActorPalette(member: {
   return OTHER_PALETTES[idx % OTHER_PALETTES.length]
 }
 
-/**
- * Strips noisy markdown and line breaks from a board message so it reads cleanly
- * inside a compact pixel-art speech bubble (`<= maxChars`).
- */
-export function summarizeBubbleText(text: string, maxChars = 58): string {
-  const safeMax = Math.max(8, Math.floor(maxChars))
-  if (!text) {
-    return ''
-  }
-
-  let cleaned = text.replace(/\r\n?/g, '\n')
-  // Collapse fenced code blocks to a compact marker.
-  cleaned = cleaned.replace(/```[\s\S]*?```/g, ' [code] ')
-  // Convert markdown links [label](url) -> label.
-  cleaned = cleaned.replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1')
-  // Strip inline code backticks while keeping content.
-  cleaned = cleaned.replace(/`([^`\n]+)`/g, '$1')
-  // Strip leading markdown headings and bullet prefixes on each line.
-  cleaned = cleaned.replace(/^[ \t]*(?:#{1,6}[ \t]+|[-*+][ \t]+|\d+\.[ \t]+|>[ \t]*)/gm, '')
-  // Strip bold/italic/strikethrough emphasis markers.
-  cleaned = cleaned.replace(/\*\*([^*\n]+)\*\*/g, '$1')
-  cleaned = cleaned.replace(/__([^_\n]+)__/g, '$1')
-  cleaned = cleaned.replace(/~~([^~\n]+)~~/g, '$1')
-  cleaned = cleaned.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1$2')
-  // Collapse whitespace & newlines.
-  cleaned = cleaned.replace(/\s+/g, ' ').trim()
-
-  if (cleaned.length <= safeMax) {
-    return cleaned
-  }
-
-  // Avoid splitting surrogate pairs.
-  let cut = safeMax - 1
-  if (cut > 0) {
-    const code = cleaned.charCodeAt(cut - 1)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      cut -= 1
-    }
-  }
-  const head = cleaned.slice(0, Math.max(1, cut)).trimEnd()
-  return `${head}…`
-}
-
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return (min + max) / 2
   return Math.max(min, Math.min(max, value))
@@ -216,10 +165,10 @@ export function computeStageLayout(
   width: number,
   height: number
 ): StageLayout {
-  const w = Math.max(240, Math.round(Number.isFinite(width) ? width : 640))
-  const h = Math.max(220, Math.round(Number.isFinite(height) ? height : 420))
+  const w = Math.max(160, Math.round(Number.isFinite(width) ? width : 640))
+  const h = Math.max(200, Math.round(Number.isFinite(height) ? height : 420))
 
-  const boardW = Math.round(Math.min(188, Math.max(118, w * 0.36)))
+  const boardW = Math.round(Math.min(188, Math.max(96, Math.min(w - 24, w * 0.56))))
   const boardH = 34
   const boardX = Math.round(w / 2)
   const boardY = Math.round(Math.max(28, Math.min(44, h * 0.1)))
@@ -228,7 +177,7 @@ export function computeStageLayout(
   const workers: Pick<SwarmMember, 'name' | 'role'>[] = []
 
   for (const m of members) {
-    if (isCoordinatorRole(m)) {
+    if (isOrchestratorOrCoordinator(m)) {
       coordinators.push(m)
     } else {
       workers.push(m)
@@ -393,8 +342,8 @@ export class StageSimulation {
   private elapsedMs = 0
 
   constructor(width = 640, height = 420) {
-    this.width = Math.max(240, Math.round(width))
-    this.height = Math.max(220, Math.round(height))
+    this.width = Math.max(160, Math.round(width))
+    this.height = Math.max(200, Math.round(height))
     this.layout = computeStageLayout([], this.width, this.height)
   }
 
@@ -438,8 +387,8 @@ export class StageSimulation {
   }
 
   resize(width: number, height: number): void {
-    const nextW = Math.max(240, Math.round(Number.isFinite(width) ? width : this.width))
-    const nextH = Math.max(220, Math.round(Number.isFinite(height) ? height : this.height))
+    const nextW = Math.max(160, Math.round(Number.isFinite(width) ? width : this.width))
+    const nextH = Math.max(200, Math.round(Number.isFinite(height) ? height : this.height))
     if (nextW === this.width && nextH === this.height) {
       return
     }
@@ -657,7 +606,7 @@ export class StageSimulation {
       sender = {
         name: synthetic.name,
         role: synthetic.role,
-        isCoordinator: isCoordinatorRole(synthetic),
+        isCoordinator: isOrchestratorOrCoordinator(synthetic),
         model: '',
         phase: 'working',
         killed: false,
@@ -853,7 +802,7 @@ export class StageSimulation {
     }
   }
 
-  /** Returns true when no actor is moving, visiting, speaking, or running a transient emote. */
+  /** Returns true when no actor is moving, visiting, or displaying a speech bubble. */
   isIdle(): boolean {
     if (this.activeLink !== null) {
       return false
@@ -862,8 +811,7 @@ export class StageSimulation {
       if (
         actor.isMoving ||
         actor.visitingTarget !== null ||
-        actor.bubble !== null ||
-        actor.emoteTimerMs > 0
+        actor.bubble !== null
       ) {
         return false
       }

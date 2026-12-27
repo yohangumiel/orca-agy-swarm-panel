@@ -184,6 +184,39 @@ export interface TailReadResult {
   fileSize: number
 }
 
+async function readTailBytes(
+  fileHandle: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+  windowBytes: number
+): Promise<{ chunk: string; startOffset: number; bytesRead: number }> {
+  const startOffset = Math.max(0, fileSize - windowBytes)
+  const lengthToRead = fileSize - startOffset
+  const buffer = Buffer.allocUnsafe(lengthToRead)
+  let totalBytesRead = 0
+
+  while (totalBytesRead < lengthToRead) {
+    const { bytesRead } = await fileHandle.read(
+      buffer,
+      totalBytesRead,
+      lengthToRead - totalBytesRead,
+      startOffset + totalBytesRead
+    )
+    if (bytesRead <= 0) {
+      break
+    }
+    totalBytesRead += bytesRead
+  }
+
+  let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
+  if (startOffset > 0) {
+    // Drop the leading partial line cut at the tail window boundary.
+    const firstNewline = chunk.indexOf('\n')
+    chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
+  }
+
+  return { chunk, startOffset, bytesRead: totalBytesRead }
+}
+
 /**
  * Reads the tail of a transcript.jsonl file starting at `<= maxTailBytes` (default 64 KiB) using
  * `fs.open` + positioned `fs.read` from `Math.max(0, size - windowBytes)`.
@@ -217,32 +250,12 @@ export async function readTranscriptTail(
     }
 
     while (true) {
-      const startOffset = Math.max(0, fileSize - windowBytes)
-      const lengthToRead = fileSize - startOffset
-      const buffer = Buffer.allocUnsafe(lengthToRead)
-      let totalBytesRead = 0
-
-      while (totalBytesRead < lengthToRead) {
-        const { bytesRead } = await fileHandle.read(
-          buffer,
-          totalBytesRead,
-          lengthToRead - totalBytesRead,
-          startOffset + totalBytesRead
-        )
-        if (bytesRead <= 0) {
-          break
-        }
-        totalBytesRead += bytesRead
-      }
-
-      let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
+      const { chunk, startOffset, bytesRead: totalBytesRead } = await readTailBytes(
+        fileHandle,
+        fileSize,
+        windowBytes
+      )
       const truncatedFromTail = startOffset > 0
-
-      if (truncatedFromTail) {
-        // Drop the leading partial line cut at the tail window boundary.
-        const firstNewline = chunk.indexOf('\n')
-        chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
-      }
 
       const parsedSteps: TranscriptStep[] = []
       for (const line of chunk.split(/\r?\n/)) {
@@ -460,14 +473,14 @@ function formatToolActivity(toolLower: string, args: Record<string, unknown>): s
       args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath ?? args.TargetFile ?? args.targetFile
     )
     const base = safeBasenameFromPath(rawPath)
-    return base ? `Editando ${base}` : 'Editando arquivo'
+    return base ? `Editing ${base}` : 'Editing file'
   }
   if (toolLower === 'write_file') {
     const rawPath = unwrapToolArgString(
       args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath ?? args.TargetFile ?? args.targetFile
     )
     const base = safeBasenameFromPath(rawPath)
-    return base ? `Criando ${base}` : 'Criando arquivo'
+    return base ? `Creating ${base}` : 'Creating file'
   }
   if (toolLower === 'read_file' || toolLower === 'view_file') {
     const rawPath = unwrapToolArgString(
@@ -475,27 +488,27 @@ function formatToolActivity(toolLower: string, args: Record<string, unknown>): s
     )
     const skill = extractSkillFromPath(rawPath)
     if (skill) {
-      return `Lendo skill ${skill}`
+      return `Reading skill ${skill}`
     }
     const base = safeBasenameFromPath(rawPath)
-    return base ? `Lendo ${base}` : 'Lendo arquivo'
+    return base ? `Reading ${base}` : 'Reading file'
   }
   if (toolLower === 'run_command') {
     const summary = unwrapToolArgString(args.toolSummary ?? args.ToolSummary)
     if (summary.length > 0 && !isSensitivePathOrText(summary)) {
       return summary
     }
-    return 'Executando comando'
+    return 'Running command'
   }
   if (toolLower === 'search_web') {
-    return 'Pesquisando na web'
+    return 'Searching the web'
   }
   if (toolLower === 'invoke_subagent') {
     const role = unwrapToolArgString(args.Role ?? args.role)
-    return role.length > 0 ? `Delegando: ${role}` : 'Delegando subagente'
+    return role.length > 0 ? `Delegating: ${role}` : 'Delegating subagent'
   }
   if (toolLower === 'swarm') {
-    return 'Coordenando enxame'
+    return 'Coordinating swarm'
   }
   if (toolLower === 'call_mcp_tool') {
     const mcpTool = unwrapToolArgString(args.ToolName ?? args.toolName)
@@ -504,7 +517,10 @@ function formatToolActivity(toolLower: string, args: Record<string, unknown>): s
   return null
 }
 
-export function parseTurnActivityFromLines(lines: readonly string[]): TurnActivityInfo {
+function parseTurnActivityDetailed(lines: readonly string[]): {
+  info: TurnActivityInfo
+  sawUserInput: boolean
+} {
   const records: Record<string, unknown>[] = []
   for (const line of lines) {
     const trimmed = line.trim()
@@ -607,10 +623,17 @@ export function parseTurnActivityFromLines(lines: readonly string[]): TurnActivi
   }
 
   return {
-    model,
-    activeSkills,
-    currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null
+    info: {
+      model,
+      activeSkills,
+      currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null
+    },
+    sawUserInput: lastUserInputIdx >= 0
   }
+}
+
+export function parseTurnActivityFromLines(lines: readonly string[]): TurnActivityInfo {
+  return parseTurnActivityDetailed(lines).info
 }
 
 function cloneTurnActivityInfo(info: TurnActivityInfo): TurnActivityInfo {
@@ -694,36 +717,20 @@ export async function extractTurnActivityFromTail(
     let info: TurnActivityInfo = empty
 
     while (true) {
-      const startOffset = Math.max(0, fileSize - windowBytes)
-      const lengthToRead = fileSize - startOffset
-      const buffer = Buffer.allocUnsafe(lengthToRead)
-      let totalBytesRead = 0
-
-      while (totalBytesRead < lengthToRead) {
-        const { bytesRead } = await fileHandle.read(
-          buffer,
-          totalBytesRead,
-          lengthToRead - totalBytesRead,
-          startOffset + totalBytesRead
-        )
-        if (bytesRead <= 0) {
-          break
-        }
-        totalBytesRead += bytesRead
-      }
-
-      let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
-      if (startOffset > 0) {
-        const firstNewline = chunk.indexOf('\n')
-        chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
-      }
+      const { chunk, startOffset } = await readTailBytes(fileHandle, fileSize, windowBytes)
 
       const lines = chunk.split(/\r?\n/).filter((l) => l.trim().length > 0)
-      info = parseTurnActivityFromLines(lines)
+      const parsed = parseTurnActivityDetailed(lines)
+      info = parsed.info
       const hasUsefulData =
         Boolean(info.model) || info.activeSkills.length > 0 || Boolean(info.currentActivity)
+      const needsEarlierTurnContext = !parsed.sawUserInput && info.activeSkills.length === 0
 
-      if (hasUsefulData || startOffset === 0 || windowBytes >= TRANSCRIPT_TAIL_HARD_CAP_BYTES) {
+      if (
+        startOffset === 0 ||
+        windowBytes >= TRANSCRIPT_TAIL_HARD_CAP_BYTES ||
+        (hasUsefulData && !needsEarlierTurnContext)
+      ) {
         break
       }
       windowBytes = Math.min(windowBytes * 2, TRANSCRIPT_TAIL_HARD_CAP_BYTES)
