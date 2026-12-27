@@ -288,8 +288,8 @@ function cleanBriefLine(raw: string): string {
   let s = raw.trim()
   // Unwrap markdown links [label](url) -> label
   s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-  // Strip leading bullets, numbering, blockquotes, heading hashes
-  s = s.replace(/^(?:[-*•>]+|\d+[.)])\s+/, '')
+  // Strip leading bullets, numbering, blockquotes, heading hashes, dashes
+  s = s.replace(/^(?:[-*•>—–]+|\d+[.)])\s+/, '')
   s = s.replace(/^#{1,6}\s+/, '')
   // Strip inline markdown emphasis and backticks without mangling snake_case identifiers.
   s = s.replace(/\*\*|__|[*`~]+/g, '')
@@ -327,15 +327,20 @@ function extractBriefFromSingleText(raw: string): string {
 
   // 1. Prefer explicit objective / goal / task section header if present.
   const objectiveHeaderRe =
-    /^(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*|__)?(?:OBJETIVO|OBJECTIVE|GOAL|TASK|TAREFA|MISS[ÃA]O)(?:\*\*|__)?\s*:?\s*(.*)$/i
+    /^(?:\d+[.)]\s*)?(?:OBJETIVO|OBJECTIVE|GOAL|TASK|TAREFA|MISS[ÃA]O)(?:\s*[:—–]+\s*|\s+-(?:\s+|$)|\s*$)(.*)$/i
   for (let i = 0; i < lines.length; i += 1) {
     const trimmedLine = (lines[i] ?? '').trim()
-    const match = objectiveHeaderRe.exec(trimmedLine)
+    const normalizedHeaderLine = trimmedLine
+      .replace(/^(?:[-*•>]+\s*)?#{1,6}\s*/, '')
+      .replace(/^[-*•>]+\s*/, '')
+      .replace(/\*\*|__/g, '')
+      .trim()
+    const match = objectiveHeaderRe.exec(normalizedHeaderLine)
     if (!match) {
       continue
     }
     const inlineTail = cleanBriefLine(match[1] ?? '')
-    if (inlineTail.length >= 6) {
+    if (inlineTail.length >= 4) {
       return truncateBrief(inlineTail)
     }
     for (let j = i + 1; j < lines.length; j += 1) {
@@ -350,7 +355,11 @@ function extractBriefFromSingleText(raw: string): string {
     }
   }
 
-  // 2. Otherwise take the first meaningful line / sentence.
+  // 2. Otherwise take the first meaningful line / sentence (skipping boilerplate preamble labels).
+  const boilerplatePreambleLineRe =
+    /^(?:pedido\s+do\s+usu[áa]rio(?:\s*\(verbatim\))?|user\s+(?:request|prompt)(?:\s*\(verbatim\))?|contexto|context|brief)\s*:\s*$/i
+  const boilerplatePreamblePrefixRe =
+    /^(?:pedido\s+do\s+usu[áa]rio(?:\s*\(verbatim\))?|user\s+(?:request|prompt)(?:\s*\(verbatim\))?)\s*:\s*/i
   for (const line of lines) {
     const trimmed = line.trim()
     if (
@@ -360,7 +369,11 @@ function extractBriefFromSingleText(raw: string): string {
     ) {
       continue
     }
-    const cleaned = cleanBriefLine(trimmed)
+    const cleanedRaw = cleanBriefLine(trimmed)
+    if (boilerplatePreambleLineRe.test(cleanedRaw)) {
+      continue
+    }
+    const cleaned = cleanedRaw.replace(boilerplatePreamblePrefixRe, '').trim()
     if (cleaned.length < 3) {
       continue
     }
@@ -974,6 +987,7 @@ export async function discoverParallelRuns(params: {
             waitSince: 0,
             lastReadSeq: 0,
             killed: mapped.killed,
+            memberOrigin: 'parallel',
             ...(taskBrief ? { taskBrief } : {})
           }
           addedMembers.push(member)
@@ -1105,6 +1119,7 @@ export async function discoverParallelRuns(params: {
           waitSince: 0,
           lastReadSeq: 0,
           killed: mapped.killed,
+          memberOrigin: 'parallel',
           ...(taskBrief ? { taskBrief } : {})
         })
 
@@ -1140,7 +1155,8 @@ export async function discoverParallelRuns(params: {
         workspacePath: parentWorkspacePath ?? firstChildWorkspacePath,
         waitSince: 0,
         lastReadSeq: 0,
-        killed: parentMapped.killed
+        killed: parentMapped.killed,
+        memberOrigin: 'parallel'
       }
 
       const members: SwarmMember[] = [orchestratorMember, ...childMembers]

@@ -771,6 +771,86 @@ describe('buildHiveLayout', () => {
     assert.equal(finishedHive.ring[0].status, 'done')
     assert.deepEqual(finishedHive.edges, [])
   })
+
+  test('excludes parallel subagents from Hive hexes and task counts when excludeParallelSubagents is true', () => {
+    const plan: SwarmPlan = {
+      goalTitle: 'Hybrid Swarm + Parallel Run',
+      goalLine: 'Swarm review plus parallel helpers',
+      tasks: {
+        'rev-html': 'Audit HTML',
+        'coder-1': 'Run independent helper task'
+      },
+      threads: [
+        { id: 'audit', title: 'Audit', goal: 'Review HTML', tasks: ['rev-html'] }
+      ]
+    }
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'waiting', memberOrigin: 'swarm' }),
+      makeMember({ name: 'rev-html', role: 'worker', phase: 'stopped', killed: true, memberOrigin: 'swarm' }),
+      makeMember({ name: 'qa-bot', role: 'worker', phase: 'working' }),
+      makeMember({
+        name: 'coder-1',
+        role: 'coder',
+        phase: 'working',
+        memberOrigin: 'parallel',
+        taskBrief: 'Run independent helper task'
+      }),
+      makeMember({
+        name: 'coder-2',
+        role: 'coder',
+        phase: 'stopped',
+        killed: true,
+        memberOrigin: 'parallel',
+        taskBrief: 'Check formatting'
+      })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', mentions: ['rev-html'] })
+    ]
+
+    const hive = buildHiveLayout(plan, members, messages, undefined, {
+      excludeParallelSubagents: true
+    })
+
+    const allHiveNames = [
+      ...hive.center.allMemberNames,
+      ...hive.ring.flatMap((c) => c.allMemberNames)
+    ]
+    assert.equal(allHiveNames.includes('coder-1'), false)
+    assert.equal(allHiveNames.includes('coder-2'), false)
+    assert.equal(allHiveNames.includes('rev-html'), true)
+    assert.equal(allHiveNames.includes('qa-bot'), true)
+    assert.deepEqual(
+      hive.ring.find((c) => c.id === 'other')?.allMemberNames,
+      ['qa-bot']
+    )
+    assert.equal(hive.totalTasksCount, 1)
+    assert.equal(hive.totalTasksDone, 1)
+
+    // Without plan threads, Team hex and plan.tasks count also exclude parallel subagents
+    const noThreadPlan: SwarmPlan = {
+      goalTitle: 'Flat Hybrid',
+      goalLine: '',
+      tasks: {
+        'rev-html': 'Audit HTML',
+        'coder-1': 'Parallel helper'
+      },
+      threads: []
+    }
+    const teamHive = buildHiveLayout(noThreadPlan, members, [], undefined, {
+      excludeParallelSubagents: true
+    })
+    assert.equal(teamHive.ring.length, 1)
+    assert.equal(teamHive.ring[0].id, 'team')
+    assert.deepEqual(teamHive.ring[0].allMemberNames, ['qa-bot', 'rev-html'])
+    assert.equal(teamHive.totalTasksCount, 2)
+    assert.equal(teamHive.totalTasksDone, 1)
+
+    // Default behavior (excludeParallelSubagents omitted) keeps all members
+    const fullHive = buildHiveLayout(noThreadPlan, members, [])
+    assert.equal(fullHive.ring[0].allMemberNames.includes('coder-1'), true)
+    assert.equal(fullHive.ring[0].allMemberNames.includes('coder-2'), true)
+  })
 })
 
 describe('bee-sprites: renderBeeAvatarSvg & palettes', () => {

@@ -36,6 +36,7 @@ export interface SwarmMember {
   lastReadSeq: number
   killed: boolean
   taskBrief?: string
+  memberOrigin?: OrchestrationRunKind
 }
 
 export interface BoardMessage {

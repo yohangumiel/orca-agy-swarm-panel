@@ -234,6 +234,54 @@ describe('subagents: helper parsing & phase mapping', () => {
     const brief2 = extractTaskBrief(longGoal)
     assert.ok(brief2.length <= MAX_TASK_BRIEF_CHARS)
     assert.ok(brief2.endsWith('…'))
+
+    const verbatimWithInlineObj = [
+      '<SYSTEM_MESSAGE>',
+      '[Message] timestamp=2026-12-27T14:40:01Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Pedido do usuário (verbatim):',
+      '"ficou meio merda.. eu queria algo em estilo de grafo na primeira pag tb, saca?"',
+      '',
+      '1. OBJETIVO — Renderizar grafo combinado na primeira página',
+      'Detalhes adicionais da tarefa.',
+      '</SYSTEM_MESSAGE>'
+    ].join('\n')
+    assert.equal(
+      extractTaskBrief(verbatimWithInlineObj),
+      'Renderizar grafo combinado na primeira página'
+    )
+
+    const verbatimWithBoldInlineObj = [
+      'Pedido do usuário (verbatim):',
+      '"quero algo em estilo de grafo"',
+      '',
+      '**1. OBJETIVO — Marcar memberOrigin em discovery e subagents**'
+    ].join('\n')
+    assert.equal(
+      extractTaskBrief(verbatimWithBoldInlineObj),
+      'Marcar memberOrigin em discovery e subagents'
+    )
+
+    const verbatimWithNextLineObj = [
+      'Pedido do usuário (verbatim):',
+      '"quero algo em estilo de grafo"',
+      '',
+      '1. OBJETIVO',
+      'Preservar memberOrigin ao clonar SwarmMember.'
+    ].join('\n')
+    assert.equal(
+      extractTaskBrief(verbatimWithNextLineObj),
+      'Preservar memberOrigin ao clonar SwarmMember.'
+    )
+
+    const verbatimOnlyNoObjective = [
+      'Pedido do usuário (verbatim):',
+      '"mostrar grafo na primeira pagina mesmo sem estar ao vivo"'
+    ].join('\n')
+    const briefNoObj = extractTaskBrief(verbatimOnlyNoObjective)
+    assert.ok(!briefNoObj.toLowerCase().includes('pedido do usuário'))
+    assert.equal(briefNoObj, '"mostrar grafo na primeira pagina mesmo sem estar ao vivo"')
+
+    const verbatimHeaderOnly = extractTaskBrief('Pedido do usuário (verbatim):', 'Fallback title')
+    assert.equal(verbatimHeaderOnly, 'Fallback title')
   })
 
   test('mapSubagentPhase maps killed, running/busy/not_fully_idle, waiting, and idle/stopped accurately', () => {
@@ -428,6 +476,7 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.equal(orch.role, 'coordinator')
     assert.equal(orch.model, 'gemini-4-neon-high')
     assert.equal(orch.conversationId, 'parent-orch-1')
+    assert.equal(orch.memberOrigin, 'parallel')
 
     const subA = run.detail.members.find((m) => m.conversationId === 'sub-a-1')
     const subB = run.detail.members.find((m) => m.conversationId === 'sub-b-2')
@@ -438,18 +487,21 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.equal(subA.phase, 'working')
     assert.equal(subA.model, 'gemini-4-neon-high')
     assert.equal(subA.taskBrief, 'Implementar src/subagents.ts com leitura segura via SQLite.')
+    assert.equal(subA.memberOrigin, 'parallel')
 
     assert.equal(subB.name, 'coder-subb')
     assert.equal(subB.phase, 'stopped')
     assert.equal(subB.model, 'claude-opus-5-5-high')
     assert.equal(subB.taskBrief, 'Write unit tests for workspace URI matching and fallback behavior.')
+    assert.equal(subB.memberOrigin, 'parallel')
 
     assert.equal(subC.name, 'Security Audit')
     assert.equal(subC.phase, 'stopped')
     assert.equal(subC.model, 'claude-opus-5-5-high')
     assert.equal(subC.taskBrief, 'Audit SQL queries for injection')
+    assert.equal(subC.memberOrigin, 'parallel')
 
-    // Ensure enforceSnapshotBudget preserves runKind and taskBrief even when trimming
+    // Ensure enforceSnapshotBudget preserves runKind, taskBrief, and memberOrigin even when trimming
     const bigSnapshot: SwarmPanelSnapshot = {
       generatedAt: nowMs,
       workspace: {
@@ -472,7 +524,10 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.equal(trimmed.recentSwarms[0]?.runKind, 'parallel')
     assert.ok(
       trimmed.activeSwarm?.members.some(
-        (m) => m.conversationId === 'sub-a-1' && Boolean(m.taskBrief)
+        (m) =>
+          m.conversationId === 'sub-a-1' &&
+          Boolean(m.taskBrief) &&
+          m.memberOrigin === 'parallel'
       )
     )
   })
@@ -708,10 +763,16 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     ).length
     assert.equal(existingCount, 1)
 
+    const coordinatorMember = hybrid.detail.members.find(
+      (m) => m.name === 'coordinator'
+    )
+    assert.equal(coordinatorMember?.memberOrigin, 'swarm')
+
     const existingMember = hybrid.detail.members.find(
       (m) => m.conversationId === 'conv-existing-w1'
     )
     assert.equal(existingMember?.taskBrief, 'Build core module')
+    assert.equal(existingMember?.memberOrigin, 'swarm')
 
     const extraMember = hybrid.detail.members.find(
       (m) => m.conversationId === 'conv-extra-sub-1'
@@ -721,6 +782,37 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.equal(extraMember.model, 'claude-opus-5-5-high')
     assert.equal(extraMember.phase, 'working')
     assert.equal(extraMember.taskBrief, 'Review diff for SQL safety and cache leaks.')
+    assert.equal(extraMember.memberOrigin, 'parallel')
+
+    // Ensure enforceSnapshotBudget preserves distinct swarm/parallel memberOrigin values in hybrid runs
+    const hybridSnapshot: SwarmPanelSnapshot = {
+      generatedAt: nowMs,
+      workspace: {
+        workspaceId: 'ws-h',
+        displayName: 'HybridRepo',
+        branch: 'main',
+        path: projectDir
+      },
+      selectionMode: 'auto',
+      selectedSwarmId: hybrid.detail.swarmId,
+      activeSwarmId: hybrid.detail.swarmId,
+      activeSwarm: hybrid.detail,
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
+      recentSwarms: [hybrid.summary],
+      warnings: ['W'.repeat(2000)]
+    }
+    const trimmedHybrid = enforceSnapshotBudget(hybridSnapshot, 3000)
+    assert.equal(
+      trimmedHybrid.activeSwarm?.members.find((m) => m.conversationId === 'conv-existing-w1')
+        ?.memberOrigin,
+      'swarm'
+    )
+    assert.equal(
+      trimmedHybrid.activeSwarm?.members.find((m) => m.conversationId === 'conv-extra-sub-1')
+        ?.memberOrigin,
+      'parallel'
+    )
   })
 
   test('4. falls back gracefully when conversation_summaries.db is missing or corrupted', async () => {

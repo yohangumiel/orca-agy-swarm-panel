@@ -87,6 +87,7 @@ interface PanelUiState {
   historySearchQuery: string
   // Overview state
   expandedThreadIds: Set<string>
+  overviewShowAllParallel: boolean
   // Board state
   filterAgent: string
   filterKind: BoardKindFilter
@@ -225,9 +226,6 @@ const SVG_FILTER =
 
 const SVG_COPY =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v6.5a1 1 0 0 0 1 1h.5"/></svg>'
-
-const SVG_ALL_HIVE =
-  '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12,3 16,5.3 16,9.7 12,12 8,9.7 8,5.3"/><polygon points="7.5,11.5 11.5,13.8 11.5,18.2 7.5,20.5 3.5,18.2 3.5,13.8"/><polygon points="16.5,11.5 20.5,13.8 20.5,18.2 16.5,20.5 12.5,18.2 12.5,13.8"/></svg>'
 
 const SVG_KIND_SWARM =
   '<svg viewBox="0 0 10 10" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><polygon points="5,1 8.5,3 8.5,7 5,9 1.5,7 1.5,3"/></svg>'
@@ -731,50 +729,85 @@ select:focus-visible,
   word-break: break-word;
 }
 
-/* Overview: Goal */
+/* Overview: Compact Goal Strip */
+.overview-goal-strip {
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.overview-goal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.overview-goal-label-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.overview-goal-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--agy-muted);
+}
+
+.overview-goal-counter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--agy-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .goal-title {
-  margin: 0 0 3px;
-  font-size: 13.5px;
+  margin: 0;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--orca-foreground);
-  line-height: 1.35;
+  line-height: 1.32;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   word-break: break-word;
 }
 
 .goal-line {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--agy-muted);
-  line-height: 1.45;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   word-break: break-word;
-}
-
-/* Overview: Running N */
-.running-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.running-card-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--orca-foreground);
 }
 
 .running-alert-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .alert-badge-btn {
   border: none;
   border-radius: 999px;
-  padding: 2px 7px;
-  font-size: 10px;
+  padding: 1px 6px;
+  font-size: 9.5px;
   font-weight: 600;
   transition: filter 120ms ease;
 }
@@ -793,37 +826,207 @@ select:focus-visible,
   filter: brightness(1.12);
 }
 
-.running-list {
+/* Overview: Inline Visual Graph Card (Hive / Fan-out) */
+.overview-graph-card {
+  padding: 8px 10px 9px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
-.running-row {
+.overview-graph-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
   min-width: 0;
 }
 
-.running-ring {
+.overview-graph-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+  min-width: 0;
+}
+
+.overview-graph-sub {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--agy-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-graph-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
-  width: 14px;
-  height: 14px;
-  margin-top: 2px;
+}
+
+.overview-hive-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.overview-hive-body .hive-svg {
+  max-width: 330px;
+  max-height: 226px;
+}
+
+/* Overview: Readable Agent / Task Rows */
+.overview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.overview-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.overview-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+  min-width: 0;
+}
+
+.overview-section-meta {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agent-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-task-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--agy-border);
+  border-left: 3px solid var(--agy-border);
+  background: var(--agy-surface);
+  text-align: left;
+  min-width: 0;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.agent-task-row:hover {
+  border-color: color-mix(in srgb, var(--agy-blue) 55%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-foreground) 4%, var(--agy-surface));
+}
+
+.agent-task-row.is-working {
+  border-left-color: var(--agy-blue);
+}
+
+.agent-task-row.is-waiting {
+  border-left-color: var(--agy-amber);
+}
+
+.agent-task-row.is-done {
+  border-left-color: var(--agy-green);
+}
+
+.agent-task-row.is-unknown {
+  border-left-color: var(--agy-muted);
+}
+
+.agent-task-avatar {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 
-.running-ring.is-working svg {
-  animation: spin 1.6s linear infinite;
+.agent-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--agy-surface);
 }
 
-.running-task {
+.agent-status-dot.is-working {
+  background: var(--agy-blue);
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+.agent-status-dot.is-waiting {
+  background: var(--agy-amber);
+}
+
+.agent-status-dot.is-done {
+  width: 12px;
+  height: 12px;
+  background: var(--agy-green);
+  color: #052e16;
+}
+
+html.light .agent-status-dot.is-done,
+html[data-theme="light"] .agent-status-dot.is-done {
+  color: #ffffff;
+}
+
+.agent-status-dot.is-unknown {
+  background: var(--agy-muted);
+}
+
+.agent-task-content {
   flex: 1;
   min-width: 0;
-  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-task-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 7px;
+  min-width: 0;
+}
+
+.agent-task-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.38;
   color: var(--orca-foreground);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -832,18 +1035,46 @@ select:focus-visible,
   word-break: break-word;
 }
 
-.running-row-right {
+.agent-task-meta-row {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-  flex-shrink: 0;
-  max-width: 48%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.agent-task-handle {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.overview-show-all-btn {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--agy-border);
+  background: transparent;
+  color: var(--agy-muted);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: center;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.overview-show-all-btn:hover {
+  color: var(--orca-foreground);
+  border-color: color-mix(in srgb, var(--agy-blue) 55%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-foreground) 4%, transparent);
 }
 
 .model-badge {
   display: inline-block;
-  max-width: 150px;
+  max-width: 160px;
   padding: 1px 6px;
   border-radius: 4px;
   border: 1px solid var(--agy-border);
@@ -887,30 +1118,6 @@ select:focus-visible,
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Overview: Compact Progress Bar */
-.progress-summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 2px;
-  font-size: 11.5px;
-}
-
-.progress-summary-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-weight: 500;
-  color: var(--orca-foreground);
-}
-
-.progress-summary-right {
-  font-size: 11px;
-  color: var(--agy-muted);
   white-space: nowrap;
 }
 
@@ -1027,13 +1234,13 @@ select:focus-visible,
   padding: 0 12px 10px;
 }
 
-/* Overview: The team */
+/* Overview: Coordinator card */
 .coord-card-btn {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 10px 12px;
+  padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid var(--agy-border);
   background: var(--agy-surface);
@@ -1050,6 +1257,14 @@ select:focus-visible,
   min-width: 0;
 }
 
+.coord-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
 .coord-card-name {
   font-size: 12px;
   font-weight: 600;
@@ -1062,48 +1277,7 @@ select:focus-visible,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-top: 1px;
-}
-
-.team-strip {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-  overflow-x: auto;
-  padding: 2px 0 4px;
-  scrollbar-width: thin;
-}
-
-.team-tile {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  width: 52px;
-  min-width: 52px;
-  height: 52px;
-  padding: 5px 4px;
-  border-radius: 8px;
-  border: 1px solid var(--agy-border);
-  background: var(--agy-surface);
-  color: var(--agy-muted);
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
-}
-
-.team-tile:hover {
-  border-color: var(--agy-blue);
-  color: var(--orca-foreground);
-  background: color-mix(in srgb, var(--orca-foreground) 5%, var(--agy-surface));
-}
-
-.team-tile-label {
-  max-width: 44px;
-  font-size: 9.5px;
-  line-height: 1.1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin-top: 2px;
 }
 
 /* Screenshots Timeline (only rendered when > 0) */
@@ -2220,8 +2394,8 @@ select:focus-visible,
 
 .fanout-lane-card {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
+  align-items: flex-start;
+  gap: 9px;
   width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
@@ -2254,24 +2428,6 @@ select:focus-visible,
   border-left-color: var(--agy-muted);
 }
 
-.fanout-lane-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.fanout-lane-name {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--orca-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .fanout-status-badge {
   display: inline-flex;
   align-items: center;
@@ -2301,24 +2457,6 @@ select:focus-visible,
 .fanout-status-badge.is-unknown {
   background: color-mix(in srgb, var(--orca-foreground) 8%, transparent);
   color: var(--agy-muted);
-}
-
-.fanout-lane-subrow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.fanout-lane-brief {
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--agy-muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
 }
 
 .fanout-legend {
@@ -2651,11 +2789,25 @@ function renderProgressRingSvg(percent: number, size = 14, color = 'var(--agy-gr
   return `<svg viewBox="0 0 14 14" width="${size}" height="${size}" aria-hidden="true"><circle cx="7" cy="7" r="${r}" fill="none" stroke="color-mix(in srgb, currentColor 18%, transparent)" stroke-width="1.7"/><circle cx="7" cy="7" r="${r}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 7 7)"/></svg>`
 }
 
-function renderSpinnerRingSvg(isWorking: boolean): string {
-  if (isWorking) {
-    return '<svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5.2" fill="none" stroke="color-mix(in srgb, var(--agy-blue) 22%, transparent)" stroke-width="1.7"/><path d="M7 1.8 A5.2 5.2 0 0 1 12.2 7" fill="none" stroke="var(--agy-blue)" stroke-width="1.7" stroke-linecap="round"/></svg>'
+function renderAgentStatusDot(phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'): string {
+  if (phaseCategory === 'done') {
+    return '<span class="agent-status-dot is-done" aria-hidden="true"><svg viewBox="0 0 10 10" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5.2L4.2 7.4L8.2 2.8"/></svg></span>'
   }
-  return '<svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5.2" fill="none" stroke="var(--agy-amber)" stroke-width="1.5" stroke-dasharray="2.4 2.4"/></svg>'
+  return `<span class="agent-status-dot is-${phaseCategory}" aria-hidden="true"></span>`
+}
+
+function formatPhaseStatusLabel(phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'): string {
+  if (phaseCategory === 'working') return 'Running'
+  if (phaseCategory === 'waiting') return 'Waiting'
+  if (phaseCategory === 'done') return 'Done'
+  return 'Idle'
+}
+
+function phaseOrderWeight(phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'): number {
+  if (phaseCategory === 'working') return 0
+  if (phaseCategory === 'waiting') return 1
+  if (phaseCategory === 'unknown') return 2
+  return 3
 }
 
 function firstDirectMention(msg: BoardMessage): string | null {
@@ -2947,6 +3099,7 @@ function initPanel(): void {
     showOtherWorkspacesOverride: false,
     historySearchQuery: '',
     expandedThreadIds: new Set(),
+    overviewShowAllParallel: false,
     filterAgent: 'all',
     filterKind: 'all',
     searchQuery: '',
@@ -3129,6 +3282,7 @@ function initPanel(): void {
     roomSeenParallelKeys.clear()
     state.screenshots.clear()
     state.expandedThreadIds.clear()
+    state.overviewShowAllParallel = false
     state.expandedMember = null
     state.expandedMsgSeqs.clear()
     state.retiredCollapsed = true
@@ -4411,6 +4565,32 @@ function initPanel(): void {
       return
     }
 
+    if (target.closest('[data-open-room]')) {
+      setActiveTab('room')
+      return
+    }
+
+    if (target.closest('[data-open-mentions]')) {
+      state.graphMode = 'mentions'
+      state.lastGraphSvgSignature = ''
+      setActiveTab('graph')
+      return
+    }
+
+    if (target.closest('[data-toggle-overview-parallel]')) {
+      state.overviewShowAllParallel = !state.overviewShowAllParallel
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderOverview(swarm)
+      return
+    }
+
+    const graphMemberHit = target.closest('[data-graph-member]')
+    if (graphMemberHit instanceof Element) {
+      const name = graphMemberHit.getAttribute('data-graph-member')
+      if (name) jumpToMember(name)
+      return
+    }
+
     const memberBtn = target.closest('[data-jump-member]')
     if (memberBtn instanceof HTMLElement && memberBtn.dataset.jumpMember) {
       jumpToMember(memberBtn.dataset.jumpMember)
@@ -5124,7 +5304,7 @@ function initPanel(): void {
     dom.emptyList.innerHTML = parts.join('')
   }
 
-  // ---- Overview Tab (faithful to Print #1) ----
+  // ---- Overview Tab (v0.7.0: Compact Goal + Visual Graph + Always-Visible Tasks) ----
 
   function buildLatestMessageByAgent(messages: readonly BoardMessage[]): Map<string, BoardMessage> {
     const map = new Map<string, BoardMessage>()
@@ -5134,6 +5314,121 @@ function initPanel(): void {
       }
     }
     return map
+  }
+
+  function renderOverviewAgentRow(
+    swarm: SwarmDetail,
+    member: SwarmMember,
+    latestByAgent: ReadonlyMap<string, BoardMessage>,
+    isParallelAgent: boolean
+  ): string {
+    const phaseCategory = classifyMemberPhase(member)
+    const isDone = phaseCategory === 'done'
+    const statusLabel = formatPhaseStatusLabel(phaseCategory)
+    const brief = resolveMemberBrief(swarm, member, latestByAgent, 140)
+    const modelLabel = formatModelLabel(member.model)
+    const roleLower = member.role.trim().toLowerCase()
+    const hasSpecificRole =
+      Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
+
+    const primaryText = brief || `@${member.name}`
+    const handleText = brief
+      ? isParallelAgent && hasSpecificRole
+        ? member.role.trim()
+        : `@${member.name}`
+      : hasSpecificRole && roleLower !== member.name.toLowerCase()
+        ? member.role.trim()
+        : ''
+
+    return `
+      <button type="button" class="agent-task-row is-${phaseCategory}" data-jump-member="${escapeHtml(member.name)}" title="Open Live Transcript for @${escapeHtml(member.name)}">
+        <span class="agent-task-avatar">
+          ${renderBeeAvatarSvg(member.name, member.role, { size: 24, retired: isDone })}
+          ${renderAgentStatusDot(phaseCategory)}
+        </span>
+        <span class="agent-task-content">
+          <span class="agent-task-top">
+            <span class="agent-task-title">${escapeHtml(primaryText)}</span>
+            <span class="fanout-status-badge is-${phaseCategory}">${statusLabel}</span>
+          </span>
+          ${
+            handleText || modelLabel
+              ? `<span class="agent-task-meta-row">
+                  ${handleText ? `<span class="agent-task-handle">${escapeHtml(handleText)}</span>` : '<span></span>'}
+                  ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+                </span>`
+              : ''
+          }
+        </span>
+      </button>
+    `
+  }
+
+  function renderOverviewThreadsHtml(
+    threads: ReturnType<typeof computePhaseProgress>['threads'],
+    showHeading: boolean
+  ): string {
+    if (threads.length === 0) return ''
+    const cardsHtml = threads
+      .map((thread) => {
+        const isDone = thread.status === 'done'
+        const statusLabel = isDone ? 'Done' : 'Moving'
+        const statusCls = isDone ? 'is-done' : thread.status === 'active' ? 'is-moving' : ''
+        const expanded = state.expandedThreadIds.has(thread.id)
+        const chipsHtml =
+          expanded && thread.members.length > 0
+            ? `
+              <div class="thread-members-drawer">
+                ${thread.members
+                  .map(
+                    (m) => `
+                      <button type="button" class="worker-pill-btn" data-jump-member="${escapeHtml(m.name)}">
+                        ${renderBeeAvatarSvg(m.name, m.role, {
+                          size: 14,
+                          retired: isMemberDone(m),
+                          activeDot: isMemberWorking(m)
+                        })}
+                        <span class="worker-pill-name">${escapeHtml(m.name)}</span>
+                      </button>
+                    `
+                  )
+                  .join('')}
+              </div>
+            `
+            : ''
+        return `
+          <div class="thread-card">
+            <button type="button" class="thread-card-btn" data-toggle-thread="${escapeHtml(thread.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
+              <div class="thread-head">
+                <span class="thread-title">${escapeHtml(thread.title || thread.id)}</span>
+                <span class="thread-status ${statusCls}">${statusLabel}</span>
+              </div>
+              ${thread.goal ? `<p class="thread-goal">${escapeHtml(thread.goal)}</p>` : ''}
+              <div class="thread-bar-row">
+                <div class="thread-track">
+                  <div class="thread-fill ${isDone ? 'is-done' : ''}" style="width:${Math.max(0, Math.min(100, thread.percent))}%"></div>
+                </div>
+                <span class="thread-count">${thread.doneCount}/${thread.totalCount}</span>
+              </div>
+            </button>
+            ${chipsHtml}
+          </div>
+        `
+      })
+      .join('')
+
+    if (!showHeading) {
+      return `<div class="threads-stack">${cardsHtml}</div>`
+    }
+    return `
+      <div class="overview-section">
+        <div class="overview-section-head">
+          <span class="overview-section-title">Threads</span>
+          <span class="overview-section-meta">${threads.filter((t) => t.status === 'done').length}/${threads.length} done</span>
+        </div>
+        <div class="threads-stack">${cardsHtml}</div>
+      </div>
+    `
   }
 
   function renderOverview(swarm: SwarmDetail): void {
@@ -5146,6 +5441,7 @@ function initPanel(): void {
     const sig = [
       swarm.swarmId,
       swarm.runKind ?? 'swarm',
+      swarm.isActive ? '1' : '0',
       swarm.title,
       swarm.totalMessageCount,
       swarm.plan?.goalTitle ?? '',
@@ -5153,13 +5449,17 @@ function initPanel(): void {
       JSON.stringify(swarm.plan?.tasks ?? {}),
       (swarm.plan?.threads ?? []).map((t) => `${t.id}:${t.title}:${t.goal}:${t.tasks.join(',')}`).join(';'),
       swarm.members
-        .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+        .map(
+          (m) =>
+            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.memberOrigin ?? ''}`
+        )
         .join(';'),
       escalateMsgs.length,
       stallMsgs.length,
       lastMsg ? `${lastMsg.seq}:${lastMsg.agent}:${lastMsg.text.slice(0, 120)}` : '0',
       screenshots.map((s) => `${s.seq}:${s.path}:${s.caption}`).join(';'),
-      [...state.expandedThreadIds].sort().join(',')
+      [...state.expandedThreadIds].sort().join(','),
+      state.overviewShowAllParallel ? '1' : '0'
     ].join('|')
 
     if (sig === state.lastOverviewSignature) {
@@ -5169,33 +5469,48 @@ function initPanel(): void {
     state.lastOverviewSignature = sig
 
     const latestByAgent = buildLatestMessageByAgent(swarm.messages)
+    const sortedMsgs = [...swarm.messages].sort((a, b) => a.seq - b.seq)
     const coordinator =
-      swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
-    const workers = swarm.members.filter((m) => m !== coordinator)
-    const progress = computePhaseProgress(swarm.plan, workers)
+      swarm.members.find((m) => isOrchestratorOrCoordinator(m) && m.memberOrigin !== 'parallel') ??
+      swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ??
+      null
+    const allWorkers = swarm.members.filter((m) => m !== coordinator)
+    const parallelSubagents = isParallel
+      ? allWorkers
+      : allWorkers.filter((m) => m.memberOrigin === 'parallel')
+    const swarmWorkers = isParallel
+      ? []
+      : allWorkers.filter((m) => m.memberOrigin !== 'parallel')
+    const isHybrid = !isParallel && parallelSubagents.length > 0
 
-    // 1. GOAL Card
-    const goalTitle = swarm.plan?.goalTitle || swarm.title || swarm.swarmId
-    const goalLine = swarm.plan?.goalLine || ''
-    const goalHtml = `
-      <div class="surface-card">
-        <div class="section-label"><span>Goal</span></div>
-        <h3 class="goal-title">${escapeHtml(goalTitle)}</h3>
-        ${goalLine ? `<p class="goal-line">${escapeHtml(goalLine)}</p>` : ''}
-      </div>
-    `
+    const swarmProgress = computePhaseProgress(swarm.plan, swarmWorkers)
+    const excludedParallelNames = new Set(parallelSubagents.map((m) => m.name))
+    const swarmPlanTaskCount = swarm.plan
+      ? Object.keys(swarm.plan.tasks).filter((k) => !excludedParallelNames.has(k)).length
+      : 0
+    const swarmTotalTasks =
+      swarmProgress.threads.length > 0
+        ? swarmProgress.threads.reduce((sum, t) => sum + t.totalCount, 0)
+        : Math.max(swarmPlanTaskCount, swarmWorkers.length)
+    const swarmDoneTasks =
+      swarmProgress.threads.length > 0
+        ? swarmProgress.threads.reduce((sum, t) => sum + t.doneCount, 0)
+        : swarmWorkers.filter((w) => isMemberDone(w)).length
 
-    // 2. Running N Card (both Swarm & Parallel: briefzinho + agent pill + formatted model badge)
-    const runningWorkers = workers
-      .filter((w) => {
-        const p = classifyMemberPhase(w)
-        return p === 'working' || p === 'waiting'
-      })
-      .sort((a, b) => {
-        const aw = isMemberWorking(a) ? 0 : 1
-        const bw = isMemberWorking(b) ? 0 : 1
-        return aw !== bw ? aw - bw : a.name.localeCompare(b.name)
-      })
+    const parallelDoneCount = parallelSubagents.filter((m) => isMemberDone(m)).length
+    const totalTasks = isParallel
+      ? parallelSubagents.length
+      : isHybrid
+        ? swarmTotalTasks + parallelSubagents.length
+        : swarmTotalTasks
+    const doneTasks = isParallel
+      ? parallelDoneCount
+      : isHybrid
+        ? swarmDoneTasks + parallelDoneCount
+        : swarmDoneTasks
+    const runningCount = allWorkers.filter((w) => isMemberWorking(w)).length
+    const waitingCount = allWorkers.filter((w) => !isMemberDone(w) && w.phase === 'waiting').length
+    const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
 
     const alertBadgesHtml = isParallel
       ? ''
@@ -5210,222 +5525,226 @@ function initPanel(): void {
           .filter(Boolean)
           .join('')
 
-    let runningHtml = ''
-    if (runningWorkers.length > 0) {
-      const rows = runningWorkers
-        .map((w) => {
-          const working = isMemberWorking(w)
-          const brief = resolveMemberBrief(swarm, w, latestByAgent, 96) || w.name
-          const modelLabel = formatModelLabel(w.model)
-          return `
-            <div class="running-row">
-              <span class="running-ring ${working ? 'is-working' : ''}">${renderSpinnerRingSvg(working)}</span>
-              <span class="running-task" title="${escapeHtml(brief)}">${escapeHtml(brief)}</span>
-              <span class="running-row-right">
-                <button type="button" class="worker-pill-btn" data-jump-member="${escapeHtml(w.name)}" title="Open @${escapeHtml(w.name)}">
-                  ${renderBeeAvatarSvg(w.name, w.role, { size: 15, activeDot: working })}
-                  <span class="worker-pill-name">${escapeHtml(w.name)}</span>
-                </button>
-                ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
-              </span>
-            </div>
-          `
-        })
-        .join('')
+    // 1. Compact GOAL strip (title + 1 short line + N running · X/Y done)
+    const goalTitle = swarm.plan?.goalTitle || swarm.title || swarm.swarmId
+    const goalLine = swarm.plan?.goalLine || ''
+    const counterParts: string[] = []
+    if (runningCount > 0) {
+      counterParts.push(`<span class="progress-working-count">${runningCount} running</span>`)
+    } else if (waitingCount > 0) {
+      counterParts.push(`${waitingCount} waiting`)
+    }
+    counterParts.push(`${doneTasks}/${totalTasks} done`)
 
-      runningHtml = `
-        <div class="surface-card">
-          <div class="running-card-head">
-            <span class="running-card-title">Running ${runningWorkers.length}</span>
+    const goalHtml = `
+      <div class="surface-card overview-goal-strip">
+        <div class="overview-goal-top">
+          <span class="overview-goal-label-group">
+            <span class="overview-goal-label">Goal</span>
             ${alertBadgesHtml ? `<span class="running-alert-group">${alertBadgesHtml}</span>` : ''}
+          </span>
+          <span class="overview-goal-counter">
+            ${renderProgressRingSvg(pct, 13, runningCount > 0 && doneTasks === 0 ? 'var(--agy-blue)' : 'var(--agy-green)')}
+            <span>${counterParts.join(' · ')}</span>
+          </span>
+        </div>
+        <h3 class="goal-title" title="${escapeHtml(goalTitle)}">${escapeHtml(goalTitle)}</h3>
+        ${goalLine ? `<p class="goal-line" title="${escapeHtml(goalLine)}">${escapeHtml(goalLine)}</p>` : ''}
+      </div>
+    `
+
+    // 2. Main Visual Graph + Tasks Section (adapts cleanly to Parallel, Hybrid, or Pure Swarm)
+    let bodySectionsHtml = ''
+
+    if (isParallel) {
+      // Pure Parallel: Fan-out Graph directly on Overview (interactive lanes, no duplicate list below)
+      const fanout = buildFanoutLayout(swarm.members, swarm.plan)
+      const fanoutHtml = buildFanoutMarkup(fanout, {
+        maxVisible: 6,
+        showAllToggle: true,
+        showAllExpanded: state.overviewShowAllParallel,
+        clickAttr: 'data-jump-member',
+        hideLegend: true
+      })
+
+      bodySectionsHtml = `
+        <div class="surface-card overview-graph-card">
+          <div class="overview-graph-head">
+            <span class="overview-graph-title">
+              <span>Fan-out</span>
+              <span class="overview-graph-sub">${fanout.lanes.length} ${fanout.lanes.length === 1 ? 'task' : 'tasks'}</span>
+            </span>
+            <span class="overview-graph-actions">
+              <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+            </span>
           </div>
-          <div class="running-list">${rows}</div>
+          ${fanoutHtml}
         </div>
       `
-    } else if (alertBadgesHtml) {
-      runningHtml = `
-        <div class="surface-card" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;">
-          <span class="goal-line">Needs attention</span>
-          <span class="running-alert-group">${alertBadgesHtml}</span>
+    } else {
+      // Swarm or Hybrid: Compact Hive Graph directly on Overview (excluding parallel subagents)
+      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, undefined, {
+        excludeParallelSubagents: true
+      })
+      const hiveCardHtml = `
+        <div class="surface-card overview-graph-card">
+          <div class="overview-graph-head">
+            <span class="overview-graph-title">
+              <span>Hive</span>
+              <span class="overview-graph-sub">${hive.totalTasksDone}/${hive.totalTasksCount} done</span>
+            </span>
+            <span class="overview-graph-actions">
+              <button type="button" class="mini-btn" data-open-mentions="true" title="Open Mentions handoff graph">Mentions</button>
+              <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+            </span>
+          </div>
+          <div class="overview-hive-body">
+            ${buildHiveSvgMarkup(hive, false, 'overview')}
+          </div>
         </div>
       `
+
+      const sortedSwarmWorkers = [...swarmWorkers].sort((a, b) => {
+        const diff = phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b))
+        return diff !== 0 ? diff : a.name.localeCompare(b.name)
+      })
+      const swarmActiveCount = swarmWorkers.filter((w) => {
+        const p = classifyMemberPhase(w)
+        return p === 'working' || p === 'waiting'
+      }).length
+
+      const coordName = coordinator?.name || 'coordinator'
+      const coordModelLabel = coordinator ? formatModelLabel(coordinator.model) : ''
+      const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
+      const coordSnippet = coordMsg
+        ? summarizeBubbleText(coordMsg.text, 96)
+        : coordinator?.taskBrief?.trim() || goalLine || 'Coordinating swarm tasks'
+      const coordCardHtml = `
+        <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}" title="Open @${escapeHtml(coordName)}">
+          ${renderBeeAvatarSvg(coordName, 'coordinator', {
+            size: 32,
+            activeDot: coordinator ? isMemberWorking(coordinator) : false
+          })}
+          <div class="coord-card-body">
+            <div class="coord-card-head">
+              <span class="coord-card-name">Coordinator</span>
+              ${coordModelLabel ? `<span class="model-badge" title="${escapeHtml(coordModelLabel)}">${escapeHtml(coordModelLabel)}</span>` : ''}
+            </div>
+            <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
+          </div>
+        </button>
+      `
+
+      if (isHybrid) {
+        // Hybrid block 1: Swarm · Threads & Workers
+        const swarmWorkerRowsHtml = sortedSwarmWorkers
+          .map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false))
+          .join('')
+        const swarmMeta =
+          swarmActiveCount > 0
+            ? `${swarmActiveCount} active · ${swarmDoneTasks}/${swarmTotalTasks} done`
+            : `${swarmDoneTasks}/${swarmTotalTasks} done`
+
+        const swarmSectionHtml = `
+          <div class="overview-section">
+            <div class="overview-section-head">
+              <span class="overview-section-title">
+                <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
+                <span>Threads &amp; Workers</span>
+              </span>
+              <span class="overview-section-meta">${escapeHtml(swarmMeta)}</span>
+            </div>
+            ${renderOverviewThreadsHtml(swarmProgress.threads, false)}
+            ${swarmWorkerRowsHtml ? `<div class="agent-task-list">${swarmWorkerRowsHtml}</div>` : ''}
+            ${coordCardHtml}
+          </div>
+        `
+
+        // Hybrid block 2: Parallel · Independent Tasks (N) (all active + up to 5 completed, with Show all N)
+        const activeParallel = parallelSubagents
+          .filter((m) => {
+            const p = classifyMemberPhase(m)
+            return p === 'working' || p === 'waiting'
+          })
+          .sort((a, b) => phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b)))
+        const completedParallel = parallelSubagents.filter((m) => {
+          const p = classifyMemberPhase(m)
+          return p !== 'working' && p !== 'waiting'
+        })
+        const maxCompletedPreview = 5
+        const visibleParallel = state.overviewShowAllParallel
+          ? [...activeParallel, ...completedParallel]
+          : [...activeParallel, ...completedParallel.slice(0, maxCompletedPreview)]
+        const hasHiddenParallel = completedParallel.length > maxCompletedPreview
+        const parallelRunningCount = parallelSubagents.filter((m) => isMemberWorking(m)).length
+        const parallelMeta =
+          parallelRunningCount > 0
+            ? `${parallelRunningCount} running · ${parallelDoneCount}/${parallelSubagents.length} done`
+            : `${parallelDoneCount}/${parallelSubagents.length} done`
+
+        const parallelToggleBtn = hasHiddenParallel
+          ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${state.overviewShowAllParallel ? 'Show less' : `Show all ${parallelSubagents.length}`}</button>`
+          : ''
+
+        const parallelSectionHtml = `
+          <div class="overview-section">
+            <div class="overview-section-head">
+              <span class="overview-section-title">
+                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
+                <span>Independent Tasks (${parallelSubagents.length})</span>
+              </span>
+              <span class="overview-section-meta">${escapeHtml(parallelMeta)}</span>
+            </div>
+            <div class="agent-task-list">
+              ${visibleParallel.map((m) => renderOverviewAgentRow(swarm, m, latestByAgent, true)).join('')}
+            </div>
+            ${parallelToggleBtn}
+          </div>
+        `
+
+        bodySectionsHtml = `${hiveCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
+      } else {
+        // Pure Swarm: Hive -> Running / Tasks (always visible) -> Threads -> Coordinator
+        const tasksTitle = swarmActiveCount > 0 ? `Running ${swarmActiveCount}` : 'Tasks'
+        const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} done`
+        const swarmRowsHtml =
+          sortedSwarmWorkers.length > 0
+            ? `<div class="agent-task-list">${sortedSwarmWorkers.map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false)).join('')}</div>`
+            : '<div class="muted-note">No workers assigned yet.</div>'
+
+        const tasksSectionHtml = `
+          <div class="overview-section">
+            <div class="overview-section-head">
+              <span class="overview-section-title">${escapeHtml(tasksTitle)}</span>
+              <span class="overview-section-meta">${escapeHtml(tasksMeta)}</span>
+            </div>
+            ${swarmRowsHtml}
+          </div>
+        `
+
+        const threadsSectionHtml = renderOverviewThreadsHtml(swarmProgress.threads, true)
+
+        const coordinatorSectionHtml = `
+          <div class="overview-section">
+            <div class="overview-section-head">
+              <span class="overview-section-title">Coordinator</span>
+            </div>
+            ${coordCardHtml}
+          </div>
+        `
+
+        bodySectionsHtml = `${hiveCardHtml}${tasksSectionHtml}${threadsSectionHtml}${coordinatorSectionHtml}`
+      }
     }
 
-    // 3. Compact Progress Bar (highlights active working count immediately)
-    const planTaskCount = swarm.plan ? Object.keys(swarm.plan.tasks).length : 0
-    const totalTasks =
-      progress.threads.length > 0
-        ? progress.threads.reduce((sum, t) => sum + t.totalCount, 0)
-        : Math.max(planTaskCount, workers.length)
-    const doneTasks =
-      progress.threads.length > 0
-        ? progress.threads.reduce((sum, t) => sum + t.doneCount, 0)
-        : workers.filter((w) => isMemberDone(w)).length
-    const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
-    const workingCount = workers.filter((w) => isMemberWorking(w)).length
-    const waitingCount = workers.filter((w) => !isMemberDone(w) && w.phase === 'waiting').length
-    const openThreads = progress.totalThreads - progress.completedThreads
-    const rightMetaParts: string[] = []
-    if (waitingCount > 0) rightMetaParts.push(`${waitingCount} waiting`)
-    if (openThreads > 0) rightMetaParts.push(`${openThreads} ${openThreads === 1 ? 'thread' : 'threads'} open`)
-
-    const progressLabelHtml =
-      workingCount > 0
-        ? `<span><span class="progress-working-count">${workingCount} working</span> · ${doneTasks} of ${totalTasks} done</span>`
-        : `<span>${doneTasks} of ${totalTasks} ${isParallel ? 'agents' : 'tasks'} done</span>`
-
-    const progressHtml = `
-      <div class="progress-summary-bar">
-        <span class="progress-summary-left">
-          ${renderProgressRingSvg(pct, 15, workingCount > 0 && doneTasks === 0 ? 'var(--agy-blue)' : 'var(--agy-green)')}
-          ${progressLabelHtml}
-        </span>
-        ${rightMetaParts.length > 0 ? `<span class="progress-summary-right">${escapeHtml(rightMetaParts.join(' · '))}</span>` : ''}
-      </div>
-    `
-
-    // 4. Threads Section (only if plan.threads.length > 0)
-    const threadsHtml =
-      progress.threads.length > 0
-        ? `
-          <div>
-            <div class="section-heading-plain"><span>Threads</span></div>
-            <div class="threads-stack">
-              ${progress.threads
-                .map((thread) => {
-                  const isDone = thread.status === 'done'
-                  const statusLabel = isDone ? 'Done' : 'Moving'
-                  const statusCls = isDone ? 'is-done' : thread.status === 'active' ? 'is-moving' : ''
-                  const expanded = state.expandedThreadIds.has(thread.id)
-                  const chipsHtml =
-                    expanded && thread.members.length > 0
-                      ? `
-                        <div class="thread-members-drawer">
-                          ${thread.members
-                            .map(
-                              (m) => `
-                                <button type="button" class="worker-pill-btn" data-jump-member="${escapeHtml(m.name)}">
-                                  ${renderBeeAvatarSvg(m.name, m.role, {
-                                    size: 14,
-                                    retired: isMemberDone(m),
-                                    activeDot: isMemberWorking(m)
-                                  })}
-                                  <span class="worker-pill-name">${escapeHtml(m.name)}</span>
-                                </button>
-                              `
-                            )
-                            .join('')}
-                        </div>
-                      `
-                      : ''
-                  return `
-                    <div class="thread-card">
-                      <button type="button" class="thread-card-btn" data-toggle-thread="${escapeHtml(thread.id)}" aria-expanded="${expanded ? 'true' : 'false'}">
-                        <div class="thread-head">
-                          <span class="thread-title">${escapeHtml(thread.title || thread.id)}</span>
-                          <span class="thread-status ${statusCls}">${statusLabel}</span>
-                        </div>
-                        ${thread.goal ? `<p class="thread-goal">${escapeHtml(thread.goal)}</p>` : ''}
-                        <div class="thread-bar-row">
-                          <div class="thread-track">
-                            <div class="thread-fill ${isDone ? 'is-done' : ''}" style="width:${Math.max(0, Math.min(100, thread.percent))}%"></div>
-                          </div>
-                          <span class="thread-count">${thread.doneCount}/${thread.totalCount}</span>
-                        </div>
-                      </button>
-                      ${chipsHtml}
-                    </div>
-                  `
-                })
-                .join('')}
-            </div>
-          </div>
-        `
-        : ''
-
-    // 5. The Team / Orchestrator & Agents Section
-    const coordName = coordinator?.name || (isParallel ? 'orchestrator' : 'coordinator')
-    const coordTitle = isParallel ? 'Orchestrator' : 'Coordinator'
-    const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
-    const coordSnippet = isParallel
-      ? coordinator?.taskBrief?.trim() ||
-        goalLine ||
-        (workingCount > 0
-          ? `${workingCount} working · ${doneTasks} of ${totalTasks} done`
-          : 'Orchestrating parallel agents')
-      : coordMsg
-        ? summarizeBubbleText(coordMsg.text, 90)
-        : goalLine || 'Coordinating swarm tasks'
-
-    const coordClickAttr =
-      isParallel && !coordinator
-        ? 'data-open-agents="true"'
-        : `data-jump-member="${escapeHtml(coordName)}"`
-
-    const workerTiles = workers
-      .map((w) => {
-        const retired = isMemberDone(w)
-        const working = isMemberWorking(w)
-        const modelLabel = formatModelLabel(w.model)
-        if (isParallel) {
-          const tileTitle = `Open @${w.name}${modelLabel ? ` (${modelLabel})` : ''}`
-          return `
-            <button type="button" class="team-tile" data-jump-member="${escapeHtml(w.name)}" title="${escapeHtml(tileTitle)}">
-              ${renderBeeAvatarSvg(w.name, w.role, { size: 22, retired, activeDot: working })}
-              <span class="team-tile-label">${escapeHtml(w.name)}</span>
-            </button>
-          `
-        }
-        return `
-          <button type="button" class="team-tile" data-overview-board-agent="${escapeHtml(w.name)}" title="Filter Board by @${escapeHtml(w.name)}">
-            ${renderBeeAvatarSvg(w.name, w.role, { size: 22, retired, activeDot: working })}
-            <span class="team-tile-label">${escapeHtml(w.name)}</span>
-          </button>
-        `
-      })
-      .join('')
-
-    const allTileHtml = isParallel
-      ? `
-          <button type="button" class="team-tile" data-open-agents="true" title="View all agents">
-            ${SVG_ALL_HIVE}
-            <span class="team-tile-label">All</span>
-          </button>
-        `
-      : `
-          <button type="button" class="team-tile" data-overview-board-agent="all" title="View all Board posts">
-            ${SVG_ALL_HIVE}
-            <span class="team-tile-label">All</span>
-          </button>
-        `
-
-    const teamHtml = `
-      <div>
-        <div class="section-heading-plain"><span>${isParallel ? 'Orchestrator &amp; Agents' : 'The team'}</span></div>
-        <div class="view-stack" style="gap: 8px;">
-          <button type="button" class="coord-card-btn" ${coordClickAttr}>
-            ${renderBeeAvatarSvg(coordName, 'coordinator', { size: 36, activeDot: isParallel && workingCount > 0 })}
-            <div class="coord-card-body">
-              <div class="coord-card-name">${coordTitle}</div>
-              <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
-            </div>
-          </button>
-          <div class="team-strip">
-            ${allTileHtml}
-            ${workerTiles}
-          </div>
-        </div>
-      </div>
-    `
-
-    // 6. Screenshots Timeline (strictly omitted when length === 0)
+    // Screenshots Timeline (strictly omitted when length === 0)
     const screenshotsHtml =
       screenshots.length > 0
         ? `
-          <div>
-            <div class="section-heading-plain">
-              <span>Screenshots</span>
-              <span class="tab-count">${screenshots.length}</span>
+          <div class="overview-section">
+            <div class="overview-section-head">
+              <span class="overview-section-title">Screenshots</span>
+              <span class="overview-section-meta">${screenshots.length}</span>
             </div>
             <div class="screenshots-grid" data-screenshots-grid="true">
               ${buildScreenshotsGridHtml(swarm)}
@@ -5434,7 +5753,7 @@ function initPanel(): void {
         `
         : ''
 
-    dom.overviewView.innerHTML = `${goalHtml}${runningHtml}${progressHtml}${threadsHtml}${teamHtml}${screenshotsHtml}`
+    dom.overviewView.innerHTML = `${goalHtml}${bodySectionsHtml}${screenshotsHtml}`
 
     if (screenshots.length > 0) {
       ensureScreenshotsLoaded(swarm)
@@ -6122,7 +6441,9 @@ function initPanel(): void {
       lastSeq ?? 0,
       swarm.plan?.goalTitle ?? '',
       swarm.plan?.tasks ? Object.keys(swarm.plan.tasks).sort().join(',') : '',
-      swarm.members.map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}`).join(','),
+      swarm.members
+        .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}`)
+        .join(','),
       (swarm.plan?.threads ?? []).map((t) => `${t.id}:${t.title}:${t.tasks.join(',')}`).join(';')
     ].join('|')
 
@@ -6130,21 +6451,36 @@ function initPanel(): void {
     state.lastGraphSvgSignature = svgSig
 
     if (state.graphMode === 'hive') {
-      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, cutoffSeq)
-      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive, false)
+      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, cutoffSeq, {
+        excludeParallelSubagents: true
+      })
+      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive, false, 'graph')
     } else {
       const graph = buildHandoffGraph(swarm.members, sortedMsgs, cutoffSeq)
       dom.graphSvgHost.innerHTML = buildMentionsSvgMarkup(graph)
     }
   }
 
-  function buildFanoutMarkup(fanout: FanoutLayout): string {
+  function buildFanoutMarkup(
+    fanout: FanoutLayout,
+    options?: {
+      maxVisible?: number | null
+      showAllToggle?: boolean
+      showAllExpanded?: boolean
+      clickAttr?: 'data-graph-member' | 'data-jump-member'
+      hideLegend?: boolean
+    }
+  ): string {
     const { orchestrator, lanes } = fanout
     const orchModelLabel = formatModelLabel(orchestrator.model)
+    const clickAttr = options?.clickAttr ?? 'data-graph-member'
+    const maxVisible = options?.maxVisible ?? null
+    const showAllExpanded = Boolean(options?.showAllExpanded)
+    const showAllToggle = Boolean(options?.showAllToggle)
 
     const metaParts: string[] = []
     if (orchestrator.workingCount > 0) {
-      metaParts.push(`<span class="is-working-num">${orchestrator.workingCount} working</span>`)
+      metaParts.push(`<span class="is-working-num">${orchestrator.workingCount} running</span>`)
     }
     if (orchestrator.waitingCount > 0) {
       metaParts.push(`${orchestrator.waitingCount} waiting`)
@@ -6152,7 +6488,7 @@ function initPanel(): void {
     metaParts.push(`${orchestrator.doneCount}/${orchestrator.totalCount} done`)
 
     const orchCardHtml = `
-      <button type="button" class="fanout-orch-card" data-graph-member="${escapeHtml(orchestrator.name)}" title="Inspect @${escapeHtml(orchestrator.name)}">
+      <button type="button" class="fanout-orch-card" ${clickAttr}="${escapeHtml(orchestrator.name)}" title="Inspect @${escapeHtml(orchestrator.name)}">
         ${renderBeeAvatarSvg(orchestrator.name, 'coordinator', {
           size: 30,
           activeDot: orchestrator.workingCount > 0
@@ -6167,18 +6503,41 @@ function initPanel(): void {
       </button>
     `
 
+    const legendHtml = options?.hideLegend
+      ? ''
+      : '<div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>'
+
     if (lanes.length === 0) {
       return `
         <div class="fanout-stage">
           ${orchCardHtml}
           <div class="muted-note" style="text-align:center;margin-top:8px;">No parallel subagents recorded yet.</div>
-          <div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>
+          ${legendHtml}
         </div>
       `
     }
 
+    let visibleLanes = lanes
+    let hasCollapsedLanes = false
+    if (maxVisible !== null && maxVisible > 0 && lanes.length > maxVisible) {
+      const activeLanes = lanes.filter(
+        (l) => l.phaseCategory === 'working' || l.phaseCategory === 'waiting'
+      )
+      const inactiveLanes = lanes.filter(
+        (l) => l.phaseCategory !== 'working' && l.phaseCategory !== 'waiting'
+      )
+      const cappedCount = Math.max(activeLanes.length, maxVisible)
+      hasCollapsedLanes = lanes.length > cappedCount
+      if (!showAllExpanded && hasCollapsedLanes) {
+        visibleLanes = [
+          ...activeLanes,
+          ...inactiveLanes.slice(0, Math.max(0, maxVisible - activeLanes.length))
+        ]
+      }
+    }
+
     // Hub-and-spoke SVG fan-out branches descending from Orchestrator to each independent lane
-    const branchLanes = lanes.slice(0, 12)
+    const branchLanes = visibleLanes.slice(0, 12)
     const count = branchLanes.length
     const rootX = 140
     const branchesSvg = branchLanes
@@ -6210,43 +6569,61 @@ function initPanel(): void {
       </svg>
     `
 
-    const lanesHtml = lanes
+    const lanesHtml = visibleLanes
       .map((lane) => {
-        const isWorking = lane.phaseCategory === 'working'
         const isDone = lane.phaseCategory === 'done'
-        const statusLabel = isWorking
-          ? 'Working'
-          : lane.phaseCategory === 'waiting'
-            ? 'Waiting'
-            : isDone
-              ? 'Done'
-              : 'Idle'
+        const statusLabel = formatPhaseStatusLabel(lane.phaseCategory)
         const modelLabel = formatModelLabel(lane.model)
         const briefText = lane.brief || ''
+        const roleLower = lane.role.trim().toLowerCase()
+        const hasSpecificRole =
+          Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
+        const primaryText = briefText || `@${lane.name}`
+        const handleText = briefText
+          ? hasSpecificRole
+            ? lane.role.trim()
+            : `@${lane.name}`
+          : hasSpecificRole && roleLower !== lane.name.toLowerCase()
+            ? lane.role.trim()
+            : ''
+
         return `
-          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" data-graph-member="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
-            <div class="fanout-lane-head">
-              ${renderBeeAvatarSvg(lane.name, lane.role, {
-                size: 22,
-                retired: isDone,
-                activeDot: isWorking
-              })}
-              <span class="fanout-lane-name">@${escapeHtml(lane.name)}</span>
-              <span class="fanout-status-badge is-${lane.phaseCategory}">${statusLabel}</span>
-            </div>
-            ${modelLabel ? `<div class="fanout-lane-subrow"><span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span></div>` : ''}
-            ${briefText ? `<div class="fanout-lane-brief">${escapeHtml(briefText)}</div>` : ''}
+          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" ${clickAttr}="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
+            <span class="agent-task-avatar">
+              ${renderBeeAvatarSvg(lane.name, lane.role, { size: 24, retired: isDone })}
+              ${renderAgentStatusDot(lane.phaseCategory)}
+            </span>
+            <span class="agent-task-content">
+              <span class="agent-task-top">
+                <span class="agent-task-title">${escapeHtml(primaryText)}</span>
+                <span class="fanout-status-badge is-${lane.phaseCategory}">${statusLabel}</span>
+              </span>
+              ${
+                handleText || modelLabel
+                  ? `<span class="agent-task-meta-row">
+                      ${handleText ? `<span class="agent-task-handle">${escapeHtml(handleText)}</span>` : '<span></span>'}
+                      ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+                    </span>`
+                  : ''
+              }
+            </span>
           </button>
         `
       })
       .join('')
+
+    const toggleHtml =
+      showAllToggle && hasCollapsedLanes
+        ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true" style="margin-top:6px;">${showAllExpanded ? 'Show less' : `Show all ${lanes.length}`}</button>`
+        : ''
 
     return `
       <div class="fanout-stage">
         ${orchCardHtml}
         ${connectorsHtml}
         <div class="fanout-lanes">${lanesHtml}</div>
-        <div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>
+        ${toggleHtml}
+        ${legendHtml}
       </div>
     `
   }
@@ -6369,9 +6746,11 @@ function initPanel(): void {
     return `${items}${overflowHtml}`
   }
 
-  function buildHiveSvgMarkup(hive: HiveLayout, isParallel = false): string {
+  function buildHiveSvgMarkup(hive: HiveLayout, isParallel = false, idPrefix = 'graph'): string {
     const allCells = [hive.center, ...hive.ring]
     const cellById = new Map(allCells.map((c) => [c.id, c]))
+    const msgMarkerId = `${idPrefix}-hive-arrow-msg`
+    const waitMarkerId = `${idPrefix}-hive-arrow-wait`
 
     const hexesSvg = allCells
       .map((cell) => {
@@ -6431,7 +6810,7 @@ function initPanel(): void {
               ? 'hive-edge-work'
               : 'hive-edge-wait'
         const marker =
-          edge.kind === 'waiting' ? 'url(#hive-arrow-wait)' : 'url(#hive-arrow-msg)'
+          edge.kind === 'waiting' ? `url(#${waitMarkerId})` : `url(#${msgMarkerId})`
         return `<line class="${cls}" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" marker-end="${marker}" />`
       })
       .join('')
@@ -6454,10 +6833,10 @@ function initPanel(): void {
     return `
       <svg class="hive-svg" viewBox="0 0 ${hive.width} ${hive.height}" role="img" aria-label="${isParallel ? 'Parallel Agents Hive view' : 'Swarm Hive view'}">
         <defs>
-          <marker id="hive-arrow-msg" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+          <marker id="${msgMarkerId}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--agy-blue)" />
           </marker>
-          <marker id="hive-arrow-wait" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+          <marker id="${waitMarkerId}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
             <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--agy-muted)" />
           </marker>
         </defs>

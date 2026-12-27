@@ -781,6 +781,10 @@ function buildDiscoveredRecordFromEntry(
     messageCount: entry.totalMessageCount
   }
 
+  const members: SwarmMember[] = entry.members.map((member) =>
+    member.memberOrigin ? member : { ...member, memberOrigin: 'swarm' }
+  )
+
   const detail: SwarmDetail = {
     swarmId: entry.swarmId,
     title: entry.title,
@@ -792,7 +796,7 @@ function buildDiscoveredRecordFromEntry(
     isActive,
     matchesWorkspace,
     plan: entry.plan,
-    members: entry.members,
+    members,
     messages: entry.messages,
     totalMessageCount: entry.totalMessageCount,
     messagesTruncated: entry.messagesTruncated,
@@ -892,14 +896,11 @@ async function parseSwarmCandidate(
     : { title: null, members: [] }
   const plan = planText ? parsePlanJson(planText) : null
   const membersWithBriefs: SwarmMember[] = parsedMembers.members.map((member) => {
-    if (member.taskBrief) {
-      return member
-    }
     const planTask = plan?.tasks[member.name]
-    if (typeof planTask === 'string' && planTask.trim().length > 0) {
-      return { ...member, taskBrief: planTask.trim() }
+    if (!member.taskBrief && typeof planTask === 'string' && planTask.trim().length > 0) {
+      return { ...member, taskBrief: planTask.trim(), memberOrigin: 'swarm' }
     }
-    return member
+    return { ...member, memberOrigin: 'swarm' }
   })
   const parsedBoard = boardText
     ? parseBoardJsonl(boardText)

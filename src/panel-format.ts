@@ -126,6 +126,7 @@ export interface BuildHiveLayoutOptions {
   isParallel?: boolean
   centerLabel?: string
   teamLabel?: string
+  excludeParallelSubagents?: boolean
 }
 
 export interface HiveLayout {
@@ -1183,8 +1184,16 @@ export function buildHiveLayout(
   const MAX_HEX_MEMBERS = 6
 
   const isParallel = Boolean(options?.isParallel)
+  const excludeParallel = Boolean(options?.excludeParallelSubagents)
   const centerLabel = options?.centerLabel?.trim() || (isParallel ? 'Orchestrator' : 'Coordinator')
   const teamLabel = options?.teamLabel?.trim() || (isParallel ? 'Parallel Agents' : 'Team')
+
+  const effectiveMembers = excludeParallel
+    ? members.filter((m) => m.memberOrigin !== 'parallel')
+    : members
+  const excludedParallelNames = excludeParallel
+    ? new Set(members.filter((m) => m.memberOrigin === 'parallel').map((m) => m.name))
+    : null
 
   const allSortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
   const minSeq = allSortedMessages.length > 0 ? allSortedMessages[0].seq : null
@@ -1199,22 +1208,24 @@ export function buildHiveLayout(
   const activeMaxSeq = latestMessage ? latestMessage.seq : null
 
   const coordinatorMember =
-    members.find((m) => {
+    effectiveMembers.find((m) => {
       const r = m.role.toLowerCase()
       return r === 'coordinator' || r === 'orchestrator'
     }) ??
-    members.find((m) => {
+    effectiveMembers.find((m) => {
       const n = m.name.toLowerCase()
       return n === 'coordinator' || n === 'orchestrator'
     }) ??
     null
 
-  const workers = members.filter((m) => m !== coordinatorMember)
+  const workers = effectiveMembers.filter((m) => m !== coordinatorMember)
 
   // Compute task totals (prefer plan threads/tasks when present, fall back to workers)
   const workerDoneCount = workers.filter((w) => isMemberDone(w)).length
   const progress = computePhaseProgress(plan, workers)
-  const planTaskKeys = plan ? Object.keys(plan.tasks) : []
+  const planTaskKeys = plan
+    ? Object.keys(plan.tasks).filter((key) => !excludedParallelNames?.has(key))
+    : []
   const totalTasksCount =
     progress.threads.length > 0
       ? progress.threads.reduce((acc, t) => acc + t.totalCount, 0)

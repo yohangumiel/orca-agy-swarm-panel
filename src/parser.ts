@@ -610,7 +610,8 @@ export function enforceSnapshotBudget(
             : null,
           members: snapshot.activeSwarm.members.map((m) => ({
             ...m,
-            ...(m.taskBrief !== undefined ? { taskBrief: m.taskBrief } : {})
+            ...(m.taskBrief !== undefined ? { taskBrief: m.taskBrief } : {}),
+            ...(m.memberOrigin !== undefined ? { memberOrigin: m.memberOrigin } : {})
           })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,
