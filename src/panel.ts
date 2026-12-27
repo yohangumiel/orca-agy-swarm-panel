@@ -11,7 +11,6 @@ import type {
   TranscriptStep
 } from './protocol'
 import {
-  buildFanoutLayout,
   buildHandoffGraph,
   buildHiveLayout,
   buildParallelReplayEvents,
@@ -32,7 +31,6 @@ import {
   renderBoardMarkdownHtml
 } from './panel-format'
 import type {
-  FanoutLayout,
   HandoffGraph,
   HandoffGraphNode,
   HiveHexCell,
@@ -56,7 +54,8 @@ import {
   renderSwarmCycleDiagramSvg
 } from './flow-diagrams'
 
-type PanelTab = 'overview' | 'board' | 'members' | 'graph' | 'room'
+type PanelTab = 'overview' | 'board' | 'members'
+type OverviewViewMode = 'flow' | 'room' | 'hive'
 type GraphMode = 'hive' | 'mentions'
 type OverviewDiagramLayer = 'auto' | 'swarm' | 'parallel'
 type ReplaySpeed = 1 | 2 | 4
@@ -91,6 +90,8 @@ interface PanelUiState {
   error: string | null
   activeTab: PanelTab
   lastRenderedTab: PanelTab | null
+  overviewViewMode: OverviewViewMode
+  lastRenderedOverviewMode: OverviewViewMode | null
   popoverOpen: boolean
   showOtherWorkspacesOverride: boolean
   historySearchQuery: string
@@ -118,12 +119,12 @@ interface PanelUiState {
   showTranscriptThinking: boolean
   transcriptExpanded: boolean
   transcriptCopiedFeedback: boolean
-  // Graph state (Swarm: Hive | Mentions; Parallel: Fan-out)
+  // Colmeia state (Swarm: Hive | Mentions inside Agora)
   graphMode: GraphMode
   replayStepIndex: number | null
   replayPlaying: boolean
   replaySpeed: ReplaySpeed
-  // Room tab state (top-level interactive 2D stage for Swarm & Parallel)
+  // Sala state (interactive 2D stage inside Agora for Swarm & Parallel)
   roomReplayStepIndex: number | null
   roomReplayPlaying: boolean
   roomReplaySpeed: ReplaySpeed
@@ -163,12 +164,8 @@ interface PanelDomRefs {
   tabOverviewBtn: HTMLButtonElement
   tabBoardBtn: HTMLButtonElement
   tabMembersBtn: HTMLButtonElement
-  tabGraphBtn: HTMLButtonElement
-  tabRoomBtn: HTMLButtonElement
   tabBoardCount: HTMLElement
-  tabMembersLabel: HTMLElement
   tabMembersCount: HTMLElement
-  tabGraphLabel: HTMLElement
   main: HTMLElement
   bannerHost: HTMLElement
   loadingView: HTMLElement
@@ -178,6 +175,11 @@ interface PanelDomRefs {
   emptySearchWrap: HTMLElement
   emptySearchInput: HTMLInputElement
   emptyList: HTMLElement
+  agoraPanel: HTMLElement
+  agoraModeBar: HTMLElement
+  agoraModeFlowBtn: HTMLButtonElement
+  agoraModeRoomBtn: HTMLButtonElement
+  agoraModeHiveBtn: HTMLButtonElement
   overviewView: HTMLElement
   boardView: HTMLElement
   boardSearchInput: HTMLInputElement
@@ -222,7 +224,7 @@ interface PanelDomRefs {
   diagramModal: HTMLElement
 }
 
-const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members', 'graph', 'room']
+const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members']
 const BOARD_KIND_OPTIONS: readonly BoardKindFilter[] = ['all', 'brief', 'done', 'stall', 'escalate']
 const REPLAY_INTERVAL_MS: Readonly<Record<ReplaySpeed, number>> = {
   1: 1200,
@@ -678,6 +680,29 @@ select:focus-visible,
 
 .tab-btn.is-active .tab-count {
   color: var(--agy-muted);
+}
+
+/* Mode selector bar inside Agora ([ Fluxo | Sala | Colmeia ]) */
+.agora-mode-bar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.agora-mode-switch {
+  display: flex;
+  width: 100%;
+}
+
+.agora-mode-switch .seg-btn {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Main scroll container */
@@ -3437,7 +3462,7 @@ function applyTheme(colorScheme: 'light' | 'dark'): void {
 function getErrorMessage(err: unknown): string {
   if (err instanceof Error && err.message) return err.message
   if (typeof err === 'string' && err) return err
-  return 'Request failed'
+  return 'Falha na requisição'
 }
 
 function transcriptKey(swarmId: string, memberName: string): string {
@@ -3466,7 +3491,7 @@ function isOrchestratorOrCoordinator(member: { name: string; role?: string }): b
 
 function getVisibleTabs(swarm: SwarmDetail | null): readonly PanelTab[] {
   return isParallelRun(swarm)
-    ? (['overview', 'members', 'graph', 'room'] as const)
+    ? (['overview', 'members'] as const)
     : TAB_ORDER
 }
 
@@ -3513,10 +3538,19 @@ function renderAgentStatusDot(phaseCategory: 'working' | 'waiting' | 'done' | 'u
 }
 
 function formatPhaseStatusLabel(phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'): string {
-  if (phaseCategory === 'working') return 'Running'
-  if (phaseCategory === 'waiting') return 'Waiting'
-  if (phaseCategory === 'done') return 'Done'
-  return 'Idle'
+  if (phaseCategory === 'working') return 'Em andamento'
+  if (phaseCategory === 'waiting') return 'Aguardando'
+  if (phaseCategory === 'done') return 'Concluído'
+  return 'Inativo'
+}
+
+function formatBoardKindLabel(kind: BoardKindFilter): string {
+  if (kind === 'all') return 'Todos os tipos'
+  if (kind === 'brief') return 'Brief'
+  if (kind === 'done') return 'Concluído'
+  if (kind === 'stall') return 'Travado'
+  if (kind === 'escalate') return 'Escalonado'
+  return kind
 }
 
 function phaseOrderWeight(phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'): number {
@@ -3611,22 +3645,20 @@ function buildShellDom(): PanelDomRefs {
         </button>
         <div class="header-right">
           <span class="run-kind-tag is-hidden" data-ref="runKindTag"></span>
-          <span class="header-status" data-ref="statusIndicator"><span class="status-dot"></span><span data-ref="statusText">Loading</span></span>
-          <button type="button" class="icon-ghost-btn" data-ref="refreshBtn" title="Refresh" aria-label="Refresh">${SVG_REFRESH}</button>
+          <span class="header-status" data-ref="statusIndicator"><span class="status-dot"></span><span data-ref="statusText">Carregando</span></span>
+          <button type="button" class="icon-ghost-btn" data-ref="refreshBtn" title="Atualizar" aria-label="Atualizar">${SVG_REFRESH}</button>
         </div>
       </div>
-      <div class="swarm-popover is-hidden" data-ref="popover" role="menu" aria-label="Switch run"></div>
-      <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Run views">
-        <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Overview</button>
-        <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Board <span class="tab-count" data-ref="tabBoardCount"></span></button>
-        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members"><span data-ref="tabMembersLabel">Members</span> <span class="tab-count" data-ref="tabMembersCount"></span></button>
-        <button type="button" class="tab-btn" id="tab-graph" role="tab" aria-selected="false" aria-controls="panel-graph" tabindex="-1" data-tab="graph"><span data-ref="tabGraphLabel">Graph</span></button>
-        <button type="button" class="tab-btn" id="tab-room" role="tab" aria-selected="false" aria-controls="panel-room" tabindex="-1" data-tab="room">Room</button>
+      <div class="swarm-popover is-hidden" data-ref="popover" role="menu" aria-label="Trocar execução"></div>
+      <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Abas do painel">
+        <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Agora</button>
+        <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Mural <span class="tab-count" data-ref="tabBoardCount"></span></button>
+        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members">Agentes <span class="tab-count" data-ref="tabMembersCount"></span></button>
       </nav>
     </header>
     <main class="panel-main" data-ref="main">
       <div data-ref="bannerHost"></div>
-      <section class="skeleton-stack" data-ref="loadingView" aria-label="Loading Swarm">
+      <section class="skeleton-stack" data-ref="loadingView" aria-label="Carregando painel">
         <div class="skeleton-block" style="height: 68px;"></div>
         <div class="skeleton-block" style="height: 92px;"></div>
         <div class="skeleton-block" style="height: 80px;"></div>
@@ -3636,18 +3668,81 @@ function buildShellDom(): PanelDomRefs {
         <div data-ref="emptyHero"></div>
         <div class="search-box is-hidden" data-ref="emptySearchWrap">
           <span class="search-box-icon">${SVG_SEARCH}</span>
-          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Search runs" aria-label="Search runs" />
+          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Buscar histórico" aria-label="Buscar histórico" />
         </div>
         <div class="view-stack" data-ref="emptyList"></div>
       </section>
-      <section class="is-hidden view-stack" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-ref="overviewView"></section>
+      <section class="is-hidden view-stack" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-ref="agoraPanel">
+        <div class="agora-mode-bar" data-ref="agoraModeBar" role="group" aria-label="Modo de visualização">
+          <div class="segmented-control agora-mode-switch">
+            <button type="button" class="seg-btn is-active" data-ref="agoraModeFlowBtn" data-agora-mode="flow" aria-pressed="true">Fluxo</button>
+            <button type="button" class="seg-btn" data-ref="agoraModeRoomBtn" data-agora-mode="room" aria-pressed="false">Sala</button>
+            <button type="button" class="seg-btn" data-ref="agoraModeHiveBtn" data-agora-mode="hive" aria-pressed="false">Colmeia</button>
+          </div>
+        </div>
+        <div class="view-stack" data-ref="overviewView"></div>
+        <div class="is-hidden view-stack" data-ref="graphView">
+          <div class="graph-controls" data-ref="graphControls">
+            <div class="replay-row" data-ref="graphReplayRow">
+              <button type="button" class="replay-btn" data-ref="graphReplayStartBtn" title="Ir para o início" aria-label="Ir para o início">|&lt;</button>
+              <button type="button" class="replay-btn" data-ref="graphReplayPrevBtn" title="Post anterior" aria-label="Post anterior">&lt;</button>
+              <button type="button" class="replay-btn" data-ref="graphReplayPlayBtn" title="Reproduzir ou pausar" aria-label="Reproduzir replay">▶</button>
+              <button type="button" class="replay-btn" data-ref="graphReplayNextBtn" title="Próximo post" aria-label="Próximo post">&gt;</button>
+              <input type="range" class="replay-slider" data-ref="graphReplaySlider" min="0" max="0" step="1" value="0" aria-label="Linha do tempo do replay" />
+              <button type="button" class="replay-live-btn" data-ref="graphReplayLiveBtn" aria-pressed="true" title="Voltar ao vivo"><span class="replay-live-dot"></span><span>Ao vivo</span></button>
+            </div>
+            <div class="graph-subbar">
+              <span class="graph-posts-label" data-ref="graphPostsLabel">0 posts</span>
+              <div class="graph-right-tools">
+                <div class="segmented-control" role="group" aria-label="Modo da colmeia">
+                  <button type="button" class="seg-btn is-active" data-ref="graphModeHiveBtn" data-graph-mode="hive">Colmeia</button>
+                  <button type="button" class="seg-btn" data-ref="graphModeMentionsBtn" data-graph-mode="mentions">Menções</button>
+                </div>
+                <select class="speed-select" data-ref="graphSpeedSelect" aria-label="Velocidade do replay" title="Velocidade do replay">
+                  <option value="1">1x</option>
+                  <option value="2">2x</option>
+                  <option value="4">4x</option>
+                </select>
+              </div>
+            </div>
+            <div class="graph-caption is-hidden" data-ref="graphCaption" title="Clique para abrir este post no Mural"></div>
+          </div>
+          <div class="graph-svg-stage" data-ref="graphSvgHost"></div>
+        </div>
+        <div class="is-hidden view-stack" data-ref="roomView">
+          <div class="room-controls">
+            <div class="replay-row" data-ref="roomReplayRow">
+              <button type="button" class="replay-btn" data-ref="roomReplayStartBtn" title="Ir para o início" aria-label="Ir para o início">|&lt;</button>
+              <button type="button" class="replay-btn" data-ref="roomReplayPrevBtn" title="Passo anterior" aria-label="Passo anterior">&lt;</button>
+              <button type="button" class="replay-btn" data-ref="roomReplayPlayBtn" title="Reproduzir ou pausar" aria-label="Reproduzir replay">▶</button>
+              <button type="button" class="replay-btn" data-ref="roomReplayNextBtn" title="Próximo passo" aria-label="Próximo passo">&gt;</button>
+              <input type="range" class="replay-slider" data-ref="roomReplaySlider" min="0" max="0" step="1" value="0" aria-label="Linha do tempo da sala" />
+              <select class="speed-select" data-ref="roomSpeedSelect" aria-label="Velocidade do replay" title="Velocidade do replay">
+                <option value="1">1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
+              <button type="button" class="replay-live-btn" data-ref="roomReplayLiveBtn" aria-pressed="true" title="Voltar ao vivo"><span class="replay-live-dot"></span><span>Ao vivo</span></button>
+            </div>
+            <div class="room-subbar">
+              <span class="room-mode-subtitle" data-ref="roomModeSubtitle"></span>
+              <span class="graph-posts-label" data-ref="roomStepLabel"></span>
+            </div>
+            <div class="graph-caption is-hidden" data-ref="roomCaption"></div>
+          </div>
+          <div class="room-stage-wrap">
+            <canvas class="room-canvas" data-ref="roomCanvas"></canvas>
+            <div class="room-footer" data-ref="roomFooter"></div>
+          </div>
+        </div>
+      </section>
       <section class="is-hidden view-stack" id="panel-board" role="tabpanel" aria-labelledby="tab-board" data-ref="boardView">
         <div class="search-bar-row">
           <div class="search-box">
             <span class="search-box-icon">${SVG_SEARCH}</span>
-            <input type="search" class="search-input" data-ref="boardSearchInput" placeholder="Search" aria-label="Search board messages" />
+            <input type="search" class="search-input" data-ref="boardSearchInput" placeholder="Buscar no mural" aria-label="Buscar no mural" />
           </div>
-          <button type="button" class="filter-icon-btn" data-ref="boardFilterBtn" aria-expanded="false" title="Filters & options" aria-label="Filters">${SVG_FILTER}</button>
+          <button type="button" class="filter-icon-btn" data-ref="boardFilterBtn" aria-expanded="false" title="Filtros" aria-label="Filtros">${SVG_FILTER}</button>
         </div>
         <div class="active-filter-pills is-hidden" data-ref="boardActivePills"></div>
         <div class="filter-drawer is-hidden" data-ref="boardFilterDrawer"></div>
@@ -3657,66 +3752,12 @@ function buildShellDom(): PanelDomRefs {
       <section class="is-hidden view-stack" id="panel-members" role="tabpanel" aria-labelledby="tab-members" data-ref="membersView">
         <div class="search-box">
           <span class="search-box-icon">${SVG_SEARCH}</span>
-          <input type="search" class="search-input" data-ref="membersSearchInput" placeholder="Search members" aria-label="Search members" />
+          <input type="search" class="search-input" data-ref="membersSearchInput" placeholder="Buscar agentes" aria-label="Buscar agentes" />
         </div>
         <div class="view-stack" data-ref="membersList"></div>
       </section>
-      <section class="is-hidden view-stack" id="panel-graph" role="tabpanel" aria-labelledby="tab-graph" data-ref="graphView">
-        <div class="graph-controls" data-ref="graphControls">
-          <div class="replay-row" data-ref="graphReplayRow">
-            <button type="button" class="replay-btn" data-ref="graphReplayStartBtn" title="Jump to start" aria-label="Jump to start">|&lt;</button>
-            <button type="button" class="replay-btn" data-ref="graphReplayPrevBtn" title="Previous post" aria-label="Previous post">&lt;</button>
-            <button type="button" class="replay-btn" data-ref="graphReplayPlayBtn" title="Play or pause replay" aria-label="Play replay">▶</button>
-            <button type="button" class="replay-btn" data-ref="graphReplayNextBtn" title="Next post" aria-label="Next post">&gt;</button>
-            <input type="range" class="replay-slider" data-ref="graphReplaySlider" min="0" max="0" step="1" value="0" aria-label="Replay timeline" />
-            <button type="button" class="replay-live-btn" data-ref="graphReplayLiveBtn" aria-pressed="true" title="Jump to live"><span class="replay-live-dot"></span><span>Live</span></button>
-          </div>
-          <div class="graph-subbar">
-            <span class="graph-posts-label" data-ref="graphPostsLabel">0 posts</span>
-            <div class="graph-right-tools">
-              <div class="segmented-control" role="group" aria-label="Graph view mode">
-                <button type="button" class="seg-btn is-active" data-ref="graphModeHiveBtn" data-graph-mode="hive">Hive</button>
-                <button type="button" class="seg-btn" data-ref="graphModeMentionsBtn" data-graph-mode="mentions">Mentions</button>
-              </div>
-              <select class="speed-select" data-ref="graphSpeedSelect" aria-label="Replay speed" title="Replay speed">
-                <option value="1">1x</option>
-                <option value="2">2x</option>
-                <option value="4">4x</option>
-              </select>
-            </div>
-          </div>
-          <div class="graph-caption is-hidden" data-ref="graphCaption" title="Click to jump to this post on Board"></div>
-        </div>
-        <div class="graph-svg-stage" data-ref="graphSvgHost"></div>
-      </section>
-      <section class="is-hidden view-stack" id="panel-room" role="tabpanel" aria-labelledby="tab-room" data-ref="roomView">
-        <div class="room-controls">
-          <div class="replay-row" data-ref="roomReplayRow">
-            <button type="button" class="replay-btn" data-ref="roomReplayStartBtn" title="Jump to start" aria-label="Jump to start">|&lt;</button>
-            <button type="button" class="replay-btn" data-ref="roomReplayPrevBtn" title="Previous step" aria-label="Previous step">&lt;</button>
-            <button type="button" class="replay-btn" data-ref="roomReplayPlayBtn" title="Play or pause replay" aria-label="Play replay">▶</button>
-            <button type="button" class="replay-btn" data-ref="roomReplayNextBtn" title="Next step" aria-label="Next step">&gt;</button>
-            <input type="range" class="replay-slider" data-ref="roomReplaySlider" min="0" max="0" step="1" value="0" aria-label="Room replay timeline" />
-            <select class="speed-select" data-ref="roomSpeedSelect" aria-label="Room replay speed" title="Replay speed">
-              <option value="1">1x</option>
-              <option value="2">2x</option>
-              <option value="4">4x</option>
-            </select>
-            <button type="button" class="replay-live-btn" data-ref="roomReplayLiveBtn" aria-pressed="true" title="Jump to live"><span class="replay-live-dot"></span><span>Live</span></button>
-          </div>
-          <div class="room-subbar">
-            <span class="room-mode-subtitle" data-ref="roomModeSubtitle"></span>
-            <span class="graph-posts-label" data-ref="roomStepLabel"></span>
-          </div>
-          <div class="graph-caption is-hidden" data-ref="roomCaption"></div>
-        </div>
-        <div class="room-stage-wrap">
-          <canvas class="room-canvas" data-ref="roomCanvas"></canvas>
-          <div class="room-footer" data-ref="roomFooter"></div>
-        </div>
-      </section>
     </main>
-    <div class="lightbox-backdrop is-hidden" data-ref="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview"></div>
+    <div class="lightbox-backdrop is-hidden" data-ref="lightbox" role="dialog" aria-modal="true" aria-label="Visualização da captura"></div>
     <div class="lightbox-backdrop is-hidden" data-ref="diagramModal" role="dialog" aria-modal="true" aria-label="Diagrama panorâmico"></div>
   `
 
@@ -3743,12 +3784,8 @@ function buildShellDom(): PanelDomRefs {
     tabOverviewBtn: req('[data-tab="overview"]'),
     tabBoardBtn: req('[data-tab="board"]'),
     tabMembersBtn: req('[data-tab="members"]'),
-    tabGraphBtn: req('[data-tab="graph"]'),
-    tabRoomBtn: req('[data-tab="room"]'),
     tabBoardCount: req('[data-ref="tabBoardCount"]'),
-    tabMembersLabel: req('[data-ref="tabMembersLabel"]'),
     tabMembersCount: req('[data-ref="tabMembersCount"]'),
-    tabGraphLabel: req('[data-ref="tabGraphLabel"]'),
     main: req('[data-ref="main"]'),
     bannerHost: req('[data-ref="bannerHost"]'),
     loadingView: req('[data-ref="loadingView"]'),
@@ -3758,6 +3795,11 @@ function buildShellDom(): PanelDomRefs {
     emptySearchWrap: req('[data-ref="emptySearchWrap"]'),
     emptySearchInput: req('[data-ref="emptySearchInput"]'),
     emptyList: req('[data-ref="emptyList"]'),
+    agoraPanel: req('[data-ref="agoraPanel"]'),
+    agoraModeBar: req('[data-ref="agoraModeBar"]'),
+    agoraModeFlowBtn: req('[data-ref="agoraModeFlowBtn"]'),
+    agoraModeRoomBtn: req('[data-ref="agoraModeRoomBtn"]'),
+    agoraModeHiveBtn: req('[data-ref="agoraModeHiveBtn"]'),
     overviewView: req('[data-ref="overviewView"]'),
     boardView: req('[data-ref="boardView"]'),
     boardSearchInput: req('[data-ref="boardSearchInput"]'),
@@ -3846,6 +3888,8 @@ function initPanel(): void {
     error: null,
     activeTab: 'overview',
     lastRenderedTab: null,
+    overviewViewMode: 'flow',
+    lastRenderedOverviewMode: null,
     popoverOpen: false,
     showOtherWorkspacesOverride: false,
     historySearchQuery: '',
@@ -3932,16 +3976,15 @@ function initPanel(): void {
   const getTabButton = (tab: PanelTab): HTMLButtonElement => {
     if (tab === 'overview') return dom.tabOverviewBtn
     if (tab === 'board') return dom.tabBoardBtn
-    if (tab === 'members') return dom.tabMembersBtn
-    if (tab === 'graph') return dom.tabGraphBtn
-    return dom.tabRoomBtn
+    return dom.tabMembersBtn
   }
 
   const updateNewMsgsButton = (): void => {
     const show = state.activeTab === 'board' && state.unseenBoardCount > 0
     dom.boardNewMsgBtn.classList.toggle('is-hidden', !show)
     if (show) {
-      dom.boardNewMsgBtn.textContent = `↓ ${state.unseenBoardCount} new`
+      dom.boardNewMsgBtn.textContent =
+        state.unseenBoardCount === 1 ? '↓ 1 nova' : `↓ ${state.unseenBoardCount} novas`
     }
   }
 
@@ -4002,10 +4045,8 @@ function initPanel(): void {
     const snap = state.snapshot
     if (!snap) return
     if (snap.activeSwarm) {
-      if (state.activeTab === 'overview') {
+      if (state.activeTab === 'overview' && state.overviewViewMode === 'flow') {
         renderOverview(snap.activeSwarm)
-      } else if (state.activeTab === 'graph' && isParallelRun(snap.activeSwarm)) {
-        renderGraph(snap.activeSwarm)
       }
     } else {
       renderEmpty(snap)
@@ -4039,9 +4080,16 @@ function initPanel(): void {
   }
 
   const isRoomActiveView = (): boolean =>
-    state.activeTab === 'room' &&
+    state.activeTab === 'overview' &&
+    state.overviewViewMode === 'room' &&
     Boolean(state.snapshot?.activeSwarm) &&
     !document.hidden
+
+  const isHiveActiveView = (): boolean =>
+    state.activeTab === 'overview' &&
+    state.overviewViewMode === 'hive' &&
+    Boolean(state.snapshot?.activeSwarm) &&
+    !isParallelRun(state.snapshot?.activeSwarm)
 
   const stopReplay = (updateDom = false): void => {
     if (replayTimer !== null) {
@@ -4050,7 +4098,7 @@ function initPanel(): void {
     }
     const wasPlaying = state.replayPlaying
     state.replayPlaying = false
-    if (updateDom && wasPlaying && state.snapshot?.activeSwarm && state.activeTab === 'graph') {
+    if (updateDom && wasPlaying && state.snapshot?.activeSwarm && isHiveActiveView()) {
       renderGraph(state.snapshot.activeSwarm)
     }
   }
@@ -4062,8 +4110,32 @@ function initPanel(): void {
     }
     const wasPlaying = state.roomReplayPlaying
     state.roomReplayPlaying = false
-    if (updateDom && wasPlaying && state.snapshot?.activeSwarm && state.activeTab === 'room') {
+    if (
+      updateDom &&
+      wasPlaying &&
+      state.snapshot?.activeSwarm &&
+      state.activeTab === 'overview' &&
+      state.overviewViewMode === 'room'
+    ) {
       renderRoom(state.snapshot.activeSwarm)
+    }
+  }
+
+  const setOverviewViewMode = (mode: OverviewViewMode): void => {
+    const resolvedMode: OverviewViewMode =
+      mode === 'hive' && isParallelRun(state.snapshot?.activeSwarm) ? 'flow' : mode
+    const changed = state.overviewViewMode !== resolvedMode
+    if (!changed) return
+    if (resolvedMode !== 'hive') {
+      stopReplay(false)
+    }
+    if (resolvedMode !== 'room') {
+      stopRoomReplay(false)
+      stopRoomLoop()
+    }
+    state.overviewViewMode = resolvedMode
+    if (state.activeTab === 'overview') {
+      render()
     }
   }
 
@@ -4071,14 +4143,10 @@ function initPanel(): void {
     const resolvedTab: PanelTab =
       tab === 'board' && isParallelRun(state.snapshot?.activeSwarm) ? 'overview' : tab
     const changed = state.activeTab !== resolvedTab
-    if (changed) {
-      if (resolvedTab !== 'graph') {
-        stopReplay(false)
-      }
-      if (resolvedTab !== 'room') {
-        stopRoomReplay(false)
-        stopRoomLoop()
-      }
+    if (changed && resolvedTab !== 'overview') {
+      stopReplay(false)
+      stopRoomReplay(false)
+      stopRoomLoop()
     }
     state.activeTab = resolvedTab
     if (changed) {
@@ -4099,6 +4167,8 @@ function initPanel(): void {
     stopRoomLoop()
     closeLightbox()
     closeDiagramModal(false)
+    state.overviewViewMode = 'flow'
+    state.lastRenderedOverviewMode = null
     state.diagramModalOpen = false
     state.lastDiagramModalSignature = ''
     state.replayStepIndex = null
@@ -4173,6 +4243,10 @@ function initPanel(): void {
     if (isParallelRun(next.activeSwarm)) {
       if (state.activeTab === 'board') {
         state.activeTab = 'overview'
+      }
+      if (state.overviewViewMode === 'hive') {
+        stopReplay(false)
+        state.overviewViewMode = 'flow'
       }
       if (state.graphMode === 'mentions' && next.activeSwarm && next.activeSwarm.messages.length === 0) {
         state.graphMode = 'hive'
@@ -4480,7 +4554,7 @@ function initPanel(): void {
         path: imgPath,
         loading: false,
         dataUrl: safeUrl,
-        error: res.error || (safeUrl ? null : 'Preview unavailable')
+        error: res.error || (safeUrl ? null : 'Prévia indisponível')
       })
     } catch (err) {
       state.screenshots.set(key, {
@@ -4544,8 +4618,8 @@ function initPanel(): void {
 
     if (!speaker) {
       dom.roomFooter.innerHTML = isParallel
-        ? '<span class="room-footer-text">Click a bee to inspect or press ▶ to watch Orchestrator dispatch &amp; collect.</span>'
-        : '<span class="room-footer-text">Click a bee to inspect or press ▶ to replay @mention walks.</span>'
+        ? '<span class="room-footer-text">Clique em uma abelha para inspecionar ou pressione ▶ para acompanhar as entregas.</span>'
+        : '<span class="room-footer-text">Clique em uma abelha para inspecionar ou pressione ▶ para rever o debate.</span>'
       return
     }
 
@@ -4562,13 +4636,13 @@ function initPanel(): void {
             : 'unknown'
     const statusLabel =
       phaseCategory === 'working'
-        ? 'Working'
+        ? 'Em andamento'
         : phaseCategory === 'waiting'
-          ? 'Waiting'
+          ? 'Aguardando'
           : phaseCategory === 'done'
             ? isParallel
-              ? 'Done'
-              : 'Retired'
+              ? 'Concluído'
+              : 'Encerrado'
             : ''
     const lastMsg = speaker.lastMessage
     const brief = memberRec?.taskBrief?.trim() || getPlanTaskSafe(swarm.plan, speaker.name)
@@ -4581,13 +4655,13 @@ function initPanel(): void {
 
     const boardBtnHtml = isParallel
       ? ''
-      : `<button type="button" class="mini-btn" data-room-board="${escapeHtml(speaker.name)}">Board</button>`
+      : `<button type="button" class="mini-btn" data-room-board="${escapeHtml(speaker.name)}">Mural</button>`
 
     dom.roomFooter.innerHTML = `
       <span class="room-footer-text" title="@${escapeHtml(speaker.name)} ${escapeHtml(snippet)}"><strong>@${escapeHtml(speaker.name)}</strong>${snippet ? ` · ${escapeHtml(snippet)}` : ''}</span>
       <span class="room-footer-actions">
         ${boardBtnHtml}
-        <button type="button" class="mini-btn" data-room-member="${escapeHtml(speaker.name)}">Transcript</button>
+        <button type="button" class="mini-btn" data-room-member="${escapeHtml(speaker.name)}">Transcrição</button>
       </span>
     `
   }
@@ -4637,7 +4711,7 @@ function initPanel(): void {
     ctx.font = '600 9px system-ui, -apple-system, sans-serif'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText(isParallel ? 'ORCHESTRATOR' : 'SWARM BOARD', layout.boardX, layout.boardY)
+    ctx.fillText(isParallel ? 'ORQUESTRADOR' : 'MURAL DO ENXAME', layout.boardX, layout.boardY)
 
     // Desk pads + compact monitors (glowing blue when working, green ✓ when done)
     const actors = roomSim.getActors()
@@ -4971,7 +5045,7 @@ function initPanel(): void {
     const intervalMs = REPLAY_INTERVAL_MS[state.replaySpeed]
     replayTimer = setInterval(() => {
       const currentSwarm = state.snapshot?.activeSwarm
-      if (!currentSwarm || state.activeTab !== 'graph') {
+      if (!currentSwarm || !isHiveActiveView()) {
         stopReplay(false)
         return
       }
@@ -5077,7 +5151,7 @@ function initPanel(): void {
     const intervalMs = REPLAY_INTERVAL_MS[state.roomReplaySpeed]
     roomReplayTimer = setInterval(() => {
       const currentSwarm = state.snapshot?.activeSwarm
-      if (!currentSwarm || state.activeTab !== 'room') {
+      if (!currentSwarm || state.activeTab !== 'overview' || state.overviewViewMode !== 'room') {
         stopRoomReplay(false)
         return
       }
@@ -5188,8 +5262,10 @@ function initPanel(): void {
   dom.tabOverviewBtn.addEventListener('click', () => setActiveTab('overview'))
   dom.tabBoardBtn.addEventListener('click', () => setActiveTab('board'))
   dom.tabMembersBtn.addEventListener('click', () => setActiveTab('members'))
-  dom.tabGraphBtn.addEventListener('click', () => setActiveTab('graph'))
-  dom.tabRoomBtn.addEventListener('click', () => setActiveTab('room'))
+
+  dom.agoraModeFlowBtn.addEventListener('click', () => setOverviewViewMode('flow'))
+  dom.agoraModeRoomBtn.addEventListener('click', () => setOverviewViewMode('room'))
+  dom.agoraModeHiveBtn.addEventListener('click', () => setOverviewViewMode('hive'))
 
   dom.tabsBar.addEventListener('keydown', (event) => {
     const visibleTabs = getVisibleTabs(state.snapshot?.activeSwarm ?? null)
@@ -5305,12 +5381,6 @@ function initPanel(): void {
     } else if (event.key === '3' && visibleTabs[2]) {
       event.preventDefault()
       setActiveTab(visibleTabs[2])
-    } else if (event.key === '4' && visibleTabs[3]) {
-      event.preventDefault()
-      setActiveTab(visibleTabs[3])
-    } else if (event.key === '5' && visibleTabs[4]) {
-      event.preventDefault()
-      setActiveTab(visibleTabs[4])
     } else if (event.key === '/') {
       event.preventDefault()
       if (isParallelRun(state.snapshot.activeSwarm) || state.activeTab === 'members') {
@@ -5328,8 +5398,8 @@ function initPanel(): void {
   document.addEventListener('visibilitychange', () => {
     document.documentElement.classList.toggle('is-page-hidden', document.hidden)
     if (document.hidden) {
-      stopReplay(false)
-      stopRoomReplay(false)
+      stopReplay(true)
+      stopRoomReplay(true)
       stopRoomLoop()
     } else if (isRoomActiveView()) {
       kickRoomLoop()
@@ -5454,9 +5524,8 @@ function initPanel(): void {
     if (target.closest('[data-toggle-wave-done]')) {
       state.overviewShowWaveDone = !state.overviewShowWaveDone
       const swarm = state.snapshot?.activeSwarm
-      if (swarm) {
-        if (state.activeTab === 'overview') renderOverview(swarm)
-        else if (state.activeTab === 'graph') renderGraph(swarm)
+      if (swarm && state.activeTab === 'overview' && state.overviewViewMode === 'flow') {
+        renderOverview(swarm)
       }
       renderDiagramModal()
       return
@@ -5464,9 +5533,8 @@ function initPanel(): void {
     if (target.closest('[data-toggle-swarm-retired]')) {
       state.overviewShowRetiredSwarm = !state.overviewShowRetiredSwarm
       const swarm = state.snapshot?.activeSwarm
-      if (swarm) {
-        if (state.activeTab === 'overview') renderOverview(swarm)
-        else if (state.activeTab === 'graph') renderGraph(swarm)
+      if (swarm && state.activeTab === 'overview' && state.overviewViewMode === 'flow') {
+        renderOverview(swarm)
       }
       renderDiagramModal()
       return
@@ -5570,25 +5638,6 @@ function initPanel(): void {
 
     if (target.closest('[data-open-diagram-modal]')) {
       openDiagramModal()
-      return
-    }
-
-    if (target.closest('[data-open-room]')) {
-      setActiveTab('room')
-      return
-    }
-
-    if (target.closest('[data-open-hive]')) {
-      state.graphMode = 'hive'
-      state.lastGraphSvgSignature = ''
-      setActiveTab('graph')
-      return
-    }
-
-    if (target.closest('[data-open-mentions]')) {
-      state.graphMode = 'mentions'
-      state.lastGraphSvgSignature = ''
-      setActiveTab('graph')
       return
     }
 
@@ -5940,32 +5989,6 @@ function initPanel(): void {
     const target = event.target
     if (!(target instanceof Element)) return
 
-    if (target.closest('[data-open-diagram-modal]')) {
-      openDiagramModal()
-      return
-    }
-
-    if (target.closest('[data-toggle-wave-done]')) {
-      state.overviewShowWaveDone = !state.overviewShowWaveDone
-      const swarm = state.snapshot?.activeSwarm
-      if (swarm) renderGraph(swarm)
-      if (state.diagramModalOpen) renderDiagramModal()
-      return
-    }
-
-    if (target.closest('[data-toggle-swarm-retired]')) {
-      state.overviewShowRetiredSwarm = !state.overviewShowRetiredSwarm
-      const swarm = state.snapshot?.activeSwarm
-      if (swarm) renderGraph(swarm)
-      if (state.diagramModalOpen) renderDiagramModal()
-      return
-    }
-
-    if (target.closest('[data-open-agents]')) {
-      setActiveTab('members')
-      return
-    }
-
     const memberHit = target.closest('[data-graph-member]')
     if (memberHit instanceof Element) {
       const name = memberHit.getAttribute('data-graph-member')
@@ -6096,7 +6119,7 @@ function initPanel(): void {
       dom.titleBtn.disabled = true
       dom.runKindTag.classList.add('is-hidden')
       dom.statusIndicator.className = 'header-status'
-      dom.statusText.textContent = 'Loading'
+      dom.statusText.textContent = 'Carregando'
       dom.tabsBar.classList.add('is-hidden')
       return
     }
@@ -6107,7 +6130,7 @@ function initPanel(): void {
       dom.titleBtn.disabled = true
       dom.runKindTag.classList.add('is-hidden')
       dom.statusIndicator.className = 'header-status'
-      dom.statusText.textContent = 'Error'
+      dom.statusText.textContent = 'Erro'
       dom.tabsBar.classList.add('is-hidden')
       return
     }
@@ -6129,19 +6152,19 @@ function initPanel(): void {
         ? `${SVG_KIND_PARALLEL}<span>Parallel</span>`
         : `${SVG_KIND_SWARM}<span>Swarm</span>`
       dom.runKindTag.title = isParallel
-        ? 'Independent parallel subagents (Orchestrator fan-out)'
-        : 'Collaborative Swarm (shared message board)'
+        ? 'Subagentes paralelos independentes (Orquestrador)'
+        : 'Enxame colaborativo (mural compartilhado)'
 
       const isFinished = !active.isActive && snap.isRecentlyFinished
       dom.statusIndicator.className = `header-status ${active.isActive ? 'is-live' : isFinished ? 'is-finished' : ''}`
-      dom.statusText.textContent = active.isActive ? 'Live' : isFinished ? 'Finished' : 'Past'
+      dom.statusText.textContent = active.isActive
+        ? 'Ao vivo'
+        : isFinished
+          ? 'Encerrado'
+          : 'Histórico'
 
       dom.tabsBar.classList.remove('is-hidden')
       dom.tabBoardBtn.classList.toggle('is-hidden', isParallel)
-      dom.tabMembersLabel.textContent = isParallel ? 'Agents' : 'Members'
-      dom.tabGraphLabel.textContent = isParallel ? 'Fan-out' : 'Graph'
-      dom.membersSearchInput.placeholder = isParallel ? 'Search agents' : 'Search members'
-      dom.membersSearchInput.setAttribute('aria-label', isParallel ? 'Search agents' : 'Search members')
 
       const visibleTabs = getVisibleTabs(active)
       for (const tab of TAB_ORDER) {
@@ -6170,7 +6193,7 @@ function initPanel(): void {
       dom.titleBtn.title = wsName ? `AgY Swarm · ${wsName}` : 'AgY Swarm'
       dom.runKindTag.className = 'run-kind-tag is-solo'
       dom.runKindTag.innerHTML = `${SVG_KIND_SOLO}<span>Solo</span>`
-      dom.runKindTag.title = 'Solo chat (no active Swarm or parallel subagents)'
+      dom.runKindTag.title = 'Chat solo (sem enxame nem subagentes paralelos ativos)'
       dom.statusIndicator.className = 'header-status'
       dom.statusText.textContent = 'Pronto'
       dom.tabsBar.classList.add('is-hidden')
@@ -6206,7 +6229,7 @@ function initPanel(): void {
 
     if (snap.selectionMode === 'manual' && snap.activeSwarmId && snap.activeSwarmId !== activeId) {
       parts.push(
-        `<button type="button" class="popover-item" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">Return to live run</span></button><div class="popover-divider"></div>`
+        `<button type="button" class="popover-item" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">Automático (ativo)</span></button><div class="popover-divider"></div>`
       )
     }
 
@@ -6219,8 +6242,8 @@ function initPanel(): void {
         : `<span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>`
       const meta = parallel
         ? item.isActive
-          ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
-          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agent' : 'agents'}`
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount} ${item.activeWorkerCount === 1 ? 'ativo' : 'ativos'}`
+          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agente' : 'agentes'}`
         : item.isActive
           ? `${item.activeWorkerCount}/${item.totalWorkerCount}`
           : `${item.messageCount}`
@@ -6235,29 +6258,29 @@ function initPanel(): void {
     }
 
     if (wsSwarms.length > 0) {
-      const wsLabel = snap.workspace.displayName || 'This workspace'
+      const wsLabel = snap.workspace.displayName || 'Neste workspace'
       parts.push(`<div class="popover-group-label">${escapeHtml(wsLabel)}</div>`)
       for (const item of wsSwarms) parts.push(renderRow(item))
     } else {
-      parts.push('<div class="muted-note" style="padding:6px 8px;">No runs in this workspace</div>')
+      parts.push('<div class="muted-note" style="padding:6px 8px;">Nenhuma execução neste workspace</div>')
     }
 
     if (showOthers && otherSwarms.length > 0) {
       parts.push('<div class="popover-divider"></div>')
-      parts.push(`<div class="popover-group-label">Other workspaces (${otherSwarms.length})</div>`)
+      parts.push(`<div class="popover-group-label">Outros workspaces (${otherSwarms.length})</div>`)
       for (const item of otherSwarms) parts.push(renderRow(item))
     }
 
     const footerActions: string[] = []
     if (snap.activeSwarm) {
-      const closeLabel = isParallelRun(snap.activeSwarm) ? 'Close parallel view' : 'Close swarm view'
+      const closeLabel = isParallelRun(snap.activeSwarm) ? 'Fechar visão Parallel' : 'Fechar visão Swarm'
       footerActions.push(
         `<button type="button" class="popover-footer-btn" data-popover-swarm="">${closeLabel}</button>`
       )
     }
     if (!snap.showOtherWorkspaces && otherSwarms.length > 0) {
       footerActions.push(
-        `<button type="button" class="popover-footer-btn" data-popover-toggle-others="true">${state.showOtherWorkspacesOverride ? 'Hide other workspaces' : `Show other workspaces (${otherSwarms.length})`}</button>`
+        `<button type="button" class="popover-footer-btn" data-popover-toggle-others="true">${state.showOtherWorkspacesOverride ? 'Ocultar outros workspaces' : `Outros workspaces (${otherSwarms.length})`}</button>`
       )
     }
     if (footerActions.length > 0) {
@@ -6279,7 +6302,7 @@ function initPanel(): void {
       parts.push(`
         <div class="banner is-error" role="alert">
           <div class="banner-text">${escapeHtml(state.error)}</div>
-          <button type="button" class="mini-btn" data-action="retry">Retry</button>
+          <button type="button" class="mini-btn" data-action="retry">Tentar novamente</button>
         </div>
       `)
     }
@@ -6296,9 +6319,9 @@ function initPanel(): void {
   function renderErrorState(message: string): void {
     dom.errorView.innerHTML = `
       <div class="empty-hero" role="alert">
-        <h2 class="empty-title">Unable to load swarm</h2>
+        <h2 class="empty-title">Não foi possível carregar o painel</h2>
         <p class="empty-sub">${escapeHtml(message)}</p>
-        <button type="button" class="mini-btn" data-action="retry">Retry</button>
+        <button type="button" class="mini-btn" data-action="retry">Tentar novamente</button>
       </div>
     `
   }
@@ -6349,14 +6372,10 @@ function initPanel(): void {
           </div>
           <span class="overview-graph-actions">
             <button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>
-            <span class="overview-section-meta">Pronto</span>
           </span>
         </div>
-        <p class="empty-sub">Nenhum agente trabalhando agora · Chat direto${wsName ? ` · ${escapeHtml(wsName)}` : ''}</p>
+        <p class="empty-sub">${wsName ? `${escapeHtml(wsName)} · ` : ''}Chat direto</p>
         ${soloDiagramHtml}
-        <div class="flow-legend-bar">
-          <span>Sem delegação nem enxame — apenas você e o agente principal.</span>
-        </div>
       </div>
     `
 
@@ -6370,9 +6389,9 @@ function initPanel(): void {
         : `<span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>`
       const countText = parallel
         ? item.isActive
-          ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
-          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agent' : 'agents'}`
-        : `${item.messageCount} posts`
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount} ${item.activeWorkerCount === 1 ? 'ativo' : 'ativos'}`
+          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agente' : 'agentes'}`
+        : `${item.messageCount} ${item.messageCount === 1 ? 'post' : 'posts'}`
       return `
         <button type="button" class="empty-swarm-row" data-select-swarm="${escapeHtml(item.swarmId)}">
           <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
@@ -6395,20 +6414,20 @@ function initPanel(): void {
     if (filteredOther.length > 0) {
       parts.push(`
         <div>
-          <div class="section-label"><span>Other workspaces (${filteredOther.length})</span></div>
+          <div class="section-label"><span>Outros workspaces (${filteredOther.length})</span></div>
           <div class="empty-swarm-list">${filteredOther.map(renderRow).join('')}</div>
         </div>
       `)
     }
     if (hasSearchQuery && filteredWs.length === 0 && filteredOther.length === 0) {
       parts.push(
-        `<div class="muted-note" style="text-align:center;">No runs match "${escapeHtml(state.historySearchQuery.trim())}".</div>`
+        `<div class="muted-note" style="text-align:center;">Nenhuma execução encontrada para "${escapeHtml(state.historySearchQuery.trim())}".</div>`
       )
     }
     if (!snap.showOtherWorkspaces && otherSwarms.length > 0) {
       parts.push(`
         <button type="button" class="empty-footer-link" data-action="toggle-other-workspaces">
-          ${state.showOtherWorkspacesOverride ? 'Hide other workspaces' : `Other workspaces (${otherSwarms.length})`}
+          ${state.showOtherWorkspacesOverride ? 'Ocultar outros workspaces' : `Outros workspaces (${otherSwarms.length})`}
         </button>
       `)
     }
@@ -6453,7 +6472,7 @@ function initPanel(): void {
         : ''
 
     return `
-      <button type="button" class="agent-task-row is-${phaseCategory}" data-jump-member="${escapeHtml(member.name)}" title="Open Live Transcript for @${escapeHtml(member.name)}">
+      <button type="button" class="agent-task-row is-${phaseCategory}" data-jump-member="${escapeHtml(member.name)}" title="Abrir transcrição ao vivo de @${escapeHtml(member.name)}">
         <span class="agent-task-avatar">
           ${renderBeeAvatarSvg(member.name, member.role, { size: 24, retired: isDone })}
           ${renderAgentStatusDot(phaseCategory)}
@@ -6484,7 +6503,11 @@ function initPanel(): void {
     const cardsHtml = threads
       .map((thread) => {
         const isDone = thread.status === 'done'
-        const statusLabel = isDone ? 'Done' : 'Moving'
+        const statusLabel = isDone
+          ? 'Concluída'
+          : thread.status === 'active'
+            ? 'Em andamento'
+            : 'Aguardando'
         const statusCls = isDone ? 'is-done' : thread.status === 'active' ? 'is-moving' : ''
         const expanded = state.expandedThreadIds.has(thread.id)
         const chipsHtml =
@@ -6535,8 +6558,8 @@ function initPanel(): void {
     return `
       <div class="overview-section">
         <div class="overview-section-head">
-          <span class="overview-section-title">Threads</span>
-          <span class="overview-section-meta">${threads.filter((t) => t.status === 'done').length}/${threads.length} done</span>
+          <span class="overview-section-title">Frentes</span>
+          <span class="overview-section-meta">${threads.filter((t) => t.status === 'done').length}/${threads.length} concluídas</span>
         </div>
         <div class="threads-stack">${cardsHtml}</div>
       </div>
@@ -6723,18 +6746,26 @@ function initPanel(): void {
       ? ''
       : [
           escalateMsgs.length > 0
-            ? `<button type="button" class="alert-badge-btn is-escalate" data-filter-kind="escalate">Escalate ${escalateMsgs.length}</button>`
+            ? `<button type="button" class="alert-badge-btn is-escalate" data-filter-kind="escalate">Escalonado ${escalateMsgs.length}</button>`
             : '',
           stallMsgs.length > 0
-            ? `<button type="button" class="alert-badge-btn is-stall" data-filter-kind="stall">Stall ${stallMsgs.length}</button>`
+            ? `<button type="button" class="alert-badge-btn is-stall" data-filter-kind="stall">Travado ${stallMsgs.length}</button>`
             : ''
         ]
           .filter(Boolean)
           .join('')
 
-    // 1. Compact GOAL strip (title + 1 short line + N running · X/Y done)
-    const goalTitle = swarm.plan?.goalTitle || swarm.title || swarm.swarmId
-    const goalLine = swarm.plan?.goalLine || ''
+    // 1. Compact META strip (only when plan has goal beyond header title, or alerts exist)
+    const headerTitle = (swarm.title || swarm.swarmId).trim()
+    const rawGoalTitle = (swarm.plan?.goalTitle ?? '').trim()
+    const rawGoalLine = (swarm.plan?.goalLine ?? '').trim()
+    const hasDistinctGoalTitle =
+      Boolean(rawGoalTitle) && rawGoalTitle.toLowerCase() !== headerTitle.toLowerCase()
+    const hasDistinctGoalLine =
+      Boolean(rawGoalLine) && rawGoalLine.toLowerCase() !== headerTitle.toLowerCase()
+    const hasGoalContent = hasDistinctGoalTitle || hasDistinctGoalLine
+    const hasAlerts = Boolean(alertBadgesHtml)
+
     const counterParts: string[] = []
     if (runningCount > 0) {
       counterParts.push(`<span class="progress-working-count">${runningCount} rodando</span>`)
@@ -6744,25 +6775,28 @@ function initPanel(): void {
     if (swarm.isActive && isParallel && waveParallelSubagents.length > 0) {
       counterParts.push(`${doneTasks}/${totalTasks} nesta rodada`)
     } else {
-      counterParts.push(`${doneTasks}/${totalTasks} done`)
+      counterParts.push(`${doneTasks}/${totalTasks} concluídas`)
     }
 
-    const goalHtml = `
-      <div class="surface-card overview-goal-strip">
-        <div class="overview-goal-top">
-          <span class="overview-goal-label-group">
-            <span class="overview-goal-label">Goal</span>
-            ${alertBadgesHtml ? `<span class="running-alert-group">${alertBadgesHtml}</span>` : ''}
-          </span>
-          <span class="overview-goal-counter">
-            ${renderProgressRingSvg(pct, 13, runningCount > 0 && doneTasks === 0 ? 'var(--agy-blue)' : 'var(--agy-green)')}
-            <span>${counterParts.join(' · ')}</span>
-          </span>
-        </div>
-        <h3 class="goal-title" title="${escapeHtml(goalTitle)}">${escapeHtml(goalTitle)}</h3>
-        ${goalLine ? `<p class="goal-line" title="${escapeHtml(goalLine)}">${escapeHtml(goalLine)}</p>` : ''}
-      </div>
-    `
+    const goalHtml =
+      hasGoalContent || hasAlerts
+        ? `
+          <div class="surface-card overview-goal-strip">
+            <div class="overview-goal-top">
+              <span class="overview-goal-label-group">
+                ${hasGoalContent ? '<span class="overview-goal-label">META</span>' : ''}
+                ${alertBadgesHtml ? `<span class="running-alert-group">${alertBadgesHtml}</span>` : ''}
+              </span>
+              <span class="overview-goal-counter">
+                ${renderProgressRingSvg(pct, 13, runningCount > 0 && doneTasks === 0 ? 'var(--agy-blue)' : 'var(--agy-green)')}
+                <span>${counterParts.join(' · ')}</span>
+              </span>
+            </div>
+            ${hasDistinctGoalTitle ? `<h3 class="goal-title" title="${escapeHtml(rawGoalTitle)}">${escapeHtml(rawGoalTitle)}</h3>` : ''}
+            ${hasDistinctGoalLine ? `<p class="goal-line" title="${escapeHtml(rawGoalLine)}">${escapeHtml(rawGoalLine)}</p>` : ''}
+          </div>
+        `
+        : ''
 
     // 2. Main Visual Architecture Diagram + Readable Tasks Section (Parallel / Swarm / Hybrid)
     let bodySectionsHtml = ''
@@ -6772,7 +6806,7 @@ function initPanel(): void {
       showKindPill: boolean
     ): string => {
       if (subagents.length === 0) {
-        return '<div class="muted-note">No parallel subagents recorded yet.</div>'
+        return '<div class="muted-note">Nenhum subagente paralelo registrado ainda.</div>'
       }
       const activeParallel = subagents
         .filter((m) => {
@@ -6793,11 +6827,11 @@ function initPanel(): void {
       const parallelDone = subagents.filter((m) => isMemberDone(m)).length
       const parallelMeta =
         parallelRunningCount > 0
-          ? `${parallelRunningCount} running · ${parallelDone}/${subagents.length} done`
-          : `${parallelDone}/${subagents.length} done`
+          ? `${parallelRunningCount} rodando · ${parallelDone}/${subagents.length} concluídas`
+          : `${parallelDone}/${subagents.length} concluídas`
 
       const parallelToggleBtn = hasHiddenParallel
-        ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${state.overviewShowAllParallel ? 'Show less' : `Show all ${subagents.length}`}</button>`
+        ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${state.overviewShowAllParallel ? 'Mostrar menos' : `Mostrar todos (${subagents.length})`}</button>`
         : ''
 
       return `
@@ -6805,7 +6839,7 @@ function initPanel(): void {
           <div class="overview-section-head">
             <span class="overview-section-title">
               ${showKindPill ? `<span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>` : ''}
-              <span>Independent Tasks (${subagents.length})</span>
+              <span>Tarefas independentes (${subagents.length})</span>
             </span>
             <span class="overview-section-meta">${escapeHtml(parallelMeta)}</span>
           </div>
@@ -6847,7 +6881,6 @@ function initPanel(): void {
               </span>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
-                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
             <div class="flow-diagram-box is-compact">
@@ -6878,7 +6911,6 @@ function initPanel(): void {
               </span>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
-                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
             <div class="flow-diagram-box">
@@ -6891,7 +6923,7 @@ function initPanel(): void {
 
         const extraSectionHtml = swarm.isActive
           ? parallelDiagram.olderHistoryCount > 0 || parallelDiagram.shownAgents < parallelDiagram.totalAgents
-            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver todos os agentes (${parallelDiagram.totalAgents}) na aba Agents →</button>`
+            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver todos os agentes (${parallelDiagram.totalAgents}) na aba Agentes →</button>`
             : ''
           : parallelDiagram.shownAgents < parallelDiagram.totalAgents
             ? renderParallelTaskListSection(parallelSubagents, false)
@@ -6987,8 +7019,6 @@ function initPanel(): void {
               </div>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
-                <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
-                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
             ${diagramBodyHtml}
@@ -7035,8 +7065,6 @@ function initPanel(): void {
               </span>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
-                <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
-                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
             ${diagramBodyHtml}
@@ -7045,13 +7073,11 @@ function initPanel(): void {
       }
 
       if (isCompact || swarm.isActive) {
-        // Live Overview (both compact and wide) stays laser-focused on the active diagram:
-        // keep only Threads (when on Swarm layer with threads) and a discreet link to Members.
         const threadsHtml =
           activeLayer === 'swarm' ? renderOverviewThreadsHtml(swarmProgress.threads, true) : ''
         const membersHistoryLinkHtml =
           !isCompact && allWorkers.length > 0
-            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver histórico completo de agentes (${allWorkers.length}) na aba Members →</button>`
+            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver histórico completo de agentes (${allWorkers.length}) na aba Agentes →</button>`
             : ''
         bodySectionsHtml = `${diagramCardHtml}${threadsHtml}${membersHistoryLinkHtml}`
       } else {
@@ -7060,16 +7086,16 @@ function initPanel(): void {
         const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
         const coordSnippet = coordMsg
           ? summarizeBubbleText(coordMsg.text, 96)
-          : coordinator?.taskBrief?.trim() || goalLine || 'Coordinating swarm tasks'
+          : coordinator?.taskBrief?.trim() || rawGoalLine || 'Coordenando tarefas do enxame'
         const coordCardHtml = `
-          <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}" title="Open @${escapeHtml(coordName)}">
+          <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}" title="Abrir @${escapeHtml(coordName)}">
             ${renderBeeAvatarSvg(coordName, 'coordinator', {
               size: 32,
               activeDot: coordinator ? isMemberWorking(coordinator) : false
             })}
             <div class="coord-card-body">
               <div class="coord-card-head">
-                <span class="coord-card-name">Coordinator</span>
+                <span class="coord-card-name">Coordenador</span>
                 ${coordModelLabel ? `<span class="model-badge" title="${escapeHtml(coordModelLabel)}">${escapeHtml(coordModelLabel)}</span>` : ''}
               </div>
               <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
@@ -7083,15 +7109,15 @@ function initPanel(): void {
             .join('')
           const swarmMeta =
             swarmActiveCount > 0
-              ? `${swarmActiveCount} active · ${swarmDoneTasks}/${swarmTotalTasks} done`
-              : `${swarmDoneTasks}/${swarmTotalTasks} done`
+              ? `${swarmActiveCount} ${swarmActiveCount === 1 ? 'ativo' : 'ativos'} · ${swarmDoneTasks}/${swarmTotalTasks} concluídas`
+              : `${swarmDoneTasks}/${swarmTotalTasks} concluídas`
 
           const swarmSectionHtml = `
             <div class="overview-section">
               <div class="overview-section-head">
                 <span class="overview-section-title">
                   <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
-                  <span>Threads &amp; Workers</span>
+                  <span>Frentes e agentes</span>
                 </span>
                 <span class="overview-section-meta">${escapeHtml(swarmMeta)}</span>
               </div>
@@ -7104,12 +7130,12 @@ function initPanel(): void {
           const parallelSectionHtml = renderParallelTaskListSection(parallelSubagents, true)
           bodySectionsHtml = `${diagramCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
         } else {
-          const tasksTitle = swarmActiveCount > 0 ? `Running ${swarmActiveCount}` : 'Tasks'
-          const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} done`
+          const tasksTitle = swarmActiveCount > 0 ? `Em andamento (${swarmActiveCount})` : 'Tarefas'
+          const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} concluídas`
           const swarmRowsHtml =
             sortedSwarmWorkers.length > 0
               ? `<div class="agent-task-list">${sortedSwarmWorkers.map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false)).join('')}</div>`
-              : '<div class="muted-note">No workers assigned yet.</div>'
+              : '<div class="muted-note">Nenhum agente atribuído ainda.</div>'
 
           const tasksSectionHtml = `
             <div class="overview-section">
@@ -7126,7 +7152,7 @@ function initPanel(): void {
           const coordinatorSectionHtml = `
             <div class="overview-section">
               <div class="overview-section-head">
-                <span class="overview-section-title">Coordinator</span>
+                <span class="overview-section-title">Coordenador</span>
               </div>
               ${coordCardHtml}
             </div>
@@ -7143,7 +7169,7 @@ function initPanel(): void {
         ? `
           <div class="overview-section">
             <div class="overview-section-head">
-              <span class="overview-section-title">Screenshots</span>
+              <span class="overview-section-title">Capturas</span>
               <span class="overview-section-meta">${screenshots.length}</span>
             </div>
             <div class="screenshots-grid" data-screenshots-grid="true">
@@ -7169,12 +7195,12 @@ function initPanel(): void {
       return '<div class="skeleton-block" style="width:100%;height:100%;border-radius:0;"></div>'
     }
     if (entry.dataUrl && isSafeImageDataUrl(entry.dataUrl)) {
-      return `<img class="screenshot-thumb" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(item.caption || `Screenshot #${item.seq}`)}" />`
+      return `<img class="screenshot-thumb" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(item.caption || `Captura #${item.seq}`)}" />`
     }
     return `
       <div class="screenshot-placeholder">
-        <span>${escapeHtml(entry.error || 'Preview unavailable')}</span>
-        <span class="tok-seq" data-retry-screenshot="${escapeHtml(item.path)}">Retry</span>
+        <span>${escapeHtml(entry.error || 'Prévia indisponível')}</span>
+        <span class="tok-seq" data-retry-screenshot="${escapeHtml(item.path)}">Tentar novamente</span>
       </div>
     `
   }
@@ -7185,7 +7211,7 @@ function initPanel(): void {
         const rel = item.time ? formatRelativeTime(item.time) : ''
         return `
           <div class="screenshot-tile">
-            <button type="button" class="screenshot-thumb-btn" data-open-screenshot="${idx}" title="Inspect screenshot #${item.seq}">
+            <button type="button" class="screenshot-thumb-btn" data-open-screenshot="${idx}" title="Inspecionar captura #${item.seq}">
               ${buildScreenshotMediaHtml(swarm.swarmId, item)}
             </button>
             <div class="screenshot-meta">
@@ -7202,7 +7228,7 @@ function initPanel(): void {
 
   function updateScreenshotsInPlace(targetPath?: string): void {
     const swarm = state.snapshot?.activeSwarm
-    if (!swarm || state.activeTab !== 'overview') return
+    if (!swarm || state.activeTab !== 'overview' || state.overviewViewMode !== 'flow') return
     const grid = dom.overviewView.querySelector('[data-screenshots-grid]')
     if (!(grid instanceof HTMLElement)) return
     if (targetPath) {
@@ -7233,12 +7259,12 @@ function initPanel(): void {
     if (!entry || entry.loading) {
       bodyHtml = '<div class="skeleton-block" style="width:260px;height:180px;"></div>'
     } else if (entry.dataUrl && isSafeImageDataUrl(entry.dataUrl)) {
-      bodyHtml = `<img class="lightbox-img" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(lb.item.caption || `Screenshot #${lb.item.seq}`)}" />`
+      bodyHtml = `<img class="lightbox-img" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(lb.item.caption || `Captura #${lb.item.seq}`)}" />`
     } else {
       bodyHtml = `
         <div class="screenshot-placeholder">
-          <span>${escapeHtml(entry.error || 'Unable to load screenshot')}</span>
-          <button type="button" class="mini-btn" data-retry-screenshot="${escapeHtml(lb.item.path)}">Retry</button>
+          <span>${escapeHtml(entry.error || 'Não foi possível carregar a captura')}</span>
+          <button type="button" class="mini-btn" data-retry-screenshot="${escapeHtml(lb.item.path)}">Tentar novamente</button>
         </div>
       `
     }
@@ -7250,7 +7276,7 @@ function initPanel(): void {
             <button type="button" class="tok-seq" data-seq="${lb.item.seq}">#${lb.item.seq}</button>
             ${escapeHtml(lb.item.agent)}${rel ? ` · ${escapeHtml(rel)}` : ''}
           </span>
-          <button type="button" class="icon-ghost-btn" data-close-lightbox="true" aria-label="Close">×</button>
+          <button type="button" class="icon-ghost-btn" data-close-lightbox="true" aria-label="Fechar">×</button>
         </div>
         <div class="lightbox-body">${bodyHtml}</div>
         ${lb.item.caption ? `<div class="lightbox-caption">${escapeHtml(lb.item.caption)}</div>` : ''}
@@ -7514,12 +7540,12 @@ function initPanel(): void {
     const pills: string[] = []
     if (state.filterAgent !== 'all') {
       pills.push(
-        `<button type="button" class="removable-pill" data-clear-agent="true">Filter: @${escapeHtml(state.filterAgent)} ×</button>`
+        `<button type="button" class="removable-pill" data-clear-agent="true">Agente: @${escapeHtml(state.filterAgent)} ×</button>`
       )
     }
     if (state.filterKind !== 'all') {
       pills.push(
-        `<button type="button" class="removable-pill" data-clear-kind="true">Kind: ${escapeHtml(state.filterKind)} ×</button>`
+        `<button type="button" class="removable-pill" data-clear-kind="true">Tipo: ${escapeHtml(formatBoardKindLabel(state.filterKind))} ×</button>`
       )
     }
     dom.boardActivePills.innerHTML = pills.join('')
@@ -7529,14 +7555,14 @@ function initPanel(): void {
     const agentChips = agents
       .map((a) => {
         const active = state.filterAgent === a
-        const label = a === 'all' ? 'All' : `@${a}`
+        const label = a === 'all' ? 'Todos' : `@${a}`
         return `<button type="button" class="filter-chip ${active ? 'is-active' : ''}" data-agent-filter="${escapeHtml(a)}">${escapeHtml(label)}</button>`
       })
       .join('')
 
     const kindChips = BOARD_KIND_OPTIONS.map((k) => {
       const active = state.filterKind === k
-      const label = k === 'all' ? 'All kinds' : k
+      const label = formatBoardKindLabel(k)
       return `<button type="button" class="filter-chip ${active ? 'is-active' : ''}" data-kind-filter="${k}">${escapeHtml(label)}</button>`
     }).join('')
 
@@ -7544,8 +7570,8 @@ function initPanel(): void {
       <div class="filter-chips-row">${agentChips}</div>
       <div class="filter-chips-row">${kindChips}</div>
       <div class="filter-drawer-actions">
-        <button type="button" class="mini-btn" data-action="toggle-autoscroll" aria-pressed="${state.autoScroll ? 'true' : 'false'}">Auto-scroll</button>
-        <button type="button" class="mini-btn" data-action="copy-board">${SVG_COPY}<span>${state.copiedFeedback ? 'Copied' : 'Copy'}</span></button>
+        <button type="button" class="mini-btn" data-action="toggle-autoscroll" aria-pressed="${state.autoScroll ? 'true' : 'false'}">Auto-rolagem</button>
+        <button type="button" class="mini-btn" data-action="copy-board">${SVG_COPY}<span>${state.copiedFeedback ? 'Copiado' : 'Copiar'}</span></button>
       </div>
     `
   }
@@ -7598,12 +7624,14 @@ function initPanel(): void {
     if (sig !== state.lastBoardListSignature) {
       state.lastBoardListSignature = sig
       const truncatedNotice = swarm.messagesTruncated
-        ? `<div class="muted-note">Showing latest ${swarm.messages.length} of ${swarm.totalMessageCount} posts.</div>`
+        ? `<div class="muted-note">Mostrando os últimos ${swarm.messages.length} de ${swarm.totalMessageCount} posts.</div>`
         : ''
 
       if (filtered.length === 0) {
         const msg =
-          swarm.messages.length === 0 ? 'No board posts yet.' : 'No posts match the current filter.'
+          swarm.messages.length === 0
+            ? 'Nenhuma mensagem no mural ainda.'
+            : 'Nenhuma mensagem corresponde ao filtro atual.'
         dom.boardList.innerHTML = `${truncatedNotice}<div class="muted-note">${msg}</div>`
       } else {
         dom.boardList.innerHTML = `${truncatedNotice}${filtered
@@ -7641,14 +7669,14 @@ function initPanel(): void {
 
     const kindBadge =
       msg.kind === 'stall' || msg.kind === 'escalate' || msg.kind === 'done'
-        ? `<span class="kind-tag is-${escapeHtml(msg.kind)}">${escapeHtml(msg.kind)}</span>`
+        ? `<span class="kind-tag is-${escapeHtml(msg.kind)}">${escapeHtml(formatBoardKindLabel(msg.kind))}</span>`
         : ''
 
     const isLong = isLongBoardMessage(msg.text)
     const isExpanded = state.expandedMsgSeqs.has(msg.seq)
     const collapsedCls = isLong && !isExpanded ? 'is-collapsed' : ''
     const expandBtn = isLong
-      ? `<button type="button" class="msg-expand-btn" data-toggle-msg-seq="${msg.seq}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? 'Show less' : 'Show more'}</button>`
+      ? `<button type="button" class="msg-expand-btn" data-toggle-msg-seq="${msg.seq}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? 'Mostrar menos' : 'Mostrar mais'}</button>`
       : ''
 
     return `
@@ -7691,7 +7719,6 @@ function initPanel(): void {
       dom.membersSearchInput.value = state.membersSearchQuery
     }
 
-    const isParallel = isParallelRun(swarm)
     const query = state.membersSearchQuery.trim().toLowerCase()
     const latestByAgent = buildLatestMessageByAgent(swarm.messages)
 
@@ -7760,16 +7787,12 @@ function initPanel(): void {
     })
 
     if (swarm.members.length === 0) {
-      dom.membersList.innerHTML = isParallel
-        ? '<div class="muted-note">No agents recorded in this run.</div>'
-        : '<div class="muted-note">No members registered in this swarm.</div>'
+      dom.membersList.innerHTML = '<div class="muted-note">Nenhum agente registrado nesta execução.</div>'
       return
     }
 
     if (filtered.length === 0) {
-      dom.membersList.innerHTML = isParallel
-        ? '<div class="muted-note">No agents match your search.</div>'
-        : '<div class="muted-note">No members match your search.</div>'
+      dom.membersList.innerHTML = '<div class="muted-note">Nenhum agente corresponde à busca.</div>'
       return
     }
 
@@ -7782,7 +7805,7 @@ function initPanel(): void {
     if (activeWorkers.length > 0) {
       sections.push(`
         <div class="members-group">
-          <div class="section-label"><span>Active ${activeWorkers.length}</span></div>
+          <div class="section-label"><span>Ativos ${activeWorkers.length}</span></div>
           ${activeWorkers.map((m) => renderMemberRow(swarm, m, latestByAgent, 'active')).join('')}
         </div>
       `)
@@ -7791,7 +7814,7 @@ function initPanel(): void {
     if (standingByWorkers.length > 0) {
       sections.push(`
         <div class="members-group">
-          <div class="section-label"><span>Standing by ${standingByWorkers.length}</span></div>
+          <div class="section-label"><span>Aguardando ${standingByWorkers.length}</span></div>
           ${standingByWorkers.map((m) => renderMemberRow(swarm, m, latestByAgent, 'standing')).join('')}
         </div>
       `)
@@ -7802,7 +7825,7 @@ function initPanel(): void {
       sections.push(`
         <div class="members-group">
           <button type="button" class="members-group-toggle" data-toggle-retired="true" aria-expanded="${showRetiredList ? 'true' : 'false'}">
-            <span>Retired ${retiredWorkers.length}</span>
+            <span>Encerrados ${retiredWorkers.length}</span>
             <span>${showRetiredList ? '▾' : '▸'}</span>
           </button>
           ${showRetiredList ? retiredWorkers.map((m) => renderMemberRow(swarm, m, latestByAgent, 'retired')).join('') : ''}
@@ -7846,13 +7869,13 @@ function initPanel(): void {
     const subLabel =
       bucket === 'coordinator'
         ? isParallel
-          ? 'Orchestrator'
-          : 'Coordinator'
+          ? 'Orquestrador'
+          : 'Coordenador'
         : bucket === 'active'
-          ? 'Working'
+          ? 'Em andamento'
           : bucket === 'standing'
-            ? 'Waiting'
-            : 'Retired'
+            ? 'Aguardando'
+            : 'Encerrado'
 
     const subRoleCls = isWorking ? 'is-working' : isWaiting ? 'is-waiting' : ''
     const snippet =
@@ -7905,14 +7928,14 @@ function initPanel(): void {
       bodyHtml = `
         <div class="banner is-error">
           <div class="banner-text">${escapeHtml(entry.error)}</div>
-          <button type="button" class="mini-btn" data-refresh-transcript="${escName}">Retry</button>
+          <button type="button" class="mini-btn" data-refresh-transcript="${escName}">Tentar novamente</button>
         </div>
       `
     } else if (!hasSteps || !entry.data) {
-      bodyHtml = '<div class="muted-note">No transcript steps recorded yet.</div>'
+      bodyHtml = '<div class="muted-note">Nenhum passo registrado na transcrição ainda.</div>'
     } else {
       bodyHtml = `
-        ${entry.data.truncatedFromTail ? '<div class="muted-note">Showing latest steps from tail window.</div>' : ''}
+        ${entry.data.truncatedFromTail ? '<div class="muted-note">Mostrando os passos mais recentes.</div>' : ''}
         <div class="transcript-steps ${state.transcriptExpanded ? 'is-expanded' : ''}" data-transcript-scroll="${escName}">
           ${entry.data.steps.map((s) => renderTranscriptStep(s)).join('')}
         </div>
@@ -7921,18 +7944,18 @@ function initPanel(): void {
 
     const boardJumpBtn = isParallel
       ? ''
-      : `<button type="button" class="mini-btn" data-member-board="${escName}" title="Filter Board by @${escName}">Board</button>`
+      : `<button type="button" class="mini-btn" data-member-board="${escName}" title="Filtrar mural por @${escName}">Mural</button>`
 
     return `
       <div class="transcript-drawer">
         <div class="transcript-head">
-          <span class="transcript-title">Live Transcript</span>
+          <span class="transcript-title">Transcrição ao vivo</span>
           <div class="transcript-actions">
             ${boardJumpBtn}
-            <button type="button" class="mini-btn" data-action="toggle-thinking" aria-pressed="${state.showTranscriptThinking ? 'true' : 'false'}">Thinking</button>
-            <button type="button" class="mini-btn" data-action="toggle-transcript-height" aria-pressed="${state.transcriptExpanded ? 'true' : 'false'}">${state.transcriptExpanded ? 'Compact' : 'Expand'}</button>
-            ${hasSteps ? `<button type="button" class="mini-btn" data-copy-transcript="${escName}">${SVG_COPY}<span>${state.transcriptCopiedFeedback ? 'Copied' : 'Copy'}</span></button>` : ''}
-            <button type="button" class="icon-ghost-btn" data-refresh-transcript="${escName}" title="Refresh transcript" aria-label="Refresh transcript">${SVG_REFRESH}</button>
+            <button type="button" class="mini-btn" data-action="toggle-thinking" aria-pressed="${state.showTranscriptThinking ? 'true' : 'false'}">Raciocínio</button>
+            <button type="button" class="mini-btn" data-action="toggle-transcript-height" aria-pressed="${state.transcriptExpanded ? 'true' : 'false'}">${state.transcriptExpanded ? 'Compactar' : 'Expandir'}</button>
+            ${hasSteps ? `<button type="button" class="mini-btn" data-copy-transcript="${escName}">${SVG_COPY}<span>${state.transcriptCopiedFeedback ? 'Copiado' : 'Copiar'}</span></button>` : ''}
+            <button type="button" class="icon-ghost-btn" data-refresh-transcript="${escName}" title="Atualizar transcrição" aria-label="Atualizar transcrição">${SVG_REFRESH}</button>
           </div>
         </div>
         ${bodyHtml}
@@ -7960,110 +7983,14 @@ function initPanel(): void {
     `
   }
 
-  // ---- Graph / Fan-out Tab ----
-  // Swarm: Replay + [Hive | Mentions] (faithful to Print #4)
-  // Parallel: Dedicated 1->N Fan-out diagram (zero peer edges)
+  // ---- Colmeia View (Swarm only, inside Agora: Replay + [Colmeia | Menções]) ----
 
   function renderGraph(swarm: SwarmDetail): void {
-    const isParallel = isParallelRun(swarm)
-    stopRoomLoop()
-
-    if (isParallel) {
-      dom.graphControls.classList.add('is-hidden')
-      dom.graphSvgHost.classList.add('is-fanout')
-
-      const fanoutSig = [
-        'fanout-v010',
-        swarm.swarmId,
-        swarm.isActive ? '1' : '0',
-        swarm.orchestratorState ?? '',
-        state.isCompactOverview ? '1' : '0',
-        state.overviewShowWaveDone ? '1' : '0',
-        swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
-        swarm.members
-          .map(
-            (m) =>
-              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
-          )
-          .join(';')
-      ].join('|')
-
-      if (fanoutSig === state.lastGraphSvgSignature) return
-      state.lastGraphSvgSignature = fanoutSig
-
-      const zoomBtnHtml =
-        '<button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>'
-
-      if (state.isCompactOverview) {
-        const compactHtml = renderParallelDiagramCompactHtml(swarm.members, swarm.plan, {
-          isLive: swarm.isActive,
-          showAll: !swarm.isActive,
-          hideOverflowToggle: !swarm.isActive,
-          showCompletedInWave: state.overviewShowWaveDone,
-          orchestratorState: swarm.orchestratorState
-        })
-        dom.graphSvgHost.innerHTML = `
-          <div class="surface-card overview-graph-card">
-            <div class="overview-graph-head">
-              <span class="overview-graph-title">
-                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
-                <span>${swarm.isActive ? 'Trabalhando agora' : 'Orquestrador → Agentes'}</span>
-              </span>
-              <span class="overview-graph-actions">${zoomBtnHtml}</span>
-            </div>
-            <div class="flow-diagram-box is-compact">
-              ${compactHtml}
-            </div>
-          </div>
-        `
-      } else {
-        const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
-          isLive: swarm.isActive,
-          idPrefix: 'fan-par',
-          maxCards: 12,
-          showCompletedInWave: state.overviewShowWaveDone,
-          orchestratorState: swarm.orchestratorState
-        })
-        const wavePillsHtml = buildParallelWavePillsHtml(
-          swarm.isActive,
-          parallelDiagram.doneInWaveCount,
-          parallelDiagram.olderHistoryCount
-        )
-        const fanout = buildFanoutLayout(swarm.members, swarm.plan)
-        const lanesHtml =
-          !swarm.isActive && parallelDiagram.shownAgents < parallelDiagram.totalAgents
-            ? buildFanoutLanesMarkup(fanout)
-            : ''
-        const titleLabel = swarm.isActive
-          ? parallelDiagram.activeCount > 0
-            ? `Trabalhando agora · ${parallelDiagram.activeCount} ${parallelDiagram.activeCount === 1 ? 'ativo' : 'ativos'}`
-            : parallelDiagram.doneInWaveCount > 0
-              ? 'Finalizando rodada'
-              : 'Sem ativos agora'
-          : `Orquestrador → ${parallelDiagram.totalAgents} ${parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'}`
-
-        dom.graphSvgHost.innerHTML = `
-          <div class="fanout-diagram-shell">
-            <div class="surface-card overview-graph-card">
-              <div class="overview-graph-head">
-                <span class="overview-graph-title">
-                  <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
-                  <span>${escapeHtml(titleLabel)}</span>
-                </span>
-                <span class="overview-graph-actions">${zoomBtnHtml}</span>
-              </div>
-              <div class="flow-diagram-box">
-                ${parallelDiagram.svgHtml}
-              </div>
-              ${wavePillsHtml}
-              ${parallelDiagram.legendHtml}
-            </div>
-            ${lanesHtml}
-          </div>
-        `
-      }
+    if (isParallelRun(swarm)) {
+      stopReplay(false)
       return
     }
+    stopRoomLoop()
 
     dom.graphControls.classList.remove('is-hidden')
     dom.graphSvgHost.classList.remove('is-fanout')
@@ -8092,7 +8019,7 @@ function initPanel(): void {
         ? `#${currentMsg.seq} / #${lastSeq} · ${totalPosts} posts`
         : `${totalPosts} ${totalPosts === 1 ? 'post' : 'posts'}`
 
-    // Segmented mode toggle (Swarm: Hive | Mentions only)
+    // Segmented mode toggle (Swarm: Colmeia | Menções)
     dom.graphModeHiveBtn.classList.toggle('is-active', state.graphMode === 'hive')
     dom.graphModeMentionsBtn.classList.toggle('is-active', state.graphMode === 'mentions')
 
@@ -8136,59 +8063,7 @@ function initPanel(): void {
     }
   }
 
-  function buildFanoutLanesMarkup(fanout: FanoutLayout): string {
-    const { lanes } = fanout
-    if (lanes.length === 0) {
-      return ''
-    }
-
-    const lanesHtml = lanes
-      .map((lane) => {
-        const isDone = lane.phaseCategory === 'done'
-        const statusLabel = formatPhaseStatusLabel(lane.phaseCategory)
-        const modelLabel = formatModelLabel(lane.model)
-        const briefText = lane.brief || ''
-        const roleLower = lane.role.trim().toLowerCase()
-        const hasSpecificRole =
-          Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
-        const primaryText = briefText || `@${lane.name}`
-        const handleText = briefText
-          ? hasSpecificRole
-            ? lane.role.trim()
-            : `@${lane.name}`
-          : hasSpecificRole && roleLower !== lane.name.toLowerCase()
-            ? lane.role.trim()
-            : ''
-
-        return `
-          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" data-graph-member="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
-            <span class="agent-task-avatar">
-              ${renderBeeAvatarSvg(lane.name, lane.role, { size: 24, retired: isDone })}
-              ${renderAgentStatusDot(lane.phaseCategory)}
-            </span>
-            <span class="agent-task-content">
-              <span class="agent-task-top">
-                <span class="agent-task-title">${escapeHtml(primaryText)}</span>
-                <span class="fanout-status-badge is-${lane.phaseCategory}">${statusLabel}</span>
-              </span>
-              ${
-                handleText || modelLabel
-                  ? `<span class="agent-task-meta-row">
-                      ${handleText ? `<span class="agent-task-handle">${escapeHtml(handleText)}</span>` : '<span></span>'}
-                      ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
-                    </span>`
-                  : ''
-              }
-            </span>
-          </button>
-        `
-      })
-      .join('')
-
-    return `<div class="fanout-lanes">${lanesHtml}</div>`
-  }
-
-  // ---- Top-Level Room Tab (2D Studio with Replay for Swarm & Parallel) ----
+  // ---- Sala View (2D Studio with Replay inside Agora for Swarm & Parallel) ----
 
   function renderRoom(swarm: SwarmDetail): void {
     const isParallel = isParallelRun(swarm)
@@ -8211,16 +8086,16 @@ function initPanel(): void {
     dom.roomReplayLiveBtn.setAttribute('aria-pressed', isPinnedLive ? 'true' : 'false')
 
     dom.roomModeSubtitle.textContent = isParallel
-      ? 'Parallel Delegation Studio · Orchestrator dispatches briefs and collects results (isolated agents)'
-      : 'Collaborative Swarm Room · agents walk between desks to debate (@mentions)'
+      ? 'Estúdio paralelo · Orquestrador envia tarefas e coleta entregas (agentes isolados)'
+      : 'Sala colaborativa · agentes circulam entre as mesas para debater (@menções)'
 
     if (!hasSteps) {
-      dom.roomStepLabel.textContent = '0 steps'
+      dom.roomStepLabel.textContent = isParallel ? '0 passos' : '0 posts'
     } else if (!isPinnedLive && currentEvent && lastSeq !== null) {
       dom.roomStepLabel.textContent = `#${currentEvent.seq} / #${lastSeq}`
     } else {
       dom.roomStepLabel.textContent = isParallel
-        ? `${events.length} ${events.length === 1 ? 'step' : 'steps'}`
+        ? `${events.length} ${events.length === 1 ? 'passo' : 'passos'}`
         : `${events.length} ${events.length === 1 ? 'post' : 'posts'}`
     }
 
@@ -8235,12 +8110,12 @@ function initPanel(): void {
         dom.roomCaption.textContent = `#${currentEvent.seq} ${direction}: ${preview}`
         dom.roomCaption.dataset.member =
           currentEvent.kind === 'brief' && targetMention ? targetMention : currentEvent.agent
-        dom.roomCaption.title = 'Click to open agent Live Transcript'
+        dom.roomCaption.title = 'Clique para abrir a transcrição ao vivo do agente'
         delete dom.roomCaption.dataset.seq
       } else {
         dom.roomCaption.textContent = `#${currentEvent.seq} @${currentEvent.agent}: ${preview}`
         dom.roomCaption.dataset.seq = String(currentEvent.seq)
-        dom.roomCaption.title = 'Click to jump to this post on Board'
+        dom.roomCaption.title = 'Clique para abrir este post no Mural'
         delete dom.roomCaption.dataset.member
       }
       dom.roomCaption.classList.remove('is-hidden')
@@ -8286,9 +8161,12 @@ function initPanel(): void {
         const itemsInRow = Math.min(cols, count - r * cols)
         const bx = cell.cx + (c - (itemsInRow - 1) / 2) * gapX
         const by = baseY + r * gapY
+        const phaseLabel = m.retired
+          ? 'encerrado'
+          : formatPhaseStatusLabel(m.phase).toLowerCase()
         return `
           <g class="hive-member-hit" data-graph-member="${escapeHtml(m.name)}">
-            <title>@${escapeHtml(m.name)} (${escapeHtml(m.retired ? 'retired' : m.phase)})</title>
+            <title>@${escapeHtml(m.name)} (${escapeHtml(phaseLabel)})</title>
             ${renderBeeSvgGroup(m.name, m.role, bx, by, beeSize, {
               retired: m.retired,
               activeDot: m.phase === 'working'
@@ -8325,7 +8203,7 @@ function initPanel(): void {
 
         const labelText = truncateText(cell.label, 16)
         const subText = cell.isCenter
-          ? `${cell.doneCount} of ${cell.totalCount} done`
+          ? `${cell.doneCount} de ${cell.totalCount} concluídas`
           : `${cell.doneCount}/${cell.totalCount}`
 
         const textMarkup = cell.isCenter
@@ -8378,20 +8256,20 @@ function initPanel(): void {
     const legendHtml = isParallel
       ? `
         <div class="graph-legend">
-          <span class="legend-item"><span class="legend-line is-msg"></span>Working</span>
-          <span class="legend-item"><span class="legend-line is-done"></span>Agents done</span>
+          <span class="legend-item"><span class="legend-line is-msg"></span>Em andamento</span>
+          <span class="legend-item"><span class="legend-line is-done"></span>Concluídos</span>
         </div>
       `
       : `
         <div class="graph-legend">
-          <span class="legend-item"><span class="legend-line is-done"></span>Tasks done</span>
-          <span class="legend-item"><span class="legend-line is-msg"></span>Message just sent</span>
-          <span class="legend-item"><span class="legend-line is-wait"></span>Waiting on</span>
+          <span class="legend-item"><span class="legend-line is-done"></span>Tarefas concluídas</span>
+          <span class="legend-item"><span class="legend-line is-msg"></span>Mensagem enviada</span>
+          <span class="legend-item"><span class="legend-line is-wait"></span>Aguardando</span>
         </div>
       `
 
     return `
-      <svg class="hive-svg" viewBox="0 0 ${hive.width} ${hive.height}" role="img" aria-label="${isParallel ? 'Parallel Agents Hive view' : 'Swarm Hive view'}">
+      <svg class="hive-svg" viewBox="0 0 ${hive.width} ${hive.height}" role="img" aria-label="${isParallel ? 'Colmeia de agentes paralelos' : 'Visão em colmeia do enxame'}">
         <defs>
           <marker id="${msgMarkerId}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--agy-blue)" />
@@ -8409,7 +8287,7 @@ function initPanel(): void {
 
   function buildMentionsSvgMarkup(graph: HandoffGraph): string {
     if (graph.nodes.length === 0) {
-      return '<div class="muted-note">No members to visualize yet.</div>'
+      return '<div class="muted-note">Nenhum agente para visualizar ainda.</div>'
     }
 
     const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
@@ -8451,7 +8329,7 @@ function initPanel(): void {
         const retired = node.phase === 'done'
         return `
           <g class="mentions-node" data-graph-member="${escapeHtml(node.id)}">
-            <title>@${escapeHtml(node.label)} (${escapeHtml(node.phase)})</title>
+            <title>@${escapeHtml(node.label)} (${escapeHtml(formatPhaseStatusLabel(node.phase).toLowerCase())})</title>
             <circle class="mentions-node-ring is-${node.phase}" cx="${node.x}" cy="${node.y}" r="${r}" />
             ${renderBeeSvgGroup(node.label, node.role, node.x, node.y, beeSize, {
               retired,
@@ -8464,7 +8342,7 @@ function initPanel(): void {
       .join('')
 
     return `
-      <svg class="mentions-svg" viewBox="0 0 ${graph.width} ${graph.height}" role="img" aria-label="Mentions graph">
+      <svg class="mentions-svg" viewBox="0 0 ${graph.width} ${graph.height}" role="img" aria-label="Grafo de menções">
         <defs>
           <marker id="mentions-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto">
             <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--agy-muted)" />
@@ -8479,15 +8357,39 @@ function initPanel(): void {
     `
   }
 
+  function renderAgoraModeBar(isParallel: boolean): void {
+    dom.agoraModeHiveBtn.classList.toggle('is-hidden', isParallel)
+    const activeMode: OverviewViewMode =
+      isParallel && state.overviewViewMode === 'hive' ? 'flow' : state.overviewViewMode
+    const modeButtons: Array<[HTMLButtonElement, OverviewViewMode]> = [
+      [dom.agoraModeFlowBtn, 'flow'],
+      [dom.agoraModeRoomBtn, 'room'],
+      [dom.agoraModeHiveBtn, 'hive']
+    ]
+    for (const [btn, mode] of modeButtons) {
+      const isActive = activeMode === mode
+      btn.classList.toggle('is-active', isActive)
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false')
+    }
+  }
+
   // ---- Main Render Coordinator ----
 
   function render(): void {
     const prevScrollTop = dom.main.scrollTop
     const wasNearBottom = isNearBottom()
-    if (isParallelRun(state.snapshot?.activeSwarm) && state.activeTab === 'board') {
-      state.activeTab = 'overview'
+    if (isParallelRun(state.snapshot?.activeSwarm)) {
+      if (state.activeTab === 'board') {
+        state.activeTab = 'overview'
+      }
+      if (state.overviewViewMode === 'hive') {
+        stopReplay(false)
+        state.overviewViewMode = 'flow'
+      }
     }
     const switchedTab = state.lastRenderedTab !== state.activeTab
+    const switchedOverviewMode =
+      state.activeTab === 'overview' && state.lastRenderedOverviewMode !== state.overviewViewMode
 
     renderHeader()
     renderBanners()
@@ -8501,17 +8403,24 @@ function initPanel(): void {
       state.snapshot.activeSwarm === null
     const activeSwarm =
       !showLoading && !showErrorFull ? state.snapshot?.activeSwarm ?? null : null
+    const isParallel = isParallelRun(activeSwarm)
+    const showAgora = Boolean(activeSwarm && state.activeTab === 'overview')
 
     dom.loadingView.classList.toggle('is-hidden', !showLoading)
     dom.errorView.classList.toggle('is-hidden', !showErrorFull)
     dom.emptyView.classList.toggle('is-hidden', !showEmpty)
-    dom.overviewView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'overview')
+    dom.agoraPanel.classList.toggle('is-hidden', !showAgora)
+    dom.overviewView.classList.toggle('is-hidden', !showAgora || state.overviewViewMode !== 'flow')
+    dom.graphView.classList.toggle('is-hidden', !showAgora || state.overviewViewMode !== 'hive' || isParallel)
+    dom.roomView.classList.toggle('is-hidden', !showAgora || state.overviewViewMode !== 'room')
     dom.boardView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'board')
     dom.membersView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'members')
-    dom.graphView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'graph')
-    dom.roomView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'room')
 
-    if (!activeSwarm || state.activeTab !== 'room') {
+    if (!showAgora || state.overviewViewMode !== 'hive' || isParallel) {
+      stopReplay(false)
+    }
+    if (!showAgora || state.overviewViewMode !== 'room') {
+      stopRoomReplay(false)
       stopRoomLoop()
     }
 
@@ -8531,22 +8440,26 @@ function initPanel(): void {
     const switchedSwarm = state.lastRenderedSwarmId !== activeSwarm.swarmId
     state.lastRenderedSwarmId = activeSwarm.swarmId
     state.lastRenderedTab = state.activeTab
+    state.lastRenderedOverviewMode = state.activeTab === 'overview' ? state.overviewViewMode : null
 
     let didAutoScroll = false
     if (state.activeTab === 'overview') {
-      renderOverview(activeSwarm)
+      renderAgoraModeBar(isParallel)
+      if (state.overviewViewMode === 'flow') {
+        renderOverview(activeSwarm)
+      } else if (state.overviewViewMode === 'room') {
+        renderRoom(activeSwarm)
+      } else if (!isParallel) {
+        renderGraph(activeSwarm)
+      }
     } else if (state.activeTab === 'board') {
       renderBoardFilterControls()
       didAutoScroll = renderBoardMessages(switchedSwarm || switchedTab || wasNearBottom)
-    } else if (state.activeTab === 'members') {
-      renderMembers()
-    } else if (state.activeTab === 'graph') {
-      renderGraph(activeSwarm)
     } else {
-      renderRoom(activeSwarm)
+      renderMembers()
     }
 
-    if (switchedSwarm || switchedTab) {
+    if (switchedSwarm || switchedTab || switchedOverviewMode) {
       if (state.activeTab === 'board' && state.autoScroll) {
         scrollBoardToBottom(false)
       } else {
