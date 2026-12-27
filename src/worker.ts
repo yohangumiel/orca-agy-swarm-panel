@@ -522,10 +522,15 @@ function processSwarmNotifications(
       if (!workersEnded) {
         continue
       }
-      const key = `done:${swarmId}`
+      const isParallel = record.detail.runKind === 'parallel'
+      const key = isParallel
+        ? `done:${swarmId}:${record.summary.totalWorkerCount}`
+        : `done:${swarmId}`
       if (rememberNotifiedKey(rt, key, nextActiveSwarmIds) && canNotify) {
-        const title = 'AgY Swarm · Finished'
-        const body = `${record.summary.title} (${record.summary.totalWorkerCount} workers, ${record.detail.totalMessageCount} msgs)`
+        const title = isParallel ? 'AgY Parallel · Finished' : 'AgY Swarm · Finished'
+        const body = isParallel
+          ? `${record.summary.title} (${record.summary.totalWorkerCount} subagents done)`
+          : `${record.summary.title} (${record.summary.totalWorkerCount} workers, ${record.detail.totalMessageCount} msgs)`
         dispatchNotification(rt, title, body)
       }
     }
@@ -585,12 +590,17 @@ function computeStatusBarPayload(
     tone = 'accent'
   }
 
+  const isParallel = activeSwarm.detail.runKind === 'parallel'
+  const modeLabel = isParallel ? 'Parallel' : 'Swarm'
+
   const text = truncateStatusBarField(
-    totalWorkers > 0 ? `Swarm ${workingCount}/${totalWorkers}` : 'Swarm Active',
+    totalWorkers > 0 ? `${modeLabel} ${workingCount}/${totalWorkers}` : `${modeLabel} Active`,
     MAX_STATUS_BAR_TEXT_CHARS
   )
   const tooltip = truncateStatusBarField(
-    `${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`,
+    isParallel
+      ? `Parallel · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${totalWorkers} subagents)`
+      : `Swarm · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`,
     MAX_STATUS_BAR_TOOLTIP_CHARS
   )
 

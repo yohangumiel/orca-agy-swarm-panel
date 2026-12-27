@@ -2,6 +2,7 @@ import type {
   BoardMessage,
   BoardMessageKind,
   MemberTranscriptResponse,
+  OrchestrationRunKind,
   SwarmDetail,
   SwarmMember,
   SwarmPanelSnapshot,
@@ -125,6 +126,7 @@ interface PanelDomRefs {
   titleBtn: HTMLButtonElement
   titleText: HTMLElement
   titleChevron: HTMLElement
+  runKindTag: HTMLElement
   statusIndicator: HTMLElement
   statusText: HTMLElement
   refreshBtn: HTMLButtonElement
@@ -135,6 +137,7 @@ interface PanelDomRefs {
   tabMembersBtn: HTMLButtonElement
   tabGraphBtn: HTMLButtonElement
   tabBoardCount: HTMLElement
+  tabMembersLabel: HTMLElement
   tabMembersCount: HTMLElement
   main: HTMLElement
   bannerHost: HTMLElement
@@ -157,6 +160,7 @@ interface PanelDomRefs {
   membersSearchInput: HTMLInputElement
   membersList: HTMLElement
   graphView: HTMLElement
+  graphReplayRow: HTMLElement
   graphReplayStartBtn: HTMLButtonElement
   graphReplayPrevBtn: HTMLButtonElement
   graphReplayPlayBtn: HTMLButtonElement
@@ -371,6 +375,56 @@ select:focus-visible,
 
 .header-status.is-finished {
   color: var(--agy-blue);
+}
+
+.run-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--agy-blue) 32%, transparent);
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.run-kind-tag.is-swarm,
+.run-kind-pill.is-swarm {
+  border-color: color-mix(in srgb, var(--agy-amber) 34%, transparent);
+  background: var(--agy-amber-soft);
+  color: var(--agy-amber);
+}
+
+.run-kind-tag.is-parallel,
+.run-kind-pill.is-parallel {
+  border-color: color-mix(in srgb, var(--agy-blue) 32%, transparent);
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+}
+
+.run-kind-tag.is-normal {
+  border-color: var(--agy-border);
+  background: var(--agy-surface-2);
+  color: var(--agy-muted);
+}
+
+.run-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--agy-blue) 28%, transparent);
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .icon-ghost-btn {
@@ -700,12 +754,12 @@ select:focus-visible,
 .running-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .running-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   min-width: 0;
 }
@@ -714,6 +768,7 @@ select:focus-visible,
   flex-shrink: 0;
   width: 14px;
   height: 14px;
+  margin-top: 2px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -728,9 +783,41 @@ select:focus-visible,
   min-width: 0;
   font-size: 12px;
   color: var(--orca-foreground);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.running-row-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+  max-width: 48%;
+}
+
+.model-badge {
+  display: inline-block;
+  max-width: 150px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--agy-border);
+  background: color-mix(in srgb, var(--orca-foreground) 4%, transparent);
+  color: var(--agy-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-working-count {
+  color: var(--agy-blue);
+  font-weight: 600;
 }
 
 .worker-pill-btn {
@@ -1541,6 +1628,11 @@ select:focus-visible,
   font-weight: 500;
 }
 
+.member-subrole.is-waiting {
+  color: var(--agy-amber);
+  font-weight: 500;
+}
+
 .member-right-meta {
   font-size: 10.5px;
   color: var(--agy-muted);
@@ -1869,6 +1961,14 @@ select:focus-visible,
   fill: none;
   stroke: var(--agy-blue);
   stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.hive-edge-work {
+  fill: none;
+  stroke: color-mix(in srgb, var(--agy-blue) 68%, transparent);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3;
   stroke-linecap: round;
 }
 
@@ -2217,6 +2317,45 @@ function isSafeImageDataUrl(url: string | null | undefined): url is string {
   return /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(url.trim())
 }
 
+function isParallelRun(run: { runKind?: OrchestrationRunKind } | null | undefined): boolean {
+  return run?.runKind === 'parallel'
+}
+
+function isOrchestratorOrCoordinator(member: { name: string; role?: string }): boolean {
+  if (isCoordinatorBee(member.name, member.role)) return true
+  const roleLower = (member.role ?? '').trim().toLowerCase()
+  const nameLower = (member.name ?? '').trim().toLowerCase()
+  return roleLower === 'orchestrator' || nameLower === 'orchestrator'
+}
+
+function getVisibleTabs(swarm: SwarmDetail | null): readonly PanelTab[] {
+  return isParallelRun(swarm)
+    ? (['overview', 'members', 'graph'] as const)
+    : TAB_ORDER
+}
+
+function getPlanTaskSafe(plan: SwarmDetail['plan'], memberName: string): string {
+  if (!plan || !plan.tasks) return ''
+  if (!Object.hasOwn(plan.tasks, memberName)) return ''
+  const raw = plan.tasks[memberName]
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+function resolveMemberBrief(
+  swarm: SwarmDetail,
+  member: SwarmMember,
+  latestByAgent: ReadonlyMap<string, BoardMessage>,
+  maxMsgLen = 120
+): string {
+  const explicitBrief = member.taskBrief?.trim()
+  if (explicitBrief) return explicitBrief
+  const planTask = getPlanTaskSafe(swarm.plan, member.name)
+  if (planTask) return planTask
+  const lastMsg = latestByAgent.get(member.name.toLowerCase())
+  if (lastMsg) return summarizeBubbleText(lastMsg.text, maxMsgLen)
+  return ''
+}
+
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text
   return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
@@ -2321,15 +2460,16 @@ function buildShellDom(): PanelDomRefs {
           <span class="header-chevron is-hidden" data-ref="titleChevron">▾</span>
         </button>
         <div class="header-right">
+          <span class="run-kind-tag is-hidden" data-ref="runKindTag">Parallel</span>
           <span class="header-status" data-ref="statusIndicator"><span class="status-dot"></span><span data-ref="statusText">Loading</span></span>
           <button type="button" class="icon-ghost-btn" data-ref="refreshBtn" title="Refresh" aria-label="Refresh">${SVG_REFRESH}</button>
         </div>
       </div>
-      <div class="swarm-popover is-hidden" data-ref="popover" role="menu" aria-label="Switch Swarm"></div>
-      <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Swarm views">
+      <div class="swarm-popover is-hidden" data-ref="popover" role="menu" aria-label="Switch run"></div>
+      <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Run views">
         <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Overview</button>
         <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Board <span class="tab-count" data-ref="tabBoardCount"></span></button>
-        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members">Members <span class="tab-count" data-ref="tabMembersCount"></span></button>
+        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members"><span data-ref="tabMembersLabel">Members</span> <span class="tab-count" data-ref="tabMembersCount"></span></button>
         <button type="button" class="tab-btn" id="tab-graph" role="tab" aria-selected="false" aria-controls="panel-graph" tabindex="-1" data-tab="graph">Graph</button>
       </nav>
     </header>
@@ -2345,7 +2485,7 @@ function buildShellDom(): PanelDomRefs {
         <div data-ref="emptyHero"></div>
         <div class="search-box is-hidden" data-ref="emptySearchWrap">
           <span class="search-box-icon">${SVG_SEARCH}</span>
-          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Search swarms" aria-label="Search swarms" />
+          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Search runs" aria-label="Search runs" />
         </div>
         <div class="view-stack" data-ref="emptyList"></div>
       </section>
@@ -2372,7 +2512,7 @@ function buildShellDom(): PanelDomRefs {
       </section>
       <section class="is-hidden view-stack" id="panel-graph" role="tabpanel" aria-labelledby="tab-graph" data-ref="graphView">
         <div class="graph-controls">
-          <div class="replay-row">
+          <div class="replay-row" data-ref="graphReplayRow">
             <button type="button" class="replay-btn" data-ref="graphReplayStartBtn" title="Jump to start" aria-label="Jump to start">|&lt;</button>
             <button type="button" class="replay-btn" data-ref="graphReplayPrevBtn" title="Previous post" aria-label="Previous post">&lt;</button>
             <button type="button" class="replay-btn" data-ref="graphReplayPlayBtn" title="Play or pause replay" aria-label="Play replay">▶</button>
@@ -2421,6 +2561,7 @@ function buildShellDom(): PanelDomRefs {
     titleBtn: req('[data-ref="titleBtn"]'),
     titleText: req('[data-ref="titleText"]'),
     titleChevron: req('[data-ref="titleChevron"]'),
+    runKindTag: req('[data-ref="runKindTag"]'),
     statusIndicator: req('[data-ref="statusIndicator"]'),
     statusText: req('[data-ref="statusText"]'),
     refreshBtn: req('[data-ref="refreshBtn"]'),
@@ -2431,6 +2572,7 @@ function buildShellDom(): PanelDomRefs {
     tabMembersBtn: req('[data-tab="members"]'),
     tabGraphBtn: req('[data-tab="graph"]'),
     tabBoardCount: req('[data-ref="tabBoardCount"]'),
+    tabMembersLabel: req('[data-ref="tabMembersLabel"]'),
     tabMembersCount: req('[data-ref="tabMembersCount"]'),
     main: req('[data-ref="main"]'),
     bannerHost: req('[data-ref="bannerHost"]'),
@@ -2453,6 +2595,7 @@ function buildShellDom(): PanelDomRefs {
     membersSearchInput: req('[data-ref="membersSearchInput"]'),
     membersList: req('[data-ref="membersList"]'),
     graphView: req('[data-ref="graphView"]'),
+    graphReplayRow: req('[data-ref="graphReplayRow"]'),
     graphReplayStartBtn: req('[data-ref="graphReplayStartBtn"]'),
     graphReplayPrevBtn: req('[data-ref="graphReplayPrevBtn"]'),
     graphReplayPlayBtn: req('[data-ref="graphReplayPlayBtn"]'),
@@ -2618,17 +2761,19 @@ function initPanel(): void {
   }
 
   const setActiveTab = (tab: PanelTab, focusTabBtn = false): void => {
-    const changed = state.activeTab !== tab
-    if (changed && tab !== 'graph') {
+    const resolvedTab: PanelTab =
+      tab === 'board' && isParallelRun(state.snapshot?.activeSwarm) ? 'overview' : tab
+    const changed = state.activeTab !== resolvedTab
+    if (changed && resolvedTab !== 'graph') {
       stopReplay(false)
       stopRoomLoop()
     }
-    state.activeTab = tab
+    state.activeTab = resolvedTab
     if (changed) {
       render()
     }
     if (focusTabBtn) {
-      getTabButton(tab).focus()
+      getTabButton(resolvedTab).focus()
     }
   }
 
@@ -2693,6 +2838,15 @@ function initPanel(): void {
         if (existing && existing.lastFetchedUpdatedAtMs < next.activeSwarm.updatedAtMs) {
           void fetchMemberTranscript(next.activeSwarm.swarmId, state.expandedMember, true)
         }
+      }
+    }
+
+    if (isParallelRun(next.activeSwarm)) {
+      if (state.activeTab === 'board') {
+        state.activeTab = 'overview'
+      }
+      if (state.graphMode === 'mentions' && next.activeSwarm && next.activeSwarm.messages.length === 0) {
+        state.graphMode = 'hive'
       }
     }
 
@@ -2828,7 +2982,11 @@ function initPanel(): void {
     if (!swarm) return
     const target = swarm.members.find((m) => m.name.toLowerCase() === memberName.toLowerCase())
     if (!target) {
-      filterBoardByAgent(memberName)
+      if (isParallelRun(swarm)) {
+        setActiveTab('members')
+      } else {
+        filterBoardByAgent(memberName)
+      }
       return
     }
     if (isMemberDone(target)) {
@@ -3042,23 +3200,37 @@ function initPanel(): void {
       dom.graphRoomFooter.innerHTML = ''
       return
     }
+    const isParallel = isParallelRun(swarm)
     const selected = state.roomSelectedAgent ? roomSim.getActor(state.roomSelectedAgent) : null
     const speaker = selected ?? (roomSim.getLastSpeakerName() ? roomSim.getActor(roomSim.getLastSpeakerName()!) : null)
 
     if (!speaker) {
-      dom.graphRoomFooter.innerHTML = '<span class="room-footer-text">Click a bee to inspect or press Play to replay.</span>'
+      dom.graphRoomFooter.innerHTML = isParallel
+        ? '<span class="room-footer-text">Click an agent to inspect its brief or open Live Transcript.</span>'
+        : '<span class="room-footer-text">Click a bee to inspect or press Play to replay.</span>'
       return
     }
 
+    const memberRec = swarm.members.find((m) => m.name.toLowerCase() === speaker.name.toLowerCase())
+    const modelTag = memberRec ? formatModelLabel(memberRec.model) : formatModelLabel(speaker.model)
     const lastMsg = speaker.lastMessage
-    const snippet = lastMsg
-      ? `#${lastMsg.seq} · ${summarizeBubbleText(lastMsg.text, 64)}`
-      : `${speaker.role || 'worker'} · ${speaker.killed ? 'retired' : speaker.phase}`
+    const brief = memberRec?.taskBrief?.trim() || getPlanTaskSafe(swarm.plan, speaker.name)
+    const snippet = isParallel
+      ? [modelTag, brief || (speaker.killed ? 'done' : speaker.phase)].filter(Boolean).join(' · ')
+      : lastMsg
+        ? `#${lastMsg.seq} · ${summarizeBubbleText(lastMsg.text, 64)}`
+        : [modelTag, brief || `${speaker.role || 'worker'} · ${speaker.killed ? 'retired' : speaker.phase}`]
+            .filter(Boolean)
+            .join(' · ')
+
+    const boardBtnHtml = isParallel
+      ? ''
+      : `<button type="button" class="mini-btn" data-room-board="${escapeHtml(speaker.name)}">Board</button>`
 
     dom.graphRoomFooter.innerHTML = `
       <span class="room-footer-text"><strong>@${escapeHtml(speaker.name)}</strong> ${escapeHtml(snippet)}</span>
       <span class="room-footer-actions">
-        <button type="button" class="mini-btn" data-room-board="${escapeHtml(speaker.name)}">Board</button>
+        ${boardBtnHtml}
         <button type="button" class="mini-btn" data-room-member="${escapeHtml(speaker.name)}">Transcript</button>
       </span>
     `
@@ -3073,6 +3245,9 @@ function initPanel(): void {
     const w = roomCanvasCssW
     const h = roomCanvasCssH
     const isLight = document.documentElement.classList.contains('light')
+    const swarm = state.snapshot?.activeSwarm ?? null
+    const isParallel = isParallelRun(swarm)
+    const pulse = 0.72 + 0.28 * Math.sin(roomSim.getElapsedMs() / 320)
 
     ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -3091,7 +3266,7 @@ function initPanel(): void {
 
     const layout = roomSim.getLayout()
 
-    // Central SWARM BOARD banner at top
+    // Central banner at top (ORCHESTRATOR for parallel, SWARM BOARD for swarm)
     const bx = layout.boardX - layout.boardW / 2
     const by = layout.boardY - layout.boardH / 2
     ctx.fillStyle = isLight ? '#e2e8f0' : '#1b202b'
@@ -3106,15 +3281,73 @@ function initPanel(): void {
     ctx.font = '600 9px system-ui, -apple-system, sans-serif'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    ctx.fillText('SWARM BOARD', layout.boardX, layout.boardY)
+    ctx.fillText(isParallel ? 'ORCHESTRATOR' : 'SWARM BOARD', layout.boardX, layout.boardY)
 
-    // Subtle desk pads for each actor
+    // Desk pads + compact monitors (glowing blue when working, green ✓ when done)
     const actors = roomSim.getActors()
     for (const actor of actors) {
-      ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.05)' : 'rgba(148, 163, 184, 0.07)'
+      const actorRetired = actor.killed || actor.phase === 'killed' || actor.phase === 'stopped'
+      const actorWorking = !actorRetired && (actor.phase === 'working' || actor.phase === 'running')
+      const actorWaiting = !actorRetired && actor.phase === 'waiting'
+
+      ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.06)' : 'rgba(148, 163, 184, 0.08)'
       ctx.beginPath()
       ctx.roundRect(actor.deskX - 18, actor.deskY - 5, 36, 10, 4)
       ctx.fill()
+
+      // Pixel monitor perched on the desk
+      const mx = Math.round(actor.deskX - 7)
+      const my = Math.round(actor.deskY - 12)
+      if (actorWorking) {
+        ctx.save()
+        ctx.fillStyle = isLight
+          ? `rgba(37, 99, 235, ${(0.22 * pulse).toFixed(2)})`
+          : `rgba(56, 189, 248, ${(0.28 * pulse).toFixed(2)})`
+        ctx.beginPath()
+        ctx.roundRect(mx - 3, my - 3, 20, 14, 4)
+        ctx.fill()
+        ctx.restore()
+      }
+
+      // Monitor frame
+      ctx.fillStyle = isLight ? '#334155' : '#0f172a'
+      ctx.fillRect(mx, my, 14, 9)
+      // Monitor stand
+      ctx.fillRect(mx + 5, my + 9, 4, 2)
+
+      // Monitor screen
+      if (actorWorking) {
+        ctx.fillStyle = isLight ? '#3b82f6' : '#38bdf8'
+        ctx.fillRect(mx + 1.5, my + 1.5, 11, 6)
+        ctx.fillStyle = isLight ? '#dbeafe' : '#e0f2fe'
+        ctx.fillRect(mx + 2.5, my + 3, 7, 1.2)
+        ctx.fillRect(mx + 2.5, my + 5, 5, 1.2)
+      } else if (actorWaiting) {
+        ctx.fillStyle = isLight ? '#d97706' : '#fbbf24'
+        ctx.fillRect(mx + 1.5, my + 1.5, 11, 6)
+      } else {
+        ctx.fillStyle = isLight ? '#64748b' : '#1e293b'
+        ctx.fillRect(mx + 1.5, my + 1.5, 11, 6)
+      }
+
+      // Crisp green ✓ badge for finished agents
+      if (actorRetired) {
+        ctx.save()
+        ctx.fillStyle = isLight ? '#16a34a' : '#22c55e'
+        ctx.beginPath()
+        ctx.arc(actor.deskX + 13, actor.deskY - 9, 5.5, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.strokeStyle = isLight ? '#ffffff' : '#052e16'
+        ctx.lineWidth = 1.5
+        ctx.lineCap = 'round'
+        ctx.lineJoin = 'round'
+        ctx.beginPath()
+        ctx.moveTo(actor.deskX + 10.7, actor.deskY - 9)
+        ctx.lineTo(actor.deskX + 12.3, actor.deskY - 7.3)
+        ctx.lineTo(actor.deskX + 15.4, actor.deskY - 10.8)
+        ctx.stroke()
+        ctx.restore()
+      }
     }
 
     // Active message link line
@@ -3143,7 +3376,8 @@ function initPanel(): void {
     const sortedActors = [...actors].sort((a, b) => a.y - b.y)
     for (const actor of sortedActors) {
       const retired = actor.killed || actor.phase === 'killed' || actor.phase === 'stopped'
-      const beePalette = pickBeePalette(actor.name, actor.role, retired)
+      const isCoord = actor.isCoordinator || isOrchestratorOrCoordinator(actor)
+      const beePalette = pickBeePalette(actor.name, isCoord ? 'coordinator' : actor.role, retired)
       const isSelected = state.roomSelectedAgent?.toLowerCase() === actor.name.toLowerCase()
 
       if (isSelected) {
@@ -3155,11 +3389,11 @@ function initPanel(): void {
       }
 
       drawBeeOnCanvas(ctx, actor.x, actor.y, beePalette, {
-        isCoordinator: actor.isCoordinator,
+        isCoordinator: isCoord,
         retired,
         facing: actor.facing,
         walkCycle: actor.isMoving ? actor.walkCycle : 0,
-        scale: actor.isCoordinator ? 2.1 : 1.9
+        scale: isCoord ? 2.1 : 1.9
       })
 
       // Name label beneath bee
@@ -3230,6 +3464,15 @@ function initPanel(): void {
     ctx.restore()
   }
 
+  const shouldKeepRoomRunning = (swarm: SwarmDetail): boolean => {
+    if (state.replayPlaying || !roomSim.isIdle()) return true
+    if (!swarm.isActive) return false
+    if (isParallelRun(swarm)) {
+      return swarm.members.some((m) => isMemberWorking(m))
+    }
+    return true
+  }
+
   const kickRoomLoop = (): void => {
     if (!isRoomActiveView()) {
       stopRoomLoop()
@@ -3243,7 +3486,7 @@ function initPanel(): void {
     drawRoomFrame()
     renderRoomFooter()
 
-    if (!swarm.isActive && !state.replayPlaying && roomSim.isIdle()) {
+    if (!shouldKeepRoomRunning(swarm)) {
       stopRoomLoop()
       return
     }
@@ -3263,7 +3506,7 @@ function initPanel(): void {
         drawRoomFrame()
       }
 
-      if (!currentSwarm.isActive && !state.replayPlaying && roomSim.isIdle()) {
+      if (!shouldKeepRoomRunning(currentSwarm)) {
         renderRoomFooter()
         return
       }
@@ -3462,20 +3705,21 @@ function initPanel(): void {
   dom.tabGraphBtn.addEventListener('click', () => setActiveTab('graph'))
 
   dom.tabsBar.addEventListener('keydown', (event) => {
-    const idx = TAB_ORDER.indexOf(state.activeTab)
+    const visibleTabs = getVisibleTabs(state.snapshot?.activeSwarm ?? null)
+    const idx = visibleTabs.indexOf(state.activeTab)
     if (idx < 0) return
     if (event.key === 'ArrowRight') {
       event.preventDefault()
-      setActiveTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length], true)
+      setActiveTab(visibleTabs[(idx + 1) % visibleTabs.length], true)
     } else if (event.key === 'ArrowLeft') {
       event.preventDefault()
-      setActiveTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length], true)
+      setActiveTab(visibleTabs[(idx - 1 + visibleTabs.length) % visibleTabs.length], true)
     } else if (event.key === 'Home') {
       event.preventDefault()
-      setActiveTab(TAB_ORDER[0], true)
+      setActiveTab(visibleTabs[0], true)
     } else if (event.key === 'End') {
       event.preventDefault()
-      setActiveTab(TAB_ORDER[TAB_ORDER.length - 1], true)
+      setActiveTab(visibleTabs[visibleTabs.length - 1], true)
     }
   })
 
@@ -3528,21 +3772,23 @@ function initPanel(): void {
 
     if (isEditable || !state.snapshot?.activeSwarm) return
 
-    if (event.key === '1') {
+    const visibleTabs = getVisibleTabs(state.snapshot.activeSwarm)
+    if (event.key === '1' && visibleTabs[0]) {
       event.preventDefault()
-      setActiveTab('overview')
-    } else if (event.key === '2') {
+      setActiveTab(visibleTabs[0])
+    } else if (event.key === '2' && visibleTabs[1]) {
       event.preventDefault()
-      setActiveTab('board')
-    } else if (event.key === '3') {
+      setActiveTab(visibleTabs[1])
+    } else if (event.key === '3' && visibleTabs[2]) {
       event.preventDefault()
-      setActiveTab('members')
-    } else if (event.key === '4') {
+      setActiveTab(visibleTabs[2])
+    } else if (event.key === '4' && visibleTabs[3]) {
       event.preventDefault()
-      setActiveTab('graph')
+      setActiveTab(visibleTabs[3])
     } else if (event.key === '/') {
       event.preventDefault()
-      if (state.activeTab === 'members') {
+      if (isParallelRun(state.snapshot.activeSwarm) || state.activeTab === 'members') {
+        if (state.activeTab !== 'members') setActiveTab('members')
         dom.membersSearchInput.focus()
         dom.membersSearchInput.select()
       } else {
@@ -3665,9 +3911,20 @@ function initPanel(): void {
       return
     }
 
+    if (target.closest('[data-open-agents]')) {
+      setActiveTab('members')
+      return
+    }
+
     const boardFilterBtn = target.closest('[data-overview-board-agent]')
     if (boardFilterBtn instanceof HTMLElement && boardFilterBtn.dataset.overviewBoardAgent) {
-      filterBoardByAgent(boardFilterBtn.dataset.overviewBoardAgent)
+      if (isParallelRun(state.snapshot?.activeSwarm)) {
+        const agent = boardFilterBtn.dataset.overviewBoardAgent
+        if (agent === 'all') setActiveTab('members')
+        else jumpToMember(agent)
+      } else {
+        filterBoardByAgent(boardFilterBtn.dataset.overviewBoardAgent)
+      }
       return
     }
 
@@ -3998,6 +4255,7 @@ function initPanel(): void {
       dom.titleText.textContent = 'AgY Swarm'
       dom.titleChevron.classList.add('is-hidden')
       dom.titleBtn.disabled = true
+      dom.runKindTag.classList.add('is-hidden')
       dom.statusIndicator.className = 'header-status'
       dom.statusText.textContent = 'Loading'
       dom.tabsBar.classList.add('is-hidden')
@@ -4008,6 +4266,7 @@ function initPanel(): void {
       dom.titleText.textContent = 'AgY Swarm'
       dom.titleChevron.classList.add('is-hidden')
       dom.titleBtn.disabled = true
+      dom.runKindTag.classList.add('is-hidden')
       dom.statusIndicator.className = 'header-status'
       dom.statusText.textContent = 'Error'
       dom.tabsBar.classList.add('is-hidden')
@@ -4022,18 +4281,30 @@ function initPanel(): void {
     dom.titleChevron.classList.toggle('is-hidden', !canSwitch)
 
     if (active) {
+      const isParallel = isParallelRun(active)
       const title = active.title || active.swarmId
       dom.titleText.textContent = title
       dom.titleBtn.title = title
+      dom.runKindTag.className = `run-kind-tag ${isParallel ? 'is-parallel' : 'is-swarm'}`
+      dom.runKindTag.textContent = isParallel ? 'Parallel' : 'Swarm'
+      dom.runKindTag.title = isParallel
+        ? 'Parallel subagents (no board discussion)'
+        : 'Collaborative Swarm (shared message board)'
 
       const isFinished = !active.isActive && snap.isRecentlyFinished
       dom.statusIndicator.className = `header-status ${active.isActive ? 'is-live' : isFinished ? 'is-finished' : ''}`
       dom.statusText.textContent = active.isActive ? 'Live' : isFinished ? 'Finished' : 'Past'
 
       dom.tabsBar.classList.remove('is-hidden')
+      dom.tabBoardBtn.classList.toggle('is-hidden', isParallel)
+      dom.tabMembersLabel.textContent = isParallel ? 'Agents' : 'Members'
+      dom.membersSearchInput.placeholder = isParallel ? 'Search agents' : 'Search members'
+      dom.membersSearchInput.setAttribute('aria-label', isParallel ? 'Search agents' : 'Search members')
+
+      const visibleTabs = getVisibleTabs(active)
       for (const tab of TAB_ORDER) {
         const btn = getTabButton(tab)
-        const isCurrent = state.activeTab === tab
+        const isCurrent = state.activeTab === tab && visibleTabs.includes(tab)
         btn.classList.toggle('is-active', isCurrent)
         btn.setAttribute('aria-selected', isCurrent ? 'true' : 'false')
         btn.setAttribute('tabindex', isCurrent ? '0' : '-1')
@@ -4043,16 +4314,21 @@ function initPanel(): void {
         const p = classifyMemberPhase(m)
         return p === 'working' || p === 'waiting'
       }).length
-      const tabCountsSig = `${active.totalMessageCount}:${activeWaitingCount}`
+      const parallelAgentCount = active.members.filter((m) => !isOrchestratorOrCoordinator(m)).length
+      const membersTabCount = isParallel ? parallelAgentCount : activeWaitingCount
+      const tabCountsSig = `${isParallel ? 'p' : 's'}:${active.totalMessageCount}:${membersTabCount}`
       if (tabCountsSig !== state.lastTabCountsSignature) {
         state.lastTabCountsSignature = tabCountsSig
         dom.tabBoardCount.textContent = String(active.totalMessageCount)
-        dom.tabMembersCount.textContent = String(activeWaitingCount)
+        dom.tabMembersCount.textContent = String(membersTabCount)
       }
     } else {
       const wsName = snap.workspace.displayName
       dom.titleText.textContent = wsName ? wsName : 'AgY Swarm'
       dom.titleBtn.title = dom.titleText.textContent
+      dom.runKindTag.className = 'run-kind-tag is-normal'
+      dom.runKindTag.textContent = 'Normal'
+      dom.runKindTag.title = 'Single-agent chat (no active Swarm or parallel subagents)'
       dom.statusIndicator.className = 'header-status'
       dom.statusText.textContent = 'Idle'
       dom.tabsBar.classList.add('is-hidden')
@@ -4071,10 +4347,14 @@ function initPanel(): void {
 
     const sig = [
       activeId,
+      snap.activeSwarm?.runKind ?? 'swarm',
       snap.selectionMode,
       snap.activeSwarmId ?? '',
       showOthers ? '1' : '0',
-      ...snap.recentSwarms.map((s) => `${s.swarmId}:${s.title}:${s.isActive ? 1 : 0}:${s.messageCount}`)
+      ...snap.recentSwarms.map(
+        (s) =>
+          `${s.swarmId}:${s.runKind ?? 'swarm'}:${s.title}:${s.isActive ? 1 : 0}:${s.activeWorkerCount}:${s.totalWorkerCount}:${s.messageCount}`
+      )
     ].join('|')
 
     if (sig === state.lastPopoverSignature) return
@@ -4084,20 +4364,29 @@ function initPanel(): void {
 
     if (snap.selectionMode === 'manual' && snap.activeSwarmId && snap.activeSwarmId !== activeId) {
       parts.push(
-        `<button type="button" class="popover-item" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">Return to live swarm</span></button><div class="popover-divider"></div>`
+        `<button type="button" class="popover-item" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">Return to live run</span></button><div class="popover-divider"></div>`
       )
     }
 
     const renderRow = (item: SwarmSummaryItem): string => {
       const selected = item.swarmId === activeId
       const title = item.title || item.swarmId
-      const meta = item.isActive
-        ? `${item.activeWorkerCount}/${item.totalWorkerCount}`
-        : `${item.messageCount}`
+      const parallel = isParallelRun(item)
+      const kindPill = parallel
+        ? '<span class="run-kind-pill is-parallel">Parallel</span>'
+        : '<span class="run-kind-pill is-swarm">Swarm</span>'
+      const meta = parallel
+        ? item.isActive
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
+          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agent' : 'agents'}`
+        : item.isActive
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount}`
+          : `${item.messageCount}`
       return `
         <button type="button" class="popover-item ${selected ? 'is-selected' : ''}" data-popover-swarm="${escapeHtml(item.swarmId)}">
           <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
           <span class="popover-item-title">${escapeHtml(title)}</span>
+          ${kindPill}
           <span class="popover-item-meta">${escapeHtml(meta)}${selected ? ' ✓' : ''}</span>
         </button>
       `
@@ -4108,7 +4397,7 @@ function initPanel(): void {
       parts.push(`<div class="popover-group-label">${escapeHtml(wsLabel)}</div>`)
       for (const item of wsSwarms) parts.push(renderRow(item))
     } else {
-      parts.push('<div class="muted-note" style="padding:6px 8px;">No swarms in this workspace</div>')
+      parts.push('<div class="muted-note" style="padding:6px 8px;">No runs in this workspace</div>')
     }
 
     if (showOthers && otherSwarms.length > 0) {
@@ -4119,8 +4408,9 @@ function initPanel(): void {
 
     const footerActions: string[] = []
     if (snap.activeSwarm) {
+      const closeLabel = isParallelRun(snap.activeSwarm) ? 'Close parallel view' : 'Close swarm view'
       footerActions.push(
-        '<button type="button" class="popover-footer-btn" data-popover-swarm="">Close swarm view</button>'
+        `<button type="button" class="popover-footer-btn" data-popover-swarm="">${closeLabel}</button>`
       )
     }
     if (!snap.showOtherWorkspaces && otherSwarms.length > 0) {
@@ -4193,7 +4483,8 @@ function initPanel(): void {
       state.showOtherWorkspacesOverride ? '1' : '0',
       state.historySearchQuery,
       ...snap.recentSwarms.map(
-        (s) => `${s.swarmId}:${s.title}:${s.isActive ? 1 : 0}:${s.matchesWorkspace ? 1 : 0}:${s.messageCount}:${s.updatedAtMs}`
+        (s) =>
+          `${s.swarmId}:${s.runKind ?? 'swarm'}:${s.title}:${s.isActive ? 1 : 0}:${s.matchesWorkspace ? 1 : 0}:${s.activeWorkerCount}:${s.totalWorkerCount}:${s.messageCount}:${s.updatedAtMs}`
       )
     ].join('|')
 
@@ -4201,10 +4492,13 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName?.trim() || ''
-    const title = wsName ? `No swarm in "${escapeHtml(wsName)}"` : 'No active workspace'
-    const sub = wsSwarms.length > 0
-      ? 'Pick a past swarm below or start a new one with /swarm.'
-      : 'Start a swarm with /swarm.'
+    const title = wsName
+      ? `No active runs in "${escapeHtml(wsName)}"`
+      : 'No active Swarm or parallel agents'
+    const sub =
+      wsSwarms.length > 0
+        ? 'Pick a past run below, start a /swarm, or launch parallel subagents.'
+        : 'Start a /swarm or launch parallel subagents to monitor them here.'
 
     dom.emptyHero.innerHTML = `
       <div class="empty-hero">
@@ -4216,13 +4510,25 @@ function initPanel(): void {
     const filteredWs = filterSwarmHistory(wsSwarms, state.historySearchQuery)
     const filteredOther = showOthers ? filterSwarmHistory(otherSwarms, state.historySearchQuery) : []
 
-    const renderRow = (item: SwarmSummaryItem): string => `
-      <button type="button" class="empty-swarm-row" data-select-swarm="${escapeHtml(item.swarmId)}">
-        <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
-        <span class="empty-swarm-title" title="${escapeHtml(item.title || item.swarmId)}">${escapeHtml(item.title || item.swarmId)}</span>
-        <span class="empty-swarm-meta">${item.messageCount} posts · ${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
-      </button>
-    `
+    const renderRow = (item: SwarmSummaryItem): string => {
+      const parallel = isParallelRun(item)
+      const kindPill = parallel
+        ? '<span class="run-kind-pill is-parallel">Parallel</span>'
+        : '<span class="run-kind-pill is-swarm">Swarm</span>'
+      const countText = parallel
+        ? item.isActive
+          ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
+          : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agent' : 'agents'}`
+        : `${item.messageCount} posts`
+      return `
+        <button type="button" class="empty-swarm-row" data-select-swarm="${escapeHtml(item.swarmId)}">
+          <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
+          <span class="empty-swarm-title" title="${escapeHtml(item.title || item.swarmId)}">${escapeHtml(item.title || item.swarmId)}</span>
+          ${kindPill}
+          <span class="empty-swarm-meta">${escapeHtml(countText)} · ${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
+        </button>
+      `
+    }
 
     const parts: string[] = []
     if (filteredWs.length > 0) {
@@ -4238,7 +4544,7 @@ function initPanel(): void {
     }
     if (hasSearchQuery && filteredWs.length === 0 && filteredOther.length === 0) {
       parts.push(
-        `<div class="muted-note" style="text-align:center;">No swarms match "${escapeHtml(state.historySearchQuery.trim())}".</div>`
+        `<div class="muted-note" style="text-align:center;">No runs match "${escapeHtml(state.historySearchQuery.trim())}".</div>`
       )
     }
     if (!snap.showOtherWorkspaces && otherSwarms.length > 0) {
@@ -4265,23 +4571,27 @@ function initPanel(): void {
   }
 
   function renderOverview(swarm: SwarmDetail): void {
+    const isParallel = isParallelRun(swarm)
     const screenshots = swarm.screenshots ?? []
     const escalateMsgs = swarm.messages.filter((m) => m.kind === 'escalate')
     const stallMsgs = swarm.messages.filter((m) => m.kind === 'stall')
+    const lastMsg = swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1] : null
 
     const sig = [
       swarm.swarmId,
+      swarm.runKind ?? 'swarm',
       swarm.title,
-      swarm.updatedAtMs,
       swarm.totalMessageCount,
       swarm.plan?.goalTitle ?? '',
       swarm.plan?.goalLine ?? '',
       JSON.stringify(swarm.plan?.tasks ?? {}),
       (swarm.plan?.threads ?? []).map((t) => `${t.id}:${t.title}:${t.goal}:${t.tasks.join(',')}`).join(';'),
-      swarm.members.map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}`).join(';'),
+      swarm.members
+        .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+        .join(';'),
       escalateMsgs.length,
       stallMsgs.length,
-      swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1].seq : 0,
+      lastMsg ? `${lastMsg.seq}:${lastMsg.agent}:${lastMsg.text.slice(0, 120)}` : '0',
       screenshots.map((s) => `${s.seq}:${s.path}:${s.caption}`).join(';'),
       [...state.expandedThreadIds].sort().join(',')
     ].join('|')
@@ -4294,7 +4604,7 @@ function initPanel(): void {
 
     const latestByAgent = buildLatestMessageByAgent(swarm.messages)
     const coordinator =
-      swarm.members.find((m) => isCoordinatorBee(m.name, m.role)) ?? null
+      swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
     const workers = swarm.members.filter((m) => m !== coordinator)
     const progress = computePhaseProgress(swarm.plan, workers)
 
@@ -4309,7 +4619,7 @@ function initPanel(): void {
       </div>
     `
 
-    // 2. Running N Card (only when active/waiting workers exist, or compact alert when stall/escalate)
+    // 2. Running N Card (both Swarm & Parallel: briefzinho + agent pill + formatted model badge)
     const runningWorkers = workers
       .filter((w) => {
         const p = classifyMemberPhase(w)
@@ -4321,37 +4631,37 @@ function initPanel(): void {
         return aw !== bw ? aw - bw : a.name.localeCompare(b.name)
       })
 
-    const alertBadgesHtml = [
-      escalateMsgs.length > 0
-        ? `<button type="button" class="alert-badge-btn is-escalate" data-filter-kind="escalate">Escalate ${escalateMsgs.length}</button>`
-        : '',
-      stallMsgs.length > 0
-        ? `<button type="button" class="alert-badge-btn is-stall" data-filter-kind="stall">Stall ${stallMsgs.length}</button>`
-        : ''
-    ]
-      .filter(Boolean)
-      .join('')
+    const alertBadgesHtml = isParallel
+      ? ''
+      : [
+          escalateMsgs.length > 0
+            ? `<button type="button" class="alert-badge-btn is-escalate" data-filter-kind="escalate">Escalate ${escalateMsgs.length}</button>`
+            : '',
+          stallMsgs.length > 0
+            ? `<button type="button" class="alert-badge-btn is-stall" data-filter-kind="stall">Stall ${stallMsgs.length}</button>`
+            : ''
+        ]
+          .filter(Boolean)
+          .join('')
 
     let runningHtml = ''
     if (runningWorkers.length > 0) {
       const rows = runningWorkers
         .map((w) => {
           const working = isMemberWorking(w)
-          const taskFromPlan = swarm.plan?.tasks[w.name]
-          const lastMsg = latestByAgent.get(w.name.toLowerCase())
-          const taskLabel = taskFromPlan
-            ? taskFromPlan
-            : lastMsg
-              ? summarizeBubbleText(lastMsg.text, 72)
-              : w.name
+          const brief = resolveMemberBrief(swarm, w, latestByAgent, 96) || w.name
+          const modelLabel = formatModelLabel(w.model)
           return `
             <div class="running-row">
               <span class="running-ring ${working ? 'is-working' : ''}">${renderSpinnerRingSvg(working)}</span>
-              <span class="running-task" title="${escapeHtml(taskLabel)}">${escapeHtml(taskLabel)}</span>
-              <button type="button" class="worker-pill-btn" data-jump-member="${escapeHtml(w.name)}" title="Open @${escapeHtml(w.name)}">
-                ${renderBeeAvatarSvg(w.name, w.role, { size: 15, activeDot: working })}
-                <span class="worker-pill-name">${escapeHtml(w.name)}</span>
-              </button>
+              <span class="running-task" title="${escapeHtml(brief)}">${escapeHtml(brief)}</span>
+              <span class="running-row-right">
+                <button type="button" class="worker-pill-btn" data-jump-member="${escapeHtml(w.name)}" title="Open @${escapeHtml(w.name)}">
+                  ${renderBeeAvatarSvg(w.name, w.role, { size: 15, activeDot: working })}
+                  <span class="worker-pill-name">${escapeHtml(w.name)}</span>
+                </button>
+                ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+              </span>
             </div>
           `
         })
@@ -4375,7 +4685,7 @@ function initPanel(): void {
       `
     }
 
-    // 3. Compact Progress Bar
+    // 3. Compact Progress Bar (highlights active working count immediately)
     const planTaskCount = swarm.plan ? Object.keys(swarm.plan.tasks).length : 0
     const totalTasks =
       progress.threads.length > 0
@@ -4386,17 +4696,23 @@ function initPanel(): void {
         ? progress.threads.reduce((sum, t) => sum + t.doneCount, 0)
         : workers.filter((w) => isMemberDone(w)).length
     const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
+    const workingCount = workers.filter((w) => isMemberWorking(w)).length
     const waitingCount = workers.filter((w) => !isMemberDone(w) && w.phase === 'waiting').length
     const openThreads = progress.totalThreads - progress.completedThreads
     const rightMetaParts: string[] = []
     if (waitingCount > 0) rightMetaParts.push(`${waitingCount} waiting`)
     if (openThreads > 0) rightMetaParts.push(`${openThreads} ${openThreads === 1 ? 'thread' : 'threads'} open`)
 
+    const progressLabelHtml =
+      workingCount > 0
+        ? `<span><span class="progress-working-count">${workingCount} working</span> · ${doneTasks} of ${totalTasks} done</span>`
+        : `<span>${doneTasks} of ${totalTasks} ${isParallel ? 'agents' : 'tasks'} done</span>`
+
     const progressHtml = `
       <div class="progress-summary-bar">
         <span class="progress-summary-left">
-          ${renderProgressRingSvg(pct, 15, 'var(--agy-green)')}
-          <span>${doneTasks} of ${totalTasks} tasks done</span>
+          ${renderProgressRingSvg(pct, 15, workingCount > 0 && doneTasks === 0 ? 'var(--agy-blue)' : 'var(--agy-green)')}
+          ${progressLabelHtml}
         </span>
         ${rightMetaParts.length > 0 ? `<span class="progress-summary-right">${escapeHtml(rightMetaParts.join(' · '))}</span>` : ''}
       </div>
@@ -4461,17 +4777,39 @@ function initPanel(): void {
         `
         : ''
 
-    // 5. The Team Section
-    const coordName = coordinator?.name || 'coordinator'
+    // 5. The Team / Orchestrator & Agents Section
+    const coordName = coordinator?.name || (isParallel ? 'orchestrator' : 'coordinator')
+    const coordTitle = isParallel ? 'Orchestrator' : 'Coordinator'
     const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
-    const coordSnippet = coordMsg
-      ? summarizeBubbleText(coordMsg.text, 90)
-      : goalLine || 'Coordinating swarm tasks'
+    const coordSnippet = isParallel
+      ? coordinator?.taskBrief?.trim() ||
+        goalLine ||
+        (workingCount > 0
+          ? `${workingCount} working · ${doneTasks} of ${totalTasks} done`
+          : 'Orchestrating parallel agents')
+      : coordMsg
+        ? summarizeBubbleText(coordMsg.text, 90)
+        : goalLine || 'Coordinating swarm tasks'
+
+    const coordClickAttr =
+      isParallel && !coordinator
+        ? 'data-open-agents="true"'
+        : `data-jump-member="${escapeHtml(coordName)}"`
 
     const workerTiles = workers
       .map((w) => {
         const retired = isMemberDone(w)
         const working = isMemberWorking(w)
+        const modelLabel = formatModelLabel(w.model)
+        if (isParallel) {
+          const tileTitle = `Open @${w.name}${modelLabel ? ` (${modelLabel})` : ''}`
+          return `
+            <button type="button" class="team-tile" data-jump-member="${escapeHtml(w.name)}" title="${escapeHtml(tileTitle)}">
+              ${renderBeeAvatarSvg(w.name, w.role, { size: 22, retired, activeDot: working })}
+              <span class="team-tile-label">${escapeHtml(w.name)}</span>
+            </button>
+          `
+        }
         return `
           <button type="button" class="team-tile" data-overview-board-agent="${escapeHtml(w.name)}" title="Filter Board by @${escapeHtml(w.name)}">
             ${renderBeeAvatarSvg(w.name, w.role, { size: 22, retired, activeDot: working })}
@@ -4481,22 +4819,33 @@ function initPanel(): void {
       })
       .join('')
 
+    const allTileHtml = isParallel
+      ? `
+          <button type="button" class="team-tile" data-open-agents="true" title="View all agents">
+            ${SVG_ALL_HIVE}
+            <span class="team-tile-label">All</span>
+          </button>
+        `
+      : `
+          <button type="button" class="team-tile" data-overview-board-agent="all" title="View all Board posts">
+            ${SVG_ALL_HIVE}
+            <span class="team-tile-label">All</span>
+          </button>
+        `
+
     const teamHtml = `
       <div>
-        <div class="section-heading-plain"><span>The team</span></div>
+        <div class="section-heading-plain"><span>${isParallel ? 'Orchestrator &amp; Agents' : 'The team'}</span></div>
         <div class="view-stack" style="gap: 8px;">
-          <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}">
-            ${renderBeeAvatarSvg(coordName, 'coordinator', { size: 36 })}
+          <button type="button" class="coord-card-btn" ${coordClickAttr}>
+            ${renderBeeAvatarSvg(coordName, 'coordinator', { size: 36, activeDot: isParallel && workingCount > 0 })}
             <div class="coord-card-body">
-              <div class="coord-card-name">Coordinator</div>
+              <div class="coord-card-name">${coordTitle}</div>
               <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
             </div>
           </button>
           <div class="team-strip">
-            <button type="button" class="team-tile" data-overview-board-agent="all" title="View all Board posts">
-              ${SVG_ALL_HIVE}
-              <span class="team-tile-label">All</span>
-            </button>
+            ${allTileHtml}
             ${workerTiles}
           </div>
         </div>
@@ -4855,6 +5204,7 @@ function initPanel(): void {
       dom.membersSearchInput.value = state.membersSearchQuery
     }
 
+    const isParallel = isParallelRun(swarm)
     const query = state.membersSearchQuery.trim().toLowerCase()
     const latestByAgent = buildLatestMessageByAgent(swarm.messages)
 
@@ -4862,17 +5212,19 @@ function initPanel(): void {
       if (!query) return true
       const modelLabel = formatModelLabel(m.model).toLowerCase()
       const task = (swarm.plan?.tasks[m.name] ?? '').toLowerCase()
+      const brief = (m.taskBrief ?? '').toLowerCase()
       return (
         m.name.toLowerCase().includes(query) ||
         m.role.toLowerCase().includes(query) ||
         m.model.toLowerCase().includes(query) ||
         modelLabel.includes(query) ||
-        task.includes(query)
+        task.includes(query) ||
+        brief.includes(query)
       )
     }
 
     const filtered = swarm.members.filter(matchesQuery)
-    const coordinator = filtered.find((m) => isCoordinatorBee(m.name, m.role)) ?? null
+    const coordinator = filtered.find((m) => isOrchestratorOrCoordinator(m)) ?? null
     const workers = filtered.filter((m) => m !== coordinator)
 
     const activeWorkers = workers
@@ -4893,6 +5245,7 @@ function initPanel(): void {
 
     const sig = [
       swarm.swarmId,
+      swarm.runKind ?? 'swarm',
       query,
       state.retiredCollapsed ? '1' : '0',
       state.expandedMember ?? '',
@@ -4903,7 +5256,9 @@ function initPanel(): void {
       expandedEntry
         ? `${expandedEntry.loading ? 1 : 0}:${expandedEntry.error ?? ''}:${expandedSteps.length}:${lastStep?.stepIndex ?? 0}:${lastStep?.summary.length ?? 0}`
         : 'none',
-      filtered.map((m) => `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.lastReadSeq}`).join(';')
+      filtered
+        .map((m) => `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.lastReadSeq}:${m.taskBrief ?? ''}`)
+        .join(';')
     ].join('|')
 
     if (sig === state.lastMembersListSignature) return
@@ -4918,12 +5273,16 @@ function initPanel(): void {
     })
 
     if (swarm.members.length === 0) {
-      dom.membersList.innerHTML = '<div class="muted-note">No members registered in this swarm.</div>'
+      dom.membersList.innerHTML = isParallel
+        ? '<div class="muted-note">No agents recorded in this run.</div>'
+        : '<div class="muted-note">No members registered in this swarm.</div>'
       return
     }
 
     if (filtered.length === 0) {
-      dom.membersList.innerHTML = '<div class="muted-note">No members match your search.</div>'
+      dom.membersList.innerHTML = isParallel
+        ? '<div class="muted-note">No agents match your search.</div>'
+        : '<div class="muted-note">No members match your search.</div>'
       return
     }
 
@@ -4981,35 +5340,46 @@ function initPanel(): void {
     latestByAgent: ReadonlyMap<string, BoardMessage>,
     bucket: 'coordinator' | 'active' | 'standing' | 'retired'
   ): string {
+    const isParallel = isParallelRun(swarm)
     const isExpanded = state.expandedMember === member.name
     const isRetired = bucket === 'retired'
     const isWorking = bucket === 'active'
+    const isWaiting = bucket === 'standing'
     const modelLabel = formatModelLabel(member.model)
     const lastMsg = latestByAgent.get(member.name.toLowerCase())
-    const seqPart = lastMsg ? `#${lastMsg.seq}` : member.lastReadSeq > 0 ? `#${member.lastReadSeq}` : ''
+    const seqPart = isParallel
+      ? ''
+      : lastMsg
+        ? `#${lastMsg.seq}`
+        : member.lastReadSeq > 0
+          ? `#${member.lastReadSeq}`
+          : ''
     const rightMeta = [modelLabel, seqPart].filter(Boolean).join(' · ')
 
     const subLabel =
       bucket === 'coordinator'
-        ? 'Coordinator'
+        ? isParallel
+          ? 'Orchestrator'
+          : 'Coordinator'
         : bucket === 'active'
           ? 'Working'
           : bucket === 'standing'
-            ? ''
+            ? 'Waiting'
             : 'Retired'
 
-    const planTask = swarm.plan?.tasks[member.name] ?? ''
-    const snippet = lastMsg
-      ? summarizeBubbleText(lastMsg.text, 120)
-      : planTask || (bucket === 'coordinator' ? swarm.plan?.goalLine ?? '' : '')
+    const subRoleCls = isWorking ? 'is-working' : isWaiting ? 'is-waiting' : ''
+    const snippet =
+      resolveMemberBrief(swarm, member, latestByAgent, 140) ||
+      (bucket === 'coordinator' ? swarm.plan?.goalLine ?? '' : '')
 
-    const drawerHtml = isExpanded ? renderTranscriptDrawer(swarm.swarmId, member.name) : ''
+    const drawerHtml = isExpanded ? renderTranscriptDrawer(swarm.swarmId, member.name, isParallel) : ''
+    const beeRole = bucket === 'coordinator' ? 'coordinator' : member.role
 
     return `
       <div class="member-item" data-member-card="${escapeHtml(member.name)}">
         <button type="button" class="member-row-btn" data-toggle-member="${escapeHtml(member.name)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
           <div class="member-avatar-col">
-            ${renderBeeAvatarSvg(member.name, member.role, {
+            ${renderBeeAvatarSvg(member.name, beeRole, {
               size: bucket === 'coordinator' ? 32 : 28,
               retired: isRetired,
               activeDot: isWorking
@@ -5019,7 +5389,7 @@ function initPanel(): void {
             <div class="member-top-line">
               <span class="member-name-wrap">
                 <span class="member-handle">@${escapeHtml(member.name)}</span>
-                ${subLabel ? `<span class="member-subrole ${isWorking ? 'is-working' : ''}">${escapeHtml(subLabel)}</span>` : ''}
+                ${subLabel ? `<span class="member-subrole ${subRoleCls}">${escapeHtml(subLabel)}</span>` : ''}
               </span>
               ${rightMeta ? `<span class="member-right-meta">${escapeHtml(rightMeta)}</span>` : ''}
             </div>
@@ -5031,7 +5401,7 @@ function initPanel(): void {
     `
   }
 
-  function renderTranscriptDrawer(swarmId: string, memberName: string): string {
+  function renderTranscriptDrawer(swarmId: string, memberName: string, isParallel = false): string {
     const entry = state.transcripts.get(transcriptKey(swarmId, memberName))
     const escName = escapeHtml(memberName)
     const hasSteps = Boolean(entry?.data && entry.data.steps.length > 0)
@@ -5062,12 +5432,16 @@ function initPanel(): void {
       `
     }
 
+    const boardJumpBtn = isParallel
+      ? ''
+      : `<button type="button" class="mini-btn" data-member-board="${escName}" title="Filter Board by @${escName}">Board</button>`
+
     return `
       <div class="transcript-drawer">
         <div class="transcript-head">
           <span class="transcript-title">Live Transcript</span>
           <div class="transcript-actions">
-            <button type="button" class="mini-btn" data-member-board="${escName}" title="Filter Board by @${escName}">Board</button>
+            ${boardJumpBtn}
             <button type="button" class="mini-btn" data-action="toggle-thinking" aria-pressed="${state.showTranscriptThinking ? 'true' : 'false'}">Thinking</button>
             <button type="button" class="mini-btn" data-action="toggle-transcript-height" aria-pressed="${state.transcriptExpanded ? 'true' : 'false'}">${state.transcriptExpanded ? 'Compact' : 'Expand'}</button>
             ${hasSteps ? `<button type="button" class="mini-btn" data-copy-transcript="${escName}">${SVG_COPY}<span>${state.transcriptCopiedFeedback ? 'Copied' : 'Copy'}</span></button>` : ''}
@@ -5102,8 +5476,19 @@ function initPanel(): void {
   // ---- Graph Tab (faithful to Print #4: Replay + Hive | Mentions | Room) ----
 
   function renderGraph(swarm: SwarmDetail): void {
+    const isParallel = isParallelRun(swarm)
     const { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, cutoffSeq, currentMsg, lastSeq } =
       resolveReplayState(swarm)
+    const parallelNoBoard = isParallel && sortedMsgs.length === 0
+
+    if (parallelNoBoard && state.graphMode === 'mentions') {
+      state.graphMode = 'hive'
+    }
+
+    // Hide replay bar, speed selector, and Mentions toggle when parallel run has no board messages
+    dom.graphReplayRow.classList.toggle('is-hidden', parallelNoBoard)
+    dom.graphSpeedSelect.classList.toggle('is-hidden', parallelNoBoard)
+    dom.graphModeMentionsBtn.classList.toggle('is-hidden', parallelNoBoard)
 
     // Replay controls
     dom.graphReplayStartBtn.disabled = !hasReplay || effectiveIdx <= 0
@@ -5121,10 +5506,17 @@ function initPanel(): void {
     dom.graphSpeedSelect.value = String(state.replaySpeed)
 
     const totalPosts = sortedMsgs.length
-    dom.graphPostsLabel.textContent =
-      !isPinnedLive && currentMsg && lastSeq !== null
-        ? `#${currentMsg.seq} / #${lastSeq} · ${totalPosts} posts`
-        : `${totalPosts} ${totalPosts === 1 ? 'post' : 'posts'}`
+    if (parallelNoBoard) {
+      const workers = swarm.members.filter((m) => !isOrchestratorOrCoordinator(m))
+      const workingCount = workers.filter((m) => isMemberWorking(m)).length
+      const doneCount = workers.filter((m) => isMemberDone(m)).length
+      dom.graphPostsLabel.textContent = `Orchestrator · ${workingCount} working · ${doneCount} done`
+    } else {
+      dom.graphPostsLabel.textContent =
+        !isPinnedLive && currentMsg && lastSeq !== null
+          ? `#${currentMsg.seq} / #${lastSeq} · ${totalPosts} posts`
+          : `${totalPosts} ${totalPosts === 1 ? 'post' : 'posts'}`
+    }
 
     // Segmented mode toggle
     dom.graphModeHiveBtn.classList.toggle('is-active', state.graphMode === 'hive')
@@ -5132,7 +5524,7 @@ function initPanel(): void {
     dom.graphModeRoomBtn.classList.toggle('is-active', state.graphMode === 'room')
 
     // Step caption (when replaying)
-    if (!isPinnedLive && currentMsg) {
+    if (!parallelNoBoard && !isPinnedLive && currentMsg) {
       const preview = summarizeBubbleText(currentMsg.text, 76)
       dom.graphCaption.textContent = `#${currentMsg.seq} @${currentMsg.agent}: ${preview}`
       dom.graphCaption.dataset.seq = String(currentMsg.seq)
@@ -5156,11 +5548,14 @@ function initPanel(): void {
 
     const svgSig = [
       swarm.swarmId,
+      swarm.runKind ?? 'swarm',
       state.graphMode,
       cutoffSeq ?? 'live',
-      swarm.updatedAtMs,
       swarm.totalMessageCount,
-      swarm.members.map((m) => `${m.name}:${m.phase}:${m.killed ? 1 : 0}`).join(','),
+      lastSeq ?? 0,
+      swarm.plan?.goalTitle ?? '',
+      swarm.plan?.tasks ? Object.keys(swarm.plan.tasks).sort().join(',') : '',
+      swarm.members.map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}`).join(','),
       (swarm.plan?.threads ?? []).map((t) => `${t.id}:${t.title}:${t.tasks.join(',')}`).join(';')
     ].join('|')
 
@@ -5168,8 +5563,14 @@ function initPanel(): void {
     state.lastGraphSvgSignature = svgSig
 
     if (state.graphMode === 'hive') {
-      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, cutoffSeq)
-      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive)
+      const hive = buildHiveLayout(
+        swarm.plan,
+        swarm.members,
+        sortedMsgs,
+        cutoffSeq,
+        isParallel ? { isParallel: true } : undefined
+      )
+      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive, isParallel)
     } else {
       const graph = buildHandoffGraph(swarm.members, sortedMsgs, cutoffSeq)
       dom.graphSvgHost.innerHTML = buildMentionsSvgMarkup(graph)
@@ -5184,8 +5585,8 @@ function initPanel(): void {
       const coord = cell.members[0]
       return `
         <g class="hive-member-hit" data-graph-member="${escapeHtml(coord.name)}">
-          <title>${escapeHtml(coord.name)} (Coordinator)</title>
-          ${renderBeeSvgGroup(coord.name, coord.role, cell.cx, cell.cy - 10, 26, {
+          <title>${escapeHtml(coord.name)} (${escapeHtml(cell.label)})</title>
+          ${renderBeeSvgGroup(coord.name, 'coordinator', cell.cx, cell.cy - 10, 26, {
             retired: coord.retired,
             activeDot: coord.phase === 'working'
           })}
@@ -5228,7 +5629,7 @@ function initPanel(): void {
     return `${items}${overflowHtml}`
   }
 
-  function buildHiveSvgMarkup(hive: HiveLayout): string {
+  function buildHiveSvgMarkup(hive: HiveLayout, isParallel = false): string {
     const allCells = [hive.center, ...hive.ring]
     const cellById = new Map(allCells.map((c) => [c.id, c]))
 
@@ -5237,20 +5638,20 @@ function initPanel(): void {
         const pts = getFlatTopHexPoints(cell.cx, cell.cy, cell.radius)
         const polyClasses = ['hive-hex-poly']
         if (cell.isCenter) polyClasses.push('is-center')
-        if (cell.isMessageSource || cell.isMessageTarget) {
+        if (cell.isMessageSource || cell.isMessageTarget || (isParallel && !cell.isCenter && cell.status === 'active')) {
           polyClasses.push('is-msg')
         } else if (cell.status === 'done') {
           polyClasses.push('is-done')
         }
 
-        const labelText = truncateText(cell.label, 14)
+        const labelText = truncateText(cell.label, 16)
         const subText = cell.isCenter
           ? `${cell.doneCount} of ${cell.totalCount} done`
           : `${cell.doneCount}/${cell.totalCount}`
 
         const textMarkup = cell.isCenter
           ? `
-            <text class="hive-hex-title" x="${cell.cx.toFixed(1)}" y="${(cell.cy + 14).toFixed(1)}">Coordinator</text>
+            <text class="hive-hex-title" x="${cell.cx.toFixed(1)}" y="${(cell.cy + 14).toFixed(1)}">${escapeHtml(labelText)}</text>
             <text class="hive-hex-sub" x="${cell.cx.toFixed(1)}" y="${(cell.cy + 25).toFixed(1)}">${escapeHtml(subText)}</text>
           `
           : `
@@ -5283,14 +5684,35 @@ function initPanel(): void {
         const y1 = from.cy + uy * inset
         const x2 = to.cx - ux * (inset + 3)
         const y2 = to.cy - uy * (inset + 3)
-        const cls = edge.kind === 'message' ? 'hive-edge-msg' : 'hive-edge-wait'
-        const marker = edge.kind === 'message' ? 'url(#hive-arrow-msg)' : 'url(#hive-arrow-wait)'
+        const cls =
+          edge.kind === 'message'
+            ? 'hive-edge-msg'
+            : edge.kind === 'working'
+              ? 'hive-edge-work'
+              : 'hive-edge-wait'
+        const marker =
+          edge.kind === 'waiting' ? 'url(#hive-arrow-wait)' : 'url(#hive-arrow-msg)'
         return `<line class="${cls}" x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" marker-end="${marker}" />`
       })
       .join('')
 
+    const legendHtml = isParallel
+      ? `
+        <div class="graph-legend">
+          <span class="legend-item"><span class="legend-line is-msg"></span>Working</span>
+          <span class="legend-item"><span class="legend-line is-done"></span>Agents done</span>
+        </div>
+      `
+      : `
+        <div class="graph-legend">
+          <span class="legend-item"><span class="legend-line is-done"></span>Tasks done</span>
+          <span class="legend-item"><span class="legend-line is-msg"></span>Message just sent</span>
+          <span class="legend-item"><span class="legend-line is-wait"></span>Waiting on</span>
+        </div>
+      `
+
     return `
-      <svg class="hive-svg" viewBox="0 0 ${hive.width} ${hive.height}" role="img" aria-label="Swarm Hive view">
+      <svg class="hive-svg" viewBox="0 0 ${hive.width} ${hive.height}" role="img" aria-label="${isParallel ? 'Parallel Agents Hive view' : 'Swarm Hive view'}">
         <defs>
           <marker id="hive-arrow-msg" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--agy-blue)" />
@@ -5302,11 +5724,7 @@ function initPanel(): void {
         ${hexesSvg}
         ${edgesSvg}
       </svg>
-      <div class="graph-legend">
-        <span class="legend-item"><span class="legend-line is-done"></span>Tasks done</span>
-        <span class="legend-item"><span class="legend-line is-msg"></span>Message just sent</span>
-        <span class="legend-item"><span class="legend-line is-wait"></span>Waiting on</span>
-      </div>
+      ${legendHtml}
     `
   }
 
@@ -5387,6 +5805,9 @@ function initPanel(): void {
   function render(): void {
     const prevScrollTop = dom.main.scrollTop
     const wasNearBottom = isNearBottom()
+    if (isParallelRun(state.snapshot?.activeSwarm) && state.activeTab === 'board') {
+      state.activeTab = 'overview'
+    }
     const switchedTab = state.lastRenderedTab !== state.activeTab
 
     renderHeader()

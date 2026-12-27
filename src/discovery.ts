@@ -23,6 +23,7 @@ import {
   parseSwarmJson,
   safeDecodePath
 } from './parser'
+import { discoverParallelRuns } from './subagents'
 
 export const MAX_RECENT_SWARMS = 20
 export const DEFAULT_ACTIVE_STALE_MS = 30 * 60 * 1000
@@ -768,6 +769,7 @@ function buildDiscoveredRecordFromEntry(
   const summary: SwarmSummaryItem = {
     swarmId: entry.swarmId,
     title: entry.title,
+    runKind: 'swarm',
     source: entry.source,
     brainRoot: entry.brainRoot,
     createdAt: entry.createdAt,
@@ -782,6 +784,7 @@ function buildDiscoveredRecordFromEntry(
   const detail: SwarmDetail = {
     swarmId: entry.swarmId,
     title: entry.title,
+    runKind: 'swarm',
     source: entry.source,
     brainRoot: entry.brainRoot,
     createdAt: entry.createdAt,
@@ -888,6 +891,16 @@ async function parseSwarmCandidate(
     ? parseMembersJson(membersText)
     : { title: null, members: [] }
   const plan = planText ? parsePlanJson(planText) : null
+  const membersWithBriefs: SwarmMember[] = parsedMembers.members.map((member) => {
+    if (member.taskBrief) {
+      return member
+    }
+    const planTask = plan?.tasks[member.name]
+    if (typeof planTask === 'string' && planTask.trim().length > 0) {
+      return { ...member, taskBrief: planTask.trim() }
+    }
+    return member
+  })
   const parsedBoard = boardText
     ? parseBoardJsonl(boardText)
     : { messages: [], totalMessageCount: 0, messagesTruncated: false, skippedLines: 0 }
@@ -949,7 +962,7 @@ async function parseSwarmCandidate(
     updatedAtMs,
     title,
     plan,
-    members: parsedMembers.members,
+    members: membersWithBriefs,
     messages: parsedBoard.messages,
     totalMessageCount: parsedBoard.totalMessageCount,
     messagesTruncated: parsedBoard.messagesTruncated,
@@ -1055,6 +1068,17 @@ export async function discoverSwarms(params: {
       bySwarmId.set(record.detail.swarmId, record)
     }
   }
+
+  await discoverParallelRuns({
+    roots: params.roots,
+    bySwarmId,
+    workspace: params.workspace,
+    correlation: params.correlation,
+    nowMs,
+    activeStaleMs,
+    platform,
+    sourcePriority: SOURCE_PRIORITY
+  })
 
   const swarms = Array.from(bySwarmId.values())
   swarms.sort((a, b) => {

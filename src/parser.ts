@@ -594,6 +594,9 @@ export function enforceSnapshotBudget(
     activeSwarm: snapshot.activeSwarm
       ? {
           ...snapshot.activeSwarm,
+          ...(snapshot.activeSwarm.runKind !== undefined
+            ? { runKind: snapshot.activeSwarm.runKind }
+            : {}),
           plan: snapshot.activeSwarm.plan
             ? {
                 goalTitle: snapshot.activeSwarm.plan.goalTitle,
@@ -605,7 +608,10 @@ export function enforceSnapshotBudget(
                 }))
               }
             : null,
-          members: snapshot.activeSwarm.members.map((m) => ({ ...m })),
+          members: snapshot.activeSwarm.members.map((m) => ({
+            ...m,
+            ...(m.taskBrief !== undefined ? { taskBrief: m.taskBrief } : {})
+          })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,
             mentions: [...m.mentions],
@@ -617,7 +623,10 @@ export function enforceSnapshotBudget(
       : null,
     isRecentlyFinished: snapshot.isRecentlyFinished,
     showOtherWorkspaces: snapshot.showOtherWorkspaces,
-    recentSwarms: snapshot.recentSwarms.map((item) => ({ ...item })),
+    recentSwarms: snapshot.recentSwarms.map((item) => ({
+      ...item,
+      ...(item.runKind !== undefined ? { runKind: item.runKind } : {})
+    })),
     warnings: [...snapshot.warnings]
   }
 
@@ -665,6 +674,15 @@ export function enforceSnapshotBudget(
       title: truncateString(t.title, 160),
       goal: truncateString(t.goal, 240)
     }))
+    if (measureJsonBytes(cloned) < maxBytes) {
+      return cloned
+    }
+  }
+
+  if (cloned.activeSwarm && cloned.activeSwarm.members.length > 0) {
+    cloned.activeSwarm.members = cloned.activeSwarm.members.map((m) =>
+      m.taskBrief ? { ...m, taskBrief: truncateString(m.taskBrief, 140) } : m
+    )
     if (measureJsonBytes(cloned) < maxBytes) {
       return cloned
     }

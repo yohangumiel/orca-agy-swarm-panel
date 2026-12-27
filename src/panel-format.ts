@@ -118,8 +118,14 @@ export interface HiveHexCell {
 export interface HiveEdge {
   fromCellId: string
   toCellId: string
-  kind: 'message' | 'waiting'
+  kind: 'message' | 'waiting' | 'working'
   seq: number | null
+}
+
+export interface BuildHiveLayoutOptions {
+  isParallel?: boolean
+  centerLabel?: string
+  teamLabel?: string
 }
 
 export interface HiveLayout {
@@ -896,10 +902,12 @@ export function filterSwarmHistory(
   }
   return swarms.filter((item) => {
     const sourceBadge = formatSourceBadge(item.source).toLowerCase()
+    const runKind = (item.runKind ?? 'swarm').toLowerCase()
     return (
       item.title.toLowerCase().includes(normalized) ||
       item.source.toLowerCase().includes(normalized) ||
       sourceBadge.includes(normalized) ||
+      runKind.includes(normalized) ||
       item.swarmId.toLowerCase().includes(normalized)
     )
   })
@@ -1107,7 +1115,7 @@ function toHiveMemberItem(member: SwarmMember, isCoordinator: boolean): HiveMemb
   const phase = classifyMemberPhase(member)
   return {
     name: member.name,
-    role: member.role || (isCoordinator ? 'coordinator' : 'worker'),
+    role: isCoordinator ? 'coordinator' : member.role || 'worker',
     phase,
     retired: phase === 'done',
     isCoordinator
@@ -1129,16 +1137,18 @@ function sortHiveMembers(items: readonly HiveMemberItem[]): HiveMemberItem[] {
 
 /**
  * Builds the hexagonal Hive layout for the Graph -> Hive view:
- * - Central hexagon for the Coordinator (`X of Y done`);
+ * - Central hexagon for the Coordinator / Orchestrator (`X of Y done`);
  * - Up to 6 surrounding hexagons in a honeycomb ring (1 per plan thread + optional `Other`,
- *   or a single `Team` hex when no threads are defined);
- * - Directed edges highlighting the latest message at `maxSeq` and subtle waiting links.
+ *   or a single `Team` / `Parallel Agents` hex when no threads are defined);
+ * - Directed edges highlighting the latest message at `maxSeq`, subtle working links in
+ *   parallel runs, and subtle waiting links.
  */
 export function buildHiveLayout(
   plan: SwarmPlan | null,
   members: readonly SwarmMember[],
   messages: readonly BoardMessage[],
-  maxSeq?: number
+  maxSeq?: number,
+  options?: BuildHiveLayoutOptions
 ): HiveLayout {
   const width = 380
   const height = 330
@@ -1147,6 +1157,10 @@ export function buildHiveLayout(
   const hexRadius = 52
   const ringDist = Math.round(Math.sqrt(3) * hexRadius + 6)
   const MAX_HEX_MEMBERS = 6
+
+  const isParallel = Boolean(options?.isParallel)
+  const centerLabel = options?.centerLabel?.trim() || (isParallel ? 'Orchestrator' : 'Coordinator')
+  const teamLabel = options?.teamLabel?.trim() || (isParallel ? 'Parallel Agents' : 'Team')
 
   const allSortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
   const minSeq = allSortedMessages.length > 0 ? allSortedMessages[0].seq : null
@@ -1161,8 +1175,14 @@ export function buildHiveLayout(
   const activeMaxSeq = latestMessage ? latestMessage.seq : null
 
   const coordinatorMember =
-    members.find((m) => m.role.toLowerCase() === 'coordinator') ??
-    members.find((m) => m.name.toLowerCase() === 'coordinator') ??
+    members.find((m) => {
+      const r = m.role.toLowerCase()
+      return r === 'coordinator' || r === 'orchestrator'
+    }) ??
+    members.find((m) => {
+      const n = m.name.toLowerCase()
+      return n === 'coordinator' || n === 'orchestrator'
+    }) ??
     null
 
   const workers = members.filter((m) => m !== coordinatorMember)
@@ -1252,7 +1272,7 @@ export function buildHiveLayout(
   } else if (workers.length > 0) {
     buckets.push({
       id: 'team',
-      label: 'Team',
+      label: teamLabel,
       goal: '',
       isOther: false,
       members: [...workers],
@@ -1271,13 +1291,14 @@ export function buildHiveLayout(
     (-5 * Math.PI) / 6
   ]
 
+  const anyWorkerWorking = workers.some((w) => isMemberWorking(w))
   const centerMembers: HiveMemberItem[] = coordinatorMember
     ? [toHiveMemberItem(coordinatorMember, true)]
     : [
         {
-          name: 'coordinator',
+          name: isParallel ? 'orchestrator' : 'coordinator',
           role: 'coordinator',
-          phase: 'unknown',
+          phase: isParallel && anyWorkerWorking ? 'working' : 'unknown',
           retired: false,
           isCoordinator: true
         }
@@ -1285,7 +1306,7 @@ export function buildHiveLayout(
 
   const centerCell: HiveHexCell = {
     id: 'coordinator',
-    label: 'Coordinator',
+    label: centerLabel,
     goal: plan?.goalTitle ?? '',
     isCenter: true,
     isOther: false,
@@ -1295,7 +1316,7 @@ export function buildHiveLayout(
     status:
       totalTasksCount > 0 && totalTasksDone >= totalTasksCount
         ? 'done'
-        : workers.some((w) => isMemberWorking(w))
+        : anyWorkerWorking
           ? 'active'
           : workers.some((w) => !isMemberDone(w) && w.phase === 'waiting')
             ? 'waiting'
@@ -1354,6 +1375,7 @@ export function buildHiveLayout(
   const agentToCell = new Map<string, HiveHexCell>()
   cellById.set(centerCell.id, centerCell)
   agentToCell.set('coordinator', centerCell)
+  agentToCell.set('orchestrator', centerCell)
   for (const name of centerCell.allMemberNames) {
     agentToCell.set(name.toLowerCase(), centerCell)
   }
@@ -1366,7 +1388,12 @@ export function buildHiveLayout(
 
   const edges: HiveEdge[] = []
   const edgeKeys = new Set<string>()
-  const addEdge = (fromCellId: string, toCellId: string, kind: 'message' | 'waiting', seq: number | null): void => {
+  const addEdge = (
+    fromCellId: string,
+    toCellId: string,
+    kind: 'message' | 'waiting' | 'working',
+    seq: number | null
+  ): void => {
     if (fromCellId === toCellId) return
     const key = `${kind}:${fromCellId}->${toCellId}`
     if (edgeKeys.has(key)) return
@@ -1396,13 +1423,28 @@ export function buildHiveLayout(
     }
   }
 
-  // Subtle waiting edges for cells with standing-by members (when not already connected by a message edge)
+  // Subtle working edges from Orchestrator -> active agent groups in parallel runs
+  if (isParallel) {
+    for (const cell of ringCells) {
+      const hasWorking = cell.members.some((m) => m.phase === 'working')
+      if (!hasWorking) continue
+      const alreadyConnected =
+        edgeKeys.has(`message:${centerCell.id}->${cell.id}`) ||
+        edgeKeys.has(`message:${cell.id}->${centerCell.id}`)
+      if (!alreadyConnected) {
+        addEdge(centerCell.id, cell.id, 'working', null)
+      }
+    }
+  }
+
+  // Subtle waiting edges for cells with standing-by members (when not already connected)
   for (const cell of ringCells) {
     const hasWaiting = cell.members.some((m) => m.phase === 'waiting')
     if (!hasWaiting) continue
     const alreadyConnected =
       edgeKeys.has(`message:${cell.id}->${centerCell.id}`) ||
-      edgeKeys.has(`message:${centerCell.id}->${cell.id}`)
+      edgeKeys.has(`message:${centerCell.id}->${cell.id}`) ||
+      edgeKeys.has(`working:${centerCell.id}->${cell.id}`)
     if (!alreadyConnected) {
       addEdge(cell.id, centerCell.id, 'waiting', null)
     }

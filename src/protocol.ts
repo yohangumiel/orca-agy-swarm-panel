@@ -3,6 +3,8 @@ export {}
 
 export type SwarmSourceKind = 'acp' | 'cli' | 'app' | 'extra'
 
+export type OrchestrationRunKind = 'swarm' | 'parallel'
+
 export type MemberPhase = 'working' | 'waiting' | 'stopped' | 'killed' | 'running' | 'unknown'
 
 export type BoardMessageKind = 'brief' | 'done' | 'stall' | 'escalate' | 'message'
@@ -33,6 +35,7 @@ export interface SwarmMember {
   waitSince: number
   lastReadSeq: number
   killed: boolean
+  taskBrief?: string
 }
 
 export interface BoardMessage {
@@ -64,6 +67,7 @@ export interface SwarmScreenshotRef {
 export interface SwarmSummaryItem {
   swarmId: string
   title: string
+  runKind?: OrchestrationRunKind
   source: SwarmSourceKind
   brainRoot: string
   createdAt: string | null
@@ -78,6 +82,7 @@ export interface SwarmSummaryItem {
 export interface SwarmDetail {
   swarmId: string
   title: string
+  runKind?: OrchestrationRunKind
   source: SwarmSourceKind
   brainRoot: string
   createdAt: string | null

@@ -610,6 +610,24 @@ describe('filterSwarmHistory', () => {
     )
     assert.deepEqual(filterSwarmHistory(history, 'nonexistent-xyz'), [])
   })
+
+  test('matches runKind parallel in history search', () => {
+    const mixed: SwarmSummaryItem[] = [
+      ...history,
+      makeSummary({
+        swarmId: 'parallel-run-9',
+        title: 'Run 5 independent audits',
+        runKind: 'parallel',
+        messageCount: 0,
+        activeWorkerCount: 2,
+        totalWorkerCount: 5
+      })
+    ]
+    assert.deepEqual(
+      filterSwarmHistory(mixed, 'parallel').map((i) => i.swarmId),
+      ['parallel-run-9']
+    )
+  })
 })
 
 describe('buildHiveLayout', () => {
@@ -686,6 +704,70 @@ describe('buildHiveLayout', () => {
     assert.equal(hive.ring[0].allMemberNames.length, 8)
     // Working member is prioritized first so active bees stay visible
     assert.equal(hive.ring[0].members[0].name, 'worker-1')
+  })
+
+  test('supports parallel mode with Orchestrator center, Parallel Agents group, and subtle working edges', () => {
+    const subagents: SwarmMember[] = [
+      makeMember({
+        name: 'coder-1',
+        role: 'worker',
+        phase: 'working',
+        model: 'gemini-4-neon-high',
+        taskBrief: 'Update panel layout for parallel runs'
+      }),
+      makeMember({
+        name: 'coder-2',
+        role: 'worker',
+        phase: 'stopped',
+        killed: true,
+        model: 'claude-opus-5-5-high',
+        taskBrief: 'Add backend subagent discovery'
+      })
+    ]
+
+    const hive = buildHiveLayout(null, subagents, [], undefined, {
+      isParallel: true,
+      centerLabel: 'Orchestrator',
+      teamLabel: 'Parallel Agents'
+    })
+
+    assert.equal(hive.center.id, 'coordinator')
+    assert.equal(hive.center.label, 'Orchestrator')
+    assert.equal(hive.center.status, 'active')
+    assert.equal(hive.center.doneCount, 1)
+    assert.equal(hive.center.totalCount, 2)
+    assert.equal(hive.center.members[0].name, 'orchestrator')
+    assert.equal(hive.center.members[0].role, 'coordinator')
+
+    assert.equal(hive.ring.length, 1)
+    assert.equal(hive.ring[0].id, 'team')
+    assert.equal(hive.ring[0].label, 'Parallel Agents')
+    assert.equal(hive.ring[0].status, 'active')
+    assert.equal(hive.ring[0].doneCount, 1)
+    assert.equal(hive.ring[0].totalCount, 2)
+
+    // Subtle edge from Orchestrator -> Parallel Agents while any agent is working
+    assert.equal(hive.edges.length, 1)
+    assert.deepEqual(hive.edges[0], {
+      fromCellId: 'coordinator',
+      toCellId: 'team',
+      kind: 'working',
+      seq: null
+    })
+
+    // Default parallel labels work when only isParallel: true is passed and all agents are done
+    const finishedHive = buildHiveLayout(
+      null,
+      subagents.map((m) => ({ ...m, phase: 'stopped', killed: true })),
+      [],
+      undefined,
+      { isParallel: true }
+    )
+    assert.equal(finishedHive.center.label, 'Orchestrator')
+    assert.equal(finishedHive.center.status, 'done')
+    assert.equal(finishedHive.ring[0].label, 'Parallel Agents')
+    assert.equal(finishedHive.ring[0].status, 'done')
+    assert.deepEqual(finishedHive.edges, [])
   })
 })
 

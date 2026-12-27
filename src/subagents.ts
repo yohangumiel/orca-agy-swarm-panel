@@ -1,0 +1,1254 @@
+import { open, stat } from 'node:fs/promises'
+import path from 'node:path'
+import type {
+  MemberPhase,
+  SwarmDetail,
+  SwarmMember,
+  SwarmPlan,
+  SwarmSourceKind,
+  SwarmSummaryItem
+} from './protocol'
+import type {
+  BrainRootConfig,
+  DiscoveredSwarmRecord,
+  FocusedWorkspaceInfo,
+  SessionCorrelation
+} from './discovery'
+import { doesPathMatchWorkspace } from './discovery'
+import { isRecord, readNonEmptyString, readString, safeDecodePath, safeJsonParse } from './parser'
+import { resolveMemberTranscriptPath } from './transcript'
+
+export const TRANSCRIPT_HEAD_MAX_BYTES = 24 * 1024
+export const TRANSCRIPT_HEAD_CACHE_MAX_SIZE = 256
+export const DB_CACHE_ACTIVE_TTL_MS = 30_000
+export const MAX_TASK_BRIEF_CHARS = 140
+const MAX_SUBAGENT_ROWS = 200
+const DB_CACHE_MAX_SIZE = 64
+const MAX_CLEAN_TITLE_NAME_CHARS = 36
+
+interface SqliteStatement {
+  all(...params: unknown[]): unknown[]
+}
+
+interface SqliteDatabase {
+  prepare(sql: string): SqliteStatement
+  close(): void
+}
+
+type DatabaseSyncCtor = new (
+  location: string,
+  options?: { readOnly?: boolean }
+) => SqliteDatabase
+
+interface ConversationSummaryRow {
+  conversationId: string
+  title: string
+  preview: string
+  lastModifiedMs: number
+  workspaceUris: string
+  status: string
+  agentName: string
+  parentConversationId: string
+  spawnerConversationId: string
+  notFullyIdle: number
+  killed: number
+  hasWaitingSteps: number
+}
+
+interface FileStatMeta {
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+}
+
+interface DbCacheEntry {
+  signature: string
+  cachedAtMs: number
+  hasActiveRows: boolean
+  childRows: ConversationSummaryRow[]
+  parentRowsById: Map<string, ConversationSummaryRow>
+}
+
+export interface TranscriptHeadInfo {
+  model: string
+  taskBrief: string
+}
+
+interface TranscriptHeadCacheEntry {
+  mtimeMs: number
+  size: number
+  info: TranscriptHeadInfo
+}
+
+let sqliteCtorPromise: Promise<DatabaseSyncCtor | null> | null = null
+const dbCache = new Map<string, DbCacheEntry>()
+const transcriptHeadCache = new Map<string, TranscriptHeadCacheEntry>()
+
+export function clearSubagentCachesForTest(): void {
+  dbCache.clear()
+  transcriptHeadCache.clear()
+}
+
+async function loadDatabaseSync(): Promise<DatabaseSyncCtor | null> {
+  if (!sqliteCtorPromise) {
+    sqliteCtorPromise = (async () => {
+      try {
+        const specifier = 'node:sqlite'
+        const mod = (await import(specifier)) as unknown
+        if (isRecord(mod) && typeof mod.DatabaseSync === 'function') {
+          return mod.DatabaseSync as DatabaseSyncCtor
+        }
+        return null
+      } catch {
+        return null
+      }
+    })()
+  }
+  return sqliteCtorPromise
+}
+
+async function statFileMeta(filePath: string): Promise<FileStatMeta | null> {
+  try {
+    const s = await stat(filePath)
+    return { mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs, size: s.size }
+  } catch {
+    return null
+  }
+}
+
+function formatFileMetaSig(meta: FileStatMeta | null): string {
+  return meta ? `${meta.mtimeMs}:${meta.ctimeMs}:${meta.size}` : '-'
+}
+
+function toFlagNumber(value: unknown): number {
+  if (typeof value === 'number') {
+    return value !== 0 && Number.isFinite(value) ? 1 : 0
+  }
+  if (typeof value === 'boolean') {
+    return value ? 1 : 0
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    return trimmed === '1' || trimmed === 'true' ? 1 : 0
+  }
+  return 0
+}
+
+function parseDbTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw !== 'string') {
+    return 0
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    return 0
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed)
+    if (Number.isFinite(num) && num > 0) {
+      return num < 1e12 ? Math.round(num * 1000) : Math.round(num)
+    }
+    return 0
+  }
+  const direct = Date.parse(trimmed)
+  if (Number.isFinite(direct) && direct > 0) {
+    return Math.round(direct)
+  }
+  const normalized = trimmed.replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1')
+  const parsed = Date.parse(normalized)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0
+}
+
+function parseSummaryRow(raw: unknown): ConversationSummaryRow | null {
+  if (!isRecord(raw)) {
+    return null
+  }
+  const conversationId = readNonEmptyString(raw, 'conversation_id')
+  if (!conversationId) {
+    return null
+  }
+  return {
+    conversationId,
+    title: readString(raw, 'title') ?? '',
+    preview: readString(raw, 'preview') ?? '',
+    lastModifiedMs: parseDbTimestampMs(raw.last_modified_time),
+    workspaceUris: readString(raw, 'workspace_uris') ?? '',
+    status: (readString(raw, 'status') ?? '').trim(),
+    agentName: (readString(raw, 'agent_name') ?? '').trim(),
+    parentConversationId: (readString(raw, 'parent_conversation_id') ?? '').trim(),
+    spawnerConversationId: (readString(raw, 'spawner_conversation_id') ?? '').trim(),
+    notFullyIdle: toFlagNumber(raw.not_fully_idle),
+    killed: toFlagNumber(raw.killed),
+    hasWaitingSteps: toFlagNumber(raw.has_waiting_steps)
+  }
+}
+
+export function mapSubagentPhase(row: {
+  status: string
+  killed: number
+  notFullyIdle: number
+  hasWaitingSteps: number
+}): { phase: MemberPhase; killed: boolean } {
+  if (row.killed === 1) {
+    return { phase: 'killed', killed: true }
+  }
+  if (
+    row.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+    row.status === 'CASCADE_RUN_STATUS_BUSY' ||
+    row.notFullyIdle === 1
+  ) {
+    return { phase: 'working', killed: false }
+  }
+  if (row.hasWaitingSteps === 1) {
+    return { phase: 'waiting', killed: false }
+  }
+  return { phase: 'stopped', killed: false }
+}
+
+function isChatScratchPath(decodedPath: string): boolean {
+  const normalized = decodedPath.replace(/\\/g, '/').toLowerCase()
+  return (
+    normalized.includes('/orca/chat-scratch/') ||
+    normalized.endsWith('/orca/chat-scratch') ||
+    /(?:^|\/)chat-scratch(?:\/|$)/.test(normalized)
+  )
+}
+
+function decodeWorkspaceCandidate(raw: string): string {
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '').trim()
+  if (cleaned.length === 0) {
+    return ''
+  }
+  let decoded = safeDecodePath(cleaned)
+  // Normalize Windows file:///C:/... URIs where stripping `file://` leaves a leading `/C:/...`.
+  if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
+    decoded = decoded.slice(1)
+  }
+  return decoded.trim()
+}
+
+export function extractPrimaryWorkspacePath(
+  workspaceUris: string | null | undefined
+): string | null {
+  if (typeof workspaceUris !== 'string') {
+    return null
+  }
+  const trimmed = workspaceUris.trim()
+  if (trimmed.length === 0) {
+    return null
+  }
+
+  let rawItems: string[] = []
+  let parsedAsJsonArray = false
+  if (trimmed.startsWith('[')) {
+    const parsed = safeJsonParse(trimmed)
+    if (Array.isArray(parsed)) {
+      parsedAsJsonArray = true
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          rawItems.push(item)
+        }
+      }
+    }
+  }
+  if (!parsedAsJsonArray) {
+    rawItems = trimmed
+      .split(/\r?\n|,\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+  }
+
+  const decodedPaths: string[] = []
+  for (const item of rawItems) {
+    const decoded = decodeWorkspaceCandidate(item)
+    if (decoded.length > 0) {
+      decodedPaths.push(decoded)
+    }
+  }
+
+  if (decodedPaths.length === 0) {
+    return null
+  }
+
+  const realProjectPath = decodedPaths.find((p) => !isChatScratchPath(p))
+  return realProjectPath ?? decodedPaths[0] ?? null
+}
+
+function truncateBrief(text: string, maxChars: number = MAX_TASK_BRIEF_CHARS): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) {
+    return collapsed
+  }
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+function cleanBriefLine(raw: string): string {
+  let s = raw.trim()
+  // Unwrap markdown links [label](url) -> label
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+  // Strip leading bullets, numbering, blockquotes, heading hashes
+  s = s.replace(/^(?:[-*•>]+|\d+[.)])\s+/, '')
+  s = s.replace(/^#{1,6}\s+/, '')
+  // Strip inline markdown emphasis and backticks without mangling snake_case identifiers.
+  s = s.replace(/\*\*|__|[*`~]+/g, '')
+  // Strip residual XML-like tags
+  s = s.replace(/<\/?[A-Za-z][A-Za-z0-9_-]*(?:\s+[^>]*)?>/g, ' ')
+  return s.replace(/\s+/g, ' ').trim()
+}
+
+function stripEnvelopeBoilerplate(raw: string): string {
+  let text = raw.replace(/\r\n/g, '\n').trim()
+  text = text.replace(/<\/?SYSTEM_MESSAGE>/gi, '\n')
+
+  // Strip `[Message] timestamp=... sender=... priority=... content=` wrapper prefix
+  const messageContentRe = /\[Message\][^\n]*?\bcontent=/i
+  const msgMatch = messageContentRe.exec(text)
+  if (msgMatch) {
+    text = text.slice(msgMatch.index + msgMatch[0].length)
+  }
+
+  // Drop Created At / Completed At timestamp headers
+  const lines = text.split('\n').filter((line) => {
+    const t = line.trim()
+    return !/^(?:Created At|Completed At):/i.test(t)
+  })
+  return lines.join('\n').trim()
+}
+
+function extractBriefFromSingleText(raw: string): string {
+  const stripped = stripEnvelopeBoilerplate(raw)
+  if (stripped.length === 0) {
+    return ''
+  }
+
+  const lines = stripped.split('\n')
+
+  // 1. Prefer explicit objective / goal / task section header if present.
+  const objectiveHeaderRe =
+    /^(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*|__)?(?:OBJETIVO|OBJECTIVE|GOAL|TASK|TAREFA|MISS[ÃA]O)(?:\*\*|__)?\s*:?\s*(.*)$/i
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmedLine = (lines[i] ?? '').trim()
+    const match = objectiveHeaderRe.exec(trimmedLine)
+    if (!match) {
+      continue
+    }
+    const inlineTail = cleanBriefLine(match[1] ?? '')
+    if (inlineTail.length >= 6) {
+      return truncateBrief(inlineTail)
+    }
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidateRaw = (lines[j] ?? '').trim()
+      if (candidateRaw.length === 0 || /^[-=_*]{3,}$/.test(candidateRaw)) {
+        continue
+      }
+      const cleaned = cleanBriefLine(candidateRaw)
+      if (cleaned.length >= 4) {
+        return truncateBrief(cleaned)
+      }
+    }
+  }
+
+  // 2. Otherwise take the first meaningful line / sentence.
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (
+      trimmed.length === 0 ||
+      /^[-=_*]{3,}$/.test(trimmed) ||
+      /^```/.test(trimmed)
+    ) {
+      continue
+    }
+    const cleaned = cleanBriefLine(trimmed)
+    if (cleaned.length < 3) {
+      continue
+    }
+    // If very long single paragraph, prefer first sentence if it is substantive.
+    if (cleaned.length > MAX_TASK_BRIEF_CHARS) {
+      const sentenceMatch = /^(.{24,}?[.!?])(?:\s|$)/.exec(cleaned)
+      if (sentenceMatch && sentenceMatch[1] && sentenceMatch[1].length <= MAX_TASK_BRIEF_CHARS) {
+        return sentenceMatch[1].trim()
+      }
+    }
+    return truncateBrief(cleaned)
+  }
+
+  return ''
+}
+
+export function extractTaskBrief(
+  rawText: string | null | undefined,
+  fallbackText?: string | null
+): string {
+  if (typeof rawText === 'string' && rawText.trim().length > 0) {
+    const primary = extractBriefFromSingleText(rawText)
+    if (primary.length > 0) {
+      return primary
+    }
+  }
+  if (typeof fallbackText === 'string' && fallbackText.trim().length > 0) {
+    return extractBriefFromSingleText(fallbackText)
+  }
+  return ''
+}
+
+function unescapeJsonFragment(fragment: string): string {
+  try {
+    return JSON.parse(`"${fragment}"`) as string
+  } catch {
+    return fragment
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\r')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+  }
+}
+
+function parseTranscriptHeadChunk(chunk: string): TranscriptHeadInfo {
+  let modelFromModelSource = ''
+  let modelFallback = ''
+  let promptContent = ''
+
+  const lines = chunk.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? '').trim()
+    if (trimmed.length === 0) {
+      continue
+    }
+    const parsed = safeJsonParse(trimmed)
+    if (!isRecord(parsed)) {
+      // If line 0 itself exceeded 24 KiB and got truncated mid-JSON, extract content/model defensively.
+      if (i === 0) {
+        if (!promptContent) {
+          const contentMatch = /"content"\s*:\s*"((?:\\.|[^"\\]){1,4000})/.exec(trimmed)
+          if (contentMatch && contentMatch[1]) {
+            promptContent = unescapeJsonFragment(contentMatch[1])
+          }
+        }
+        if (!modelFallback) {
+          const modelMatch = /"model"\s*:\s*"([^"\\]+)"/.exec(trimmed)
+          if (modelMatch && modelMatch[1]) {
+            modelFallback = modelMatch[1].trim()
+          }
+        }
+      }
+      continue
+    }
+
+    const source = (readString(parsed, 'source') ?? '').trim().toUpperCase()
+    const lineModel = readNonEmptyString(parsed, 'model')
+    if (lineModel) {
+      if (source === 'MODEL' && !modelFromModelSource) {
+        modelFromModelSource = lineModel
+      } else if (!modelFallback) {
+        modelFallback = lineModel
+      }
+    }
+
+    if (!promptContent && (source === 'SYSTEM' || source === 'USER')) {
+      const content = readNonEmptyString(parsed, 'content', 'text', 'message')
+      if (content) {
+        promptContent = content
+      }
+    }
+
+    if (modelFromModelSource && promptContent) {
+      break
+    }
+  }
+
+  return {
+    model: modelFromModelSource || modelFallback,
+    taskBrief: promptContent ? extractTaskBrief(promptContent) : ''
+  }
+}
+
+function readTranscriptHeadCache(
+  transcriptPath: string,
+  mtimeMs: number,
+  size: number
+): TranscriptHeadInfo | null {
+  const cached = transcriptHeadCache.get(transcriptPath)
+  if (!cached) {
+    return null
+  }
+  if (cached.mtimeMs !== mtimeMs || cached.size !== size) {
+    transcriptHeadCache.delete(transcriptPath)
+    return null
+  }
+  // Refresh LRU recency.
+  transcriptHeadCache.delete(transcriptPath)
+  transcriptHeadCache.set(transcriptPath, cached)
+  return cached.info
+}
+
+function writeTranscriptHeadCache(
+  transcriptPath: string,
+  mtimeMs: number,
+  size: number,
+  info: TranscriptHeadInfo
+): void {
+  if (transcriptHeadCache.has(transcriptPath)) {
+    transcriptHeadCache.delete(transcriptPath)
+  } else if (transcriptHeadCache.size >= TRANSCRIPT_HEAD_CACHE_MAX_SIZE) {
+    const oldestKey = transcriptHeadCache.keys().next().value
+    if (oldestKey !== undefined) {
+      transcriptHeadCache.delete(oldestKey)
+    }
+  }
+  transcriptHeadCache.set(transcriptPath, { mtimeMs, size, info })
+}
+
+export async function readTranscriptHeadInfo(
+  brainRoot: string,
+  conversationId: string
+): Promise<TranscriptHeadInfo> {
+  const empty: TranscriptHeadInfo = { model: '', taskBrief: '' }
+  const transcriptPath = resolveMemberTranscriptPath(brainRoot, conversationId)
+  if (!transcriptPath) {
+    return empty
+  }
+
+  const meta = await statFileMeta(transcriptPath)
+  if (!meta || meta.size <= 0) {
+    return empty
+  }
+
+  const cached = readTranscriptHeadCache(transcriptPath, meta.mtimeMs, meta.size)
+  if (cached) {
+    return cached
+  }
+
+  let fileHandle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fileHandle = await open(transcriptPath, 'r')
+    const lengthToRead = Math.min(meta.size, TRANSCRIPT_HEAD_MAX_BYTES)
+    const buffer = Buffer.allocUnsafe(lengthToRead)
+    let totalBytesRead = 0
+    while (totalBytesRead < lengthToRead) {
+      const { bytesRead } = await fileHandle.read(
+        buffer,
+        totalBytesRead,
+        lengthToRead - totalBytesRead,
+        totalBytesRead
+      )
+      if (bytesRead <= 0) {
+        break
+      }
+      totalBytesRead += bytesRead
+    }
+    const chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
+    const info = parseTranscriptHeadChunk(chunk)
+    writeTranscriptHeadCache(transcriptPath, meta.mtimeMs, meta.size, info)
+    return info
+  } catch {
+    return empty
+  } finally {
+    if (fileHandle) {
+      try {
+        await fileHandle.close()
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function writeDbCache(dbPath: string, entry: DbCacheEntry): void {
+  if (dbCache.has(dbPath)) {
+    dbCache.delete(dbPath)
+  } else if (dbCache.size >= DB_CACHE_MAX_SIZE) {
+    const oldestKey = dbCache.keys().next().value
+    if (oldestKey !== undefined) {
+      dbCache.delete(oldestKey)
+    }
+  }
+  dbCache.set(dbPath, entry)
+}
+
+async function queryConversationSummariesDb(
+  dbPath: string,
+  nowMs: number
+): Promise<{
+  childRows: ConversationSummaryRow[]
+  parentRowsById: Map<string, ConversationSummaryRow>
+} | null> {
+  const [dbStat, walStat] = await Promise.all([
+    statFileMeta(dbPath),
+    statFileMeta(`${dbPath}-wal`)
+  ])
+  if (!dbStat) {
+    dbCache.delete(dbPath)
+    return null
+  }
+
+  const signature = `${formatFileMetaSig(dbStat)}|${formatFileMetaSig(walStat)}`
+  const cached = dbCache.get(dbPath)
+  const cacheStillFresh =
+    cached !== undefined &&
+    cached.signature === signature &&
+    (!cached.hasActiveRows ||
+      (nowMs >= cached.cachedAtMs && nowMs - cached.cachedAtMs <= DB_CACHE_ACTIVE_TTL_MS))
+  if (cacheStillFresh) {
+    return {
+      childRows: cached.childRows,
+      parentRowsById: cached.parentRowsById
+    }
+  }
+
+  const DatabaseSync = await loadDatabaseSync()
+  if (!DatabaseSync) {
+    return null
+  }
+
+  let db: SqliteDatabase | null = null
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+
+    // Inspect schema columns dynamically so older conversation_summaries.db schemas
+    // without spawner_conversation_id or has_waiting_steps degrade cleanly.
+    const colRows = db.prepare('PRAGMA table_info(conversation_summaries)').all()
+    const colSet = new Set<string>()
+    for (const row of colRows) {
+      if (isRecord(row) && typeof row.name === 'string') {
+        colSet.add(row.name.toLowerCase())
+      }
+    }
+    if (!colSet.has('conversation_id')) {
+      return cached ? { childRows: cached.childRows, parentRowsById: cached.parentRowsById } : null
+    }
+    const hasSpawner = colSet.has('spawner_conversation_id')
+    const hasParent = colSet.has('parent_conversation_id')
+    if (!hasSpawner && !hasParent) {
+      return { childRows: [], parentRowsById: new Map() }
+    }
+
+    const colExpr = (name: string, fallbackSql: string): string =>
+      colSet.has(name) ? name : `${fallbackSql} AS ${name}`
+
+    const selectCols = [
+      'conversation_id',
+      colExpr('title', "''"),
+      colExpr('preview', "''"),
+      colExpr('last_modified_time', "''"),
+      colExpr('workspace_uris', "''"),
+      colExpr('status', "''"),
+      colExpr('agent_name', "''"),
+      colExpr('parent_conversation_id', "''"),
+      colExpr('spawner_conversation_id', "''"),
+      colExpr('not_fully_idle', '0'),
+      colExpr('killed', '0'),
+      colExpr('has_waiting_steps', '0')
+    ].join(',\n          ')
+
+    const whereClause =
+      hasSpawner && hasParent
+        ? "(COALESCE(spawner_conversation_id, '') != '' OR COALESCE(parent_conversation_id, '') != '')"
+        : hasSpawner
+          ? "COALESCE(spawner_conversation_id, '') != ''"
+          : "COALESCE(parent_conversation_id, '') != ''"
+
+    const rawChildRows = db
+      .prepare(
+        `SELECT
+          ${selectCols}
+        FROM conversation_summaries
+        WHERE ${whereClause}
+        ORDER BY last_modified_time DESC
+        LIMIT ${MAX_SUBAGENT_ROWS}`
+      )
+      .all()
+
+    const childRows: ConversationSummaryRow[] = []
+    const parentIdSet = new Set<string>()
+    let hasActiveRows = false
+
+    for (const raw of rawChildRows) {
+      const parsed = parseSummaryRow(raw)
+      if (!parsed) {
+        continue
+      }
+      const parentId = parsed.spawnerConversationId || parsed.parentConversationId
+      if (!parentId || parentId === parsed.conversationId) {
+        continue
+      }
+      childRows.push(parsed)
+      parentIdSet.add(parentId)
+      const mapped = mapSubagentPhase(parsed)
+      if (!mapped.killed && (mapped.phase === 'working' || mapped.phase === 'waiting')) {
+        hasActiveRows = true
+      }
+    }
+
+    const parentRowsById = new Map<string, ConversationSummaryRow>()
+    const parentIds = Array.from(parentIdSet)
+    if (parentIds.length > 0) {
+      const placeholders = parentIds.map(() => '?').join(', ')
+      const rawParentRows = db
+        .prepare(
+          `SELECT
+            ${selectCols}
+          FROM conversation_summaries
+          WHERE conversation_id IN (${placeholders})`
+        )
+        .all(...parentIds)
+
+      for (const raw of rawParentRows) {
+        const parsed = parseSummaryRow(raw)
+        if (parsed) {
+          parentRowsById.set(parsed.conversationId, parsed)
+        }
+      }
+    }
+
+    writeDbCache(dbPath, {
+      signature,
+      cachedAtMs: nowMs,
+      hasActiveRows,
+      childRows,
+      parentRowsById
+    })
+
+    return { childRows, parentRowsById }
+  } catch {
+    // Preserve previous cached snapshot on transient SQLITE_BUSY / lock errors
+    // so parallel runs do not flicker or disappear mid-session.
+    if (cached) {
+      return { childRows: cached.childRows, parentRowsById: cached.parentRowsById }
+    }
+    return null
+  } finally {
+    if (db) {
+      try {
+        db.close()
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function isCleanShortTitle(rawTitle: string): boolean {
+  const trimmed = rawTitle.trim()
+  if (trimmed.length < 2 || trimmed.length > MAX_CLEAN_TITLE_NAME_CHARS) {
+    return false
+  }
+  if (/[\r\n<>{}\[\]]/.test(trimmed)) {
+    return false
+  }
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(trimmed)) {
+    return false
+  }
+  return true
+}
+
+function sanitizeAgentBaseName(agentName: string): string {
+  const cleaned = agentName.trim().replace(/\s+/g, '-')
+  if (cleaned.length === 0 || cleaned.toLowerCase() === 'coordinator') {
+    return 'subagent'
+  }
+  return cleaned
+}
+
+function assignUniqueChildNames(
+  rows: readonly ConversationSummaryRow[],
+  existingNames: ReadonlySet<string>
+): Map<string, string> {
+  // Anchor duplicate names with a short conversationId suffix (e.g. coder-a1b2)
+  // so adding a new subagent with a smaller UUID never shifts existing names or
+  // breaks transcript caches / expanded drawers in the panel.
+  const ordered = [...rows].sort((a, b) => a.conversationId.localeCompare(b.conversationId))
+
+  const baseCandidates = ordered.map((row) => ({
+    conversationId: row.conversationId,
+    base: sanitizeAgentBaseName(row.agentName),
+    cleanTitle: isCleanShortTitle(row.title) ? row.title.trim() : null
+  }))
+
+  const baseCounts = new Map<string, number>()
+  for (const item of baseCandidates) {
+    const key = item.cleanTitle ?? item.base
+    baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1)
+  }
+
+  const usedNames = new Set<string>(existingNames)
+  const assigned = new Map<string, string>()
+
+  for (const item of baseCandidates) {
+    const preferred = item.cleanTitle ?? item.base
+    const count = baseCounts.get(preferred) ?? 1
+    let chosen: string
+
+    if (count === 1 && !usedNames.has(preferred)) {
+      chosen = preferred
+    } else {
+      const shortId = item.conversationId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toLowerCase() || '0000'
+      let candidate = `${item.base}-${shortId}`
+      let suffixLen = 4
+      while (usedNames.has(candidate) && suffixLen < 8) {
+        suffixLen += 2
+        const longerId = item.conversationId.replace(/[^a-zA-Z0-9]/g, '').slice(0, suffixLen).toLowerCase()
+        candidate = `${item.base}-${longerId}`
+      }
+      let bump = 2
+      while (usedNames.has(candidate)) {
+        candidate = `${item.base}-${shortId}-${bump}`
+        bump += 1
+      }
+      chosen = candidate
+    }
+
+    usedNames.add(chosen)
+    assigned.set(item.conversationId, chosen)
+  }
+
+  return assigned
+}
+
+function pickParallelRunTitle(
+  parentId: string,
+  parentRow: ConversationSummaryRow | undefined
+): string {
+  if (parentRow) {
+    const titleTrimmed = parentRow.title.trim()
+    if (titleTrimmed.length > 0) {
+      return truncateBrief(titleTrimmed, 120)
+    }
+    const previewBrief = extractTaskBrief(parentRow.preview)
+    if (previewBrief.length > 0) {
+      return truncateBrief(previewBrief, 100)
+    }
+  }
+  return `Parallel Run ${parentId.slice(0, 8)}`
+}
+
+function isChildLiveActive(
+  childRow: ConversationSummaryRow,
+  mapped: { phase: MemberPhase; killed: boolean },
+  correlation: SessionCorrelation,
+  nowMs: number,
+  activeStaleMs: number
+): boolean {
+  if (mapped.killed) {
+    return false
+  }
+  if (mapped.phase !== 'working' && mapped.phase !== 'waiting') {
+    return false
+  }
+  if (correlation.liveRunningSessionIds.has(childRow.conversationId)) {
+    return true
+  }
+  return childRow.lastModifiedMs > 0 && nowMs - childRow.lastModifiedMs <= activeStaleMs
+}
+
+export async function discoverParallelRuns(params: {
+  roots: readonly BrainRootConfig[]
+  bySwarmId: Map<string, DiscoveredSwarmRecord>
+  workspace: FocusedWorkspaceInfo
+  correlation: SessionCorrelation
+  nowMs: number
+  activeStaleMs: number
+  platform: NodeJS.Platform
+  sourcePriority: Readonly<Record<SwarmSourceKind, number>>
+}): Promise<void> {
+  const {
+    roots,
+    bySwarmId,
+    workspace,
+    correlation,
+    nowMs,
+    activeStaleMs,
+    platform,
+    sourcePriority
+  } = params
+
+  const seenDbPaths = new Set<string>()
+
+  for (const root of roots) {
+    const resolvedBrainPath = path.resolve(root.path)
+    if (path.basename(resolvedBrainPath).toLowerCase() !== 'brain') {
+      continue
+    }
+    const dbPath = path.join(path.dirname(resolvedBrainPath), 'conversation_summaries.db')
+    const dbKey = platform === 'win32' || platform === 'darwin' ? dbPath.toLowerCase() : dbPath
+    if (seenDbPaths.has(dbKey)) {
+      continue
+    }
+    seenDbPaths.add(dbKey)
+
+    const queryResult = await queryConversationSummariesDb(dbPath, nowMs)
+    if (!queryResult || queryResult.childRows.length === 0) {
+      continue
+    }
+
+    // Group child rows by parentId.
+    const groupsByParent = new Map<string, ConversationSummaryRow[]>()
+    for (const child of queryResult.childRows) {
+      const parentId = child.spawnerConversationId || child.parentConversationId
+      if (!parentId) {
+        continue
+      }
+      const list = groupsByParent.get(parentId)
+      if (list) {
+        list.push(child)
+      } else {
+        groupsByParent.set(parentId, [child])
+      }
+    }
+
+    for (const [parentId, childRows] of groupsByParent.entries()) {
+      if (childRows.length === 0) {
+        continue
+      }
+
+      const parentRow = queryResult.parentRowsById.get(parentId)
+      const parentWorkspacePath = parentRow
+        ? extractPrimaryWorkspacePath(parentRow.workspaceUris)
+        : null
+      const existing = bySwarmId.get(parentId)
+
+      if (existing && existing.detail.runKind !== 'parallel') {
+        // Hybrid mode: enrich an existing /swarm with extra invoke_subagent children
+        // whose conversation_id is not already present in existing.detail.members.
+        const existingConvIds = new Set<string>([existing.detail.swarmId])
+        const existingNames = new Set<string>()
+        const existingNamesLower = new Set<string>()
+        for (const m of existing.detail.members) {
+          existingNames.add(m.name)
+          existingNamesLower.add(m.name.toLowerCase())
+          if (m.conversationId) {
+            existingConvIds.add(m.conversationId)
+          }
+        }
+
+        const extraChildRows = childRows.filter((c) => {
+          if (existingConvIds.has(c.conversationId)) return false
+          // Avoid resurrecting a previously killed/restarted swarm worker as a ghost duplicate
+          // when members.json already has a live/current entry with that exact agentName.
+          const agentLower = c.agentName.trim().toLowerCase()
+          if (agentLower && existingNamesLower.has(agentLower)) {
+            return false
+          }
+          return true
+        })
+        if (extraChildRows.length === 0) {
+          continue
+        }
+
+        const assignedNames = assignUniqueChildNames(extraChildRows, existingNames)
+        const headInfos = await Promise.all(
+          extraChildRows.map((c) => readTranscriptHeadInfo(root.path, c.conversationId))
+        )
+
+        const addedMembers: SwarmMember[] = []
+        let maxAddedUpdatedAtMs = 0
+        let hasLiveAddedSubagent = false
+        let addedHasOpenSession = false
+        let addedMatchesWorkspace = false
+        let maxAddedEventAtMs = 0
+
+        for (let i = 0; i < extraChildRows.length; i += 1) {
+          const child = extraChildRows[i]
+          const head = headInfos[i]
+          const mapped = mapSubagentPhase(child)
+          const childWorkspacePath =
+            extractPrimaryWorkspacePath(child.workspaceUris) ?? parentWorkspacePath
+          const taskBrief =
+            head.taskBrief || extractTaskBrief(child.preview, child.title)
+          const role =
+            child.agentName && child.agentName.toLowerCase() !== 'coordinator'
+              ? child.agentName
+              : 'subagent'
+
+          const member: SwarmMember = {
+            name: assignedNames.get(child.conversationId) ?? `subagent-${i + 1}`,
+            conversationId: child.conversationId,
+            role,
+            phase: mapped.phase,
+            wakeMode: 'subagent',
+            model: head.model,
+            workspaceMode: 'inherit',
+            workspacePath: childWorkspacePath,
+            waitSince: 0,
+            lastReadSeq: 0,
+            killed: mapped.killed,
+            ...(taskBrief ? { taskBrief } : {})
+          }
+          addedMembers.push(member)
+
+          if (child.lastModifiedMs > maxAddedUpdatedAtMs) {
+            maxAddedUpdatedAtMs = child.lastModifiedMs
+          }
+          if (isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)) {
+            hasLiveAddedSubagent = true
+          }
+          if (correlation.focusedSessionIds.has(child.conversationId)) {
+            addedMatchesWorkspace = true
+            if (
+              correlation.liveRunningSessionIds.has(child.conversationId) ||
+              Boolean(correlation.openAgentSessionIds?.has(child.conversationId))
+            ) {
+              addedHasOpenSession = true
+            }
+          }
+          if (
+            !addedMatchesWorkspace &&
+            workspace.canonicalPath &&
+            doesPathMatchWorkspace(childWorkspacePath, workspace.canonicalPath, platform)
+          ) {
+            addedMatchesWorkspace = true
+          }
+          const evtMs = correlation.lastEventAtBySession.get(child.conversationId) ?? 0
+          if (evtMs > maxAddedEventAtMs) {
+            maxAddedEventAtMs = evtMs
+          }
+        }
+
+        const mergedMembers: SwarmMember[] = [...existing.detail.members, ...addedMembers]
+        const workers = mergedMembers.filter((m) => m.role !== 'coordinator')
+        const totalWorkerCount = workers.length
+        const activeWorkerCount = workers.filter(
+          (m) => !m.killed && (m.phase === 'working' || m.phase === 'waiting' || m.phase === 'running')
+        ).length
+        const updatedAtMs = Math.max(existing.detail.updatedAtMs, maxAddedUpdatedAtMs)
+        const isActive = existing.detail.isActive || hasLiveAddedSubagent
+        const hasOpenSession =
+          existing.hasOpenSession || hasLiveAddedSubagent || addedHasOpenSession
+        const matchesWorkspace = existing.detail.matchesWorkspace || addedMatchesWorkspace
+        const lastEventAtMs = Math.max(existing.lastEventAtMs, maxAddedEventAtMs)
+
+        let updatedPlan: SwarmPlan | null = existing.detail.plan
+        if (existing.detail.plan) {
+          const nextTasks = { ...existing.detail.plan.tasks }
+          for (const m of addedMembers) {
+            if (m.taskBrief && !nextTasks[m.name]) {
+              nextTasks[m.name] = m.taskBrief
+            }
+          }
+          updatedPlan = {
+            ...existing.detail.plan,
+            tasks: nextTasks
+          }
+        }
+
+        const nextSummary: SwarmSummaryItem = {
+          ...existing.summary,
+          runKind: 'swarm',
+          updatedAtMs,
+          isActive,
+          matchesWorkspace,
+          activeWorkerCount,
+          totalWorkerCount
+        }
+        const nextDetail: SwarmDetail = {
+          ...existing.detail,
+          runKind: 'swarm',
+          updatedAtMs,
+          isActive,
+          matchesWorkspace,
+          plan: updatedPlan,
+          members: mergedMembers
+        }
+
+        bySwarmId.set(parentId, {
+          ...existing,
+          lastEventAtMs,
+          hasOpenSession,
+          detail: nextDetail,
+          summary: nextSummary
+        })
+        continue
+      }
+
+      // Pure parallel mode: build a DiscoveredSwarmRecord with runKind: 'parallel'.
+      const title = pickParallelRunTitle(parentId, parentRow)
+      const assignedNames = assignUniqueChildNames(childRows, new Set<string>(['orchestrator']))
+
+      const [parentHead, ...childHeads] = await Promise.all([
+        readTranscriptHeadInfo(root.path, parentId),
+        ...childRows.map((c) => readTranscriptHeadInfo(root.path, c.conversationId))
+      ])
+
+      const childMembers: SwarmMember[] = []
+      let maxUpdatedAtMs = parentRow?.lastModifiedMs ?? 0
+      let minCreatedAtMs = parentRow && parentRow.lastModifiedMs > 0 ? parentRow.lastModifiedMs : 0
+      let anyChildLiveActive = false
+      let firstChildWorkspacePath: string | null = null
+
+      for (let i = 0; i < childRows.length; i += 1) {
+        const child = childRows[i]
+        const head = childHeads[i]
+        const mapped = mapSubagentPhase(child)
+        const childWorkspacePath =
+          extractPrimaryWorkspacePath(child.workspaceUris) ?? parentWorkspacePath
+        if (!firstChildWorkspacePath && childWorkspacePath) {
+          firstChildWorkspacePath = childWorkspacePath
+        }
+        const taskBrief =
+          head.taskBrief || extractTaskBrief(child.preview, child.title)
+        const role =
+          child.agentName && child.agentName.toLowerCase() !== 'coordinator'
+            ? child.agentName
+            : 'subagent'
+
+        childMembers.push({
+          name: assignedNames.get(child.conversationId) ?? `subagent-${i + 1}`,
+          conversationId: child.conversationId,
+          role,
+          phase: mapped.phase,
+          wakeMode: 'subagent',
+          model: head.model,
+          workspaceMode: 'inherit',
+          workspacePath: childWorkspacePath,
+          waitSince: 0,
+          lastReadSeq: 0,
+          killed: mapped.killed,
+          ...(taskBrief ? { taskBrief } : {})
+        })
+
+        if (child.lastModifiedMs > maxUpdatedAtMs) {
+          maxUpdatedAtMs = child.lastModifiedMs
+        }
+        if (
+          child.lastModifiedMs > 0 &&
+          (minCreatedAtMs === 0 || child.lastModifiedMs < minCreatedAtMs)
+        ) {
+          minCreatedAtMs = child.lastModifiedMs
+        }
+        if (isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)) {
+          anyChildLiveActive = true
+        }
+      }
+
+      // Sort workers alphabetically by stable name to keep UI order deterministic.
+      childMembers.sort((a, b) => a.name.localeCompare(b.name))
+
+      const parentMapped = parentRow
+        ? mapSubagentPhase(parentRow)
+        : { phase: (anyChildLiveActive ? 'working' : 'stopped') as MemberPhase, killed: false }
+
+      const orchestratorMember: SwarmMember = {
+        name: 'orchestrator',
+        conversationId: parentId,
+        role: 'coordinator',
+        phase: parentMapped.phase,
+        wakeMode: 'orchestrator',
+        model: parentHead.model,
+        workspaceMode: 'inherit',
+        workspacePath: parentWorkspacePath ?? firstChildWorkspacePath,
+        waitSince: 0,
+        lastReadSeq: 0,
+        killed: parentMapped.killed
+      }
+
+      const members: SwarmMember[] = [orchestratorMember, ...childMembers]
+      const totalWorkerCount = childMembers.length
+      const runningCount = childMembers.filter(
+        (m) => !m.killed && (m.phase === 'working' || m.phase === 'waiting')
+      ).length
+      const doneCount = childMembers.filter(
+        (m) => m.killed || m.phase === 'killed' || m.phase === 'stopped'
+      ).length
+      const activeWorkerCount = runningCount
+
+      const candidateIds = [parentId, ...childMembers.map((m) => m.conversationId)]
+      let matchedBySession = false
+      let hasOpenSession = false
+      let lastEventAtMs = 0
+      for (const id of candidateIds) {
+        if (correlation.focusedSessionIds.has(id)) {
+          matchedBySession = true
+          if (
+            correlation.liveRunningSessionIds.has(id) ||
+            Boolean(correlation.openAgentSessionIds?.has(id))
+          ) {
+            hasOpenSession = true
+          }
+        }
+        const evtMs = correlation.lastEventAtBySession.get(id) ?? 0
+        if (evtMs > lastEventAtMs) {
+          lastEventAtMs = evtMs
+        }
+      }
+
+      let matchedByPath = false
+      if (!matchedBySession && workspace.canonicalPath) {
+        for (const member of members) {
+          if (doesPathMatchWorkspace(member.workspacePath, workspace.canonicalPath, platform)) {
+            matchedByPath = true
+            break
+          }
+        }
+      }
+
+      const matchesWorkspace = matchedBySession || matchedByPath
+      const isActive = anyChildLiveActive
+      const createdAt = minCreatedAtMs > 0 ? new Date(minCreatedAtMs).toISOString() : null
+
+      const plan: SwarmPlan = {
+        goalTitle: title,
+        goalLine: `${runningCount} running · ${doneCount}/${totalWorkerCount} done`,
+        tasks: Object.fromEntries(childMembers.map((m) => [m.name, m.taskBrief || ''])),
+        threads: []
+      }
+
+      const summary: SwarmSummaryItem = {
+        swarmId: parentId,
+        title,
+        runKind: 'parallel',
+        source: root.source,
+        brainRoot: root.path,
+        createdAt,
+        updatedAtMs: maxUpdatedAtMs,
+        isActive,
+        matchesWorkspace,
+        activeWorkerCount,
+        totalWorkerCount,
+        messageCount: 0
+      }
+
+      const detail: SwarmDetail = {
+        swarmId: parentId,
+        title,
+        runKind: 'parallel',
+        source: root.source,
+        brainRoot: root.path,
+        createdAt,
+        updatedAtMs: maxUpdatedAtMs,
+        isActive,
+        matchesWorkspace,
+        plan,
+        members,
+        messages: [],
+        totalMessageCount: 0,
+        messagesTruncated: false,
+        narrator: null,
+        screenshots: []
+      }
+
+      const record: DiscoveredSwarmRecord = {
+        swarmDir: path.join(root.path, parentId),
+        swarmMetaDir: path.join(root.path, parentId, '.system_generated', 'swarm'),
+        viewDir: path.join(root.path, parentId, '.system_generated', 'swarm_view'),
+        lastEventAtMs,
+        hasOpenSession,
+        detail,
+        summary
+      }
+
+      if (!existing) {
+        bySwarmId.set(parentId, record)
+      } else {
+        const preferNew =
+          record.detail.updatedAtMs > existing.detail.updatedAtMs ||
+          (record.detail.updatedAtMs === existing.detail.updatedAtMs &&
+            sourcePriority[record.detail.source] < sourcePriority[existing.detail.source])
+        if (preferNew) {
+          bySwarmId.set(parentId, record)
+        }
+      }
+    }
+  }
+}
