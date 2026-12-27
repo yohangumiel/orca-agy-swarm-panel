@@ -16,6 +16,7 @@ import {
   formatDuration,
   formatPhaseStatusLabel,
   getPlanTaskSafe,
+  isOrchestratorOrCoordinator,
   isSafeImageDataUrl,
   parseCreatedAtMs,
   partitionSwarmMembers,
@@ -35,6 +36,115 @@ export interface DetailsController {
   renderDetails(): void
   updateScreenshotThumbInPlace(targetPath?: string): void
   dispose(): void
+}
+
+const WAIT_ALERT_THRESHOLD_MS = 180_000
+const MAX_TOUCHED_FILES_DISPLAY = 5
+
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return ''
+  const rounded = Math.round(tokens)
+  if (rounded < 1000) return `${rounded} tok`
+  if (rounded < 99_950) {
+    const k = (rounded / 1000).toFixed(1).replace(/\.0$/, '')
+    return `${k}k tok`
+  }
+  if (rounded < 999_500) {
+    return `${Math.round(rounded / 1000)}k tok`
+  }
+  const m = (rounded / 1_000_000).toFixed(1).replace(/\.0$/, '')
+  return `${m}M tok`
+}
+
+export function formatUsageLabel(stepCount?: number, totalTokens?: number): string {
+  const steps =
+    typeof stepCount === 'number' && Number.isFinite(stepCount) && stepCount > 0
+      ? Math.floor(stepCount)
+      : 0
+  const tokensText =
+    typeof totalTokens === 'number' && Number.isFinite(totalTokens) && totalTokens > 0
+      ? formatCompactTokens(totalTokens)
+      : ''
+  const parts: string[] = []
+  if (steps > 0) parts.push(`${steps} ${steps === 1 ? 'step' : 'steps'}`)
+  if (tokensText) parts.push(tokensText)
+  return parts.join(' · ')
+}
+
+export function getWaitingAlertMinutes(
+  swarm: SwarmDetail,
+  member: SwarmMember,
+  referenceNowMs: number
+): number {
+  if (
+    !swarm.isActive ||
+    member.killed ||
+    member.phase !== 'waiting' ||
+    isOrchestratorOrCoordinator(member)
+  ) {
+    return 0
+  }
+  const updatedAtMs =
+    typeof member.updatedAtMs === 'number' && Number.isFinite(member.updatedAtMs)
+      ? member.updatedAtMs
+      : 0
+  if (updatedAtMs <= 0) return 0
+  const waitMs = referenceNowMs - updatedAtMs
+  if (waitMs < WAIT_ALERT_THRESHOLD_MS) return 0
+  return Math.floor(waitMs / 60_000)
+}
+
+export function renderTouchedFilesRowHtml(
+  touchedFiles: readonly string[] | undefined,
+  maxCount = MAX_TOUCHED_FILES_DISPLAY
+): string {
+  if (!Array.isArray(touchedFiles) || touchedFiles.length === 0) return ''
+  const seen = new Set<string>()
+  const files: string[] = []
+  for (const raw of touchedFiles) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    files.push(trimmed)
+    if (files.length >= maxCount) break
+  }
+  if (files.length === 0) return ''
+  const chips = files
+    .map((file) => `<span class="detail-file-chip" title="${escapeHtml(file)}">${escapeHtml(file)}</span>`)
+    .join('')
+  return `
+    <div class="detail-field-row detail-files-row">
+      <span class="detail-field-tag is-files">FILES</span>
+      <span class="detail-files-chips">${chips}</span>
+    </div>
+  `
+}
+
+export function renderMemberAlertsHtml(
+  swarm: SwarmDetail,
+  member: SwarmMember,
+  referenceNowMs: number,
+  includeWaitAlert = true
+): string {
+  const badges: string[] = []
+  if (member.hasRecentError) {
+    const summary = member.lastErrorSummary?.trim() || 'Recent command failed'
+    badges.push(
+      `<span class="detail-alert-badge is-error" title="${escapeHtml(summary)}">⚠ ${escapeHtml(summary)}</span>`
+    )
+  }
+  if (includeWaitAlert) {
+    const waitMins = getWaitingAlertMinutes(swarm, member, referenceNowMs)
+    if (waitMins >= 3) {
+      badges.push(
+        `<span class="detail-alert-badge is-wait" title="Waiting for ${waitMins} minutes">⏱ Waiting ${waitMins}m</span>`
+      )
+    }
+  }
+  if (badges.length === 0) return ''
+  return `<div class="detail-alert-row" data-toggle-member-area="${escapeHtml(member.name)}">${badges.join('')}</div>`
 }
 
 function buildModelMixLabel(members: readonly SwarmMember[]): string {
@@ -200,6 +310,7 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
   const renderParallelAgentCard = (
     swarm: SwarmDetail,
     member: SwarmMember,
+    referenceNowMs: number,
     isOrchestrator = false
   ): string => {
     const phase = classifyMemberPhase(member)
@@ -208,6 +319,7 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     const isExpanded = state.expandedMember === member.name
     const statusLabel = isOrchestrator ? 'Orchestrator' : formatPhaseStatusLabel(phase)
     const modelLabel = formatModelLabel(member.model || '')
+    const usageLabel = formatUsageLabel(member.stepCount, member.totalTokens)
     const brief = member.taskBrief?.trim() || getPlanTaskSafe(swarm.plan, member.name)
     const activity =
       (isActivePhase || (isOrchestrator && swarm.isActive)) && member.currentActivity?.trim()
@@ -215,6 +327,8 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         : ''
     const delivery = isDone && member.deliverySummary?.trim() ? member.deliverySummary.trim() : ''
     const skillsHtml = renderMemberSkillsHtml(member.activeSkills, 3)
+    const alertsHtml = renderMemberAlertsHtml(swarm, member, referenceNowMs, true)
+    const filesRowHtml = renderTouchedFilesRowHtml(member.touchedFiles)
 
     const fields: string[] = []
     if (brief) {
@@ -241,6 +355,9 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         </div>
       `)
     }
+    if (filesRowHtml) {
+      fields.push(filesRowHtml)
+    }
 
     const drawerHtml = isExpanded
       ? renderTranscriptDrawerHtml(state, swarm.swarmId, member.name, false)
@@ -263,14 +380,16 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
               <span class="detail-card-chevron" aria-hidden="true">${isExpanded ? '▾' : '▸'}</span>
             </span>
             ${
-              modelLabel || skillsHtml
+              modelLabel || usageLabel
                 ? `<span class="detail-card-sub-row">
                     ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+                    ${usageLabel ? `<span class="detail-usage-pill" title="Recorded steps and tokens">${escapeHtml(usageLabel)}</span>` : ''}
                   </span>`
                 : ''
             }
           </span>
         </button>
+        ${alertsHtml}
         ${skillsHtml ? `<div class="detail-card-skills">${skillsHtml}</div>` : ''}
         ${
           fields.length > 0
@@ -286,6 +405,7 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     swarm: SwarmDetail,
     member: SwarmMember,
     latestExchangeByAgent: ReadonlyMap<string, BoardMessage>,
+    referenceNowMs: number,
     isCoordinator: boolean
   ): string => {
     const phase = classifyMemberPhase(member)
@@ -303,6 +423,7 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         : 'is-done'
       : `is-${phase}`
     const modelLabel = formatModelLabel(member.model || '')
+    const usageLabel = formatUsageLabel(member.stepCount, member.totalTokens)
     const task =
       getPlanTaskSafe(swarm.plan, member.name) ||
       member.taskBrief?.trim() ||
@@ -313,6 +434,8 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         : ''
     const lastExchange = latestExchangeByAgent.get(member.name.toLowerCase()) ?? null
     const skillsHtml = renderMemberSkillsHtml(member.activeSkills, 3)
+    const alertsHtml = renderMemberAlertsHtml(swarm, member, referenceNowMs, true)
+    const filesRowHtml = renderTouchedFilesRowHtml(member.touchedFiles)
 
     const fields: string[] = []
     if (task) {
@@ -348,6 +471,9 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         </div>
       `)
     }
+    if (filesRowHtml) {
+      fields.push(filesRowHtml)
+    }
 
     const drawerHtml = isExpanded
       ? renderTranscriptDrawerHtml(state, swarm.swarmId, member.name, true)
@@ -370,12 +496,16 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
               <span class="detail-card-chevron" aria-hidden="true">${isExpanded ? '▾' : '▸'}</span>
             </span>
             ${
-              modelLabel
-                ? `<span class="detail-card-sub-row"><span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span></span>`
+              modelLabel || usageLabel
+                ? `<span class="detail-card-sub-row">
+                    ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+                    ${usageLabel ? `<span class="detail-usage-pill" title="Recorded steps and tokens">${escapeHtml(usageLabel)}</span>` : ''}
+                  </span>`
                 : ''
             }
           </span>
         </button>
+        ${alertsHtml}
         ${skillsHtml ? `<div class="detail-card-skills">${skillsHtml}</div>` : ''}
         ${
           fields.length > 0
@@ -387,13 +517,53 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     `
   }
 
+  let waitTickTimer: ReturnType<typeof setInterval> | null = null
+
+  const stopWaitTickTimer = (): void => {
+    if (waitTickTimer !== null) {
+      clearInterval(waitTickTimer)
+      waitTickTimer = null
+    }
+  }
+
+  const syncWaitTickTimer = (swarm: SwarmDetail | null): void => {
+    const hasWaitingWorker =
+      Boolean(swarm?.isActive) &&
+      state.activeTab === 'details' &&
+      !document.hidden &&
+      (swarm?.members ?? []).some(
+        (m) =>
+          !m.killed &&
+          m.phase === 'waiting' &&
+          !isOrchestratorOrCoordinator(m) &&
+          typeof m.updatedAtMs === 'number' &&
+          m.updatedAtMs > 0
+      )
+    if (!hasWaitingWorker) {
+      stopWaitTickTimer()
+      return
+    }
+    if (waitTickTimer === null) {
+      waitTickTimer = setInterval(() => {
+        const current = state.snapshot?.activeSwarm ?? null
+        if (!current?.isActive || state.activeTab !== 'details' || document.hidden) {
+          stopWaitTickTimer()
+          return
+        }
+        renderDetails()
+      }, 20_000)
+    }
+  }
+
   const renderDetails = (): void => {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) {
+      stopWaitTickTimer()
       dom.detailsList.innerHTML = ''
       state.lastDetailsSignature = ''
       return
     }
+    syncWaitTickTimer(swarm)
 
     if (
       dom.detailsSearchInput.value !== state.detailsSearchQuery &&
@@ -425,9 +595,10 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     const screenshots = !isParallel ? swarm.screenshots ?? [] : []
 
     const createdMs = parseCreatedAtMs(swarm.createdAt)
-    const endMs = swarm.isActive
-      ? Math.max(swarm.updatedAtMs, state.snapshot?.generatedAt ?? swarm.updatedAtMs)
-      : swarm.updatedAtMs
+    const referenceNowMs = swarm.isActive
+      ? Math.max(swarm.updatedAtMs, state.snapshot?.generatedAt ?? 0, Date.now())
+      : Math.max(swarm.updatedAtMs, state.snapshot?.generatedAt ?? swarm.updatedAtMs)
+    const endMs = swarm.isActive ? referenceNowMs : swarm.updatedAtMs
     const durationLabel =
       createdMs !== null && endMs >= createdMs ? formatDuration(endMs - createdMs) : ''
 
@@ -459,6 +630,8 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
       const activity = (m.currentActivity ?? '').toLowerCase()
       const delivery = (m.deliverySummary ?? '').toLowerCase()
       const skills = (m.activeSkills ?? []).join(' ').toLowerCase()
+      const touchedFiles = (m.touchedFiles ?? []).join(' ').toLowerCase()
+      const errorSummary = (m.lastErrorSummary ?? '').toLowerCase()
       const lastEx = latestExchangeByAgent.get(m.name.toLowerCase())
       const discussionText = lastEx
         ? `#${lastEx.seq} ${lastEx.agent} ${lastEx.mentions.join(' ')} ${lastEx.text}`.toLowerCase()
@@ -473,6 +646,8 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
         activity.includes(query) ||
         delivery.includes(query) ||
         skills.includes(query) ||
+        touchedFiles.includes(query) ||
+        errorSummary.includes(query) ||
         discussionText.includes(query)
       )
     }
@@ -513,10 +688,10 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
       earlierParallelSubagents.length,
       sortedMsgs.length > 0 ? sortedMsgs[sortedMsgs.length - 1].seq : 0,
       modelMixMembers
-        .map(
-          (m) =>
-            `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.currentActivity ?? ''}:${m.deliverySummary ?? ''}:${(m.activeSkills ?? []).join(',')}`
-        )
+        .map((m) => {
+          const waitBucket = getWaitingAlertMinutes(swarm, m, referenceNowMs)
+          return `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.currentActivity ?? ''}:${m.deliverySummary ?? ''}:${(m.activeSkills ?? []).join(',')}:${(m.touchedFiles ?? []).join(',')}:${m.stepCount ?? 0}:${m.totalTokens ?? 0}:${m.hasRecentError ? 1 : 0}:${m.lastErrorSummary ?? ''}:${waitBucket}`
+        })
         .join(';')
     ].join('|')
 
@@ -537,6 +712,26 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     // 1. Telemetry / Overview Stats strip
     const liveCountsLabel = buildLiveCountsLabel(scopeMembersForStats)
     const modelMixLabel = buildModelMixLabel(modelMixMembers)
+    let totalSteps = 0
+    let totalTokens = 0
+    let errorAlertCount = 0
+    let waitAlertCount = 0
+    for (const m of modelMixMembers) {
+      if (typeof m.stepCount === 'number' && Number.isFinite(m.stepCount) && m.stepCount > 0) {
+        totalSteps += Math.floor(m.stepCount)
+      }
+      if (typeof m.totalTokens === 'number' && Number.isFinite(m.totalTokens) && m.totalTokens > 0) {
+        totalTokens += m.totalTokens
+      }
+      if (m.hasRecentError) {
+        errorAlertCount += 1
+      }
+      if (getWaitingAlertMinutes(swarm, m, referenceNowMs) >= 3) {
+        waitAlertCount += 1
+      }
+    }
+    const totalUsageLabel = formatUsageLabel(totalSteps, totalTokens)
+
     const telemetryPills: string[] = [
       `<span class="telemetry-pill is-primary">${escapeHtml(liveCountsLabel)}</span>`
     ]
@@ -556,6 +751,23 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     if (durationLabel) {
       telemetryPills.push(`<span class="telemetry-pill" title="Approximate run duration">⏱ ${escapeHtml(durationLabel)}</span>`)
     }
+    if (totalUsageLabel) {
+      telemetryPills.push(
+        `<span class="telemetry-pill" title="Total steps and tokens across displayed agents">${escapeHtml(totalUsageLabel)}</span>`
+      )
+    }
+    if (errorAlertCount > 0) {
+      const errorLabel = errorAlertCount === 1 ? '⚠ 1 error' : `⚠ ${errorAlertCount} errors`
+      telemetryPills.push(
+        `<span class="telemetry-pill telemetry-chip is-error" title="Agents with recent command errors">${escapeHtml(errorLabel)}</span>`
+      )
+    }
+    if (waitAlertCount > 0) {
+      const waitLabel = `⏱ ${waitAlertCount} waiting >3m`
+      telemetryPills.push(
+        `<span class="telemetry-pill telemetry-chip is-wait" title="Active agents waiting for 3 minutes or more">${escapeHtml(waitLabel)}</span>`
+      )
+    }
 
     const telemetryHtml = `
       <div class="details-telemetry-strip">
@@ -571,10 +783,10 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     if (isParallel) {
       const cards: string[] = []
       if (filteredCoordinator) {
-        cards.push(renderParallelAgentCard(swarm, filteredCoordinator, true))
+        cards.push(renderParallelAgentCard(swarm, filteredCoordinator, referenceNowMs, true))
       }
       for (const m of filteredParallelSubagents) {
-        cards.push(renderParallelAgentCard(swarm, m, false))
+        cards.push(renderParallelAgentCard(swarm, m, referenceNowMs, false))
       }
       if (cards.length > 0) {
         sections.push(`<div class="details-cards-stack">${cards.join('')}</div>`)
@@ -590,10 +802,14 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     } else {
       const swarmCards: string[] = []
       if (filteredCoordinator) {
-        swarmCards.push(renderSwarmAgentCard(swarm, filteredCoordinator, latestExchangeByAgent, true))
+        swarmCards.push(
+          renderSwarmAgentCard(swarm, filteredCoordinator, latestExchangeByAgent, referenceNowMs, true)
+        )
       }
       for (const m of filteredSwarmWorkers) {
-        swarmCards.push(renderSwarmAgentCard(swarm, m, latestExchangeByAgent, false))
+        swarmCards.push(
+          renderSwarmAgentCard(swarm, m, latestExchangeByAgent, referenceNowMs, false)
+        )
       }
 
       if (swarmCards.length > 0) {
@@ -608,7 +824,9 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
               <span class="overview-section-meta">${filteredParallelSubagents.length}</span>
             </div>
             <div class="details-cards-stack">
-              ${filteredParallelSubagents.map((m) => renderParallelAgentCard(swarm, m, false)).join('')}
+              ${filteredParallelSubagents
+                .map((m) => renderParallelAgentCard(swarm, m, referenceNowMs, false))
+                .join('')}
             </div>
           </div>
         `)
@@ -751,12 +969,23 @@ export function createDetailsController(ctx: PanelContext): DetailsController {
     }
   }
 
+  const onVisibilityChange = (): void => {
+    if (document.hidden) {
+      stopWaitTickTimer()
+    } else if (state.activeTab === 'details' && state.snapshot?.activeSwarm?.isActive) {
+      renderDetails()
+    }
+  }
+
   dom.detailsSearchInput.addEventListener('input', onSearchInput)
   dom.detailsList.addEventListener('click', onListClick)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 
   const dispose = (): void => {
+    stopWaitTickTimer()
     dom.detailsSearchInput.removeEventListener('input', onSearchInput)
     dom.detailsList.removeEventListener('click', onListClick)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
 
   return {

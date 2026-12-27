@@ -20,7 +20,8 @@ import { isRecord, readNonEmptyString, readString, safeDecodePath, safeJsonParse
 import {
   clearTurnActivityCacheForTest,
   extractTurnActivityFromTail,
-  resolveMemberTranscriptPath
+  resolveMemberTranscriptPath,
+  type TurnActivityInfo
 } from './transcript'
 
 export const TRANSCRIPT_HEAD_MAX_BYTES = 24 * 1024
@@ -1719,6 +1720,56 @@ export async function discoverParallelRuns(params: {
     })
     .slice(0, MAX_RECENT_INACTIVE_DELIVERY_RUNS)
 
+  const enrichMemberFromTail = (
+    member: SwarmMember,
+    tailInfo: TurnActivityInfo,
+    mode: 'active' | 'done'
+  ): SwarmMember | null => {
+    const fillModel = !member.model && tailInfo.model.length > 0
+    const hasSkills = mode === 'active' && tailInfo.activeSkills.length > 0
+    const hasActivity = mode === 'active' && tailInfo.currentActivity !== null
+    const hasDelivery = mode === 'done' && tailInfo.deliverySummary !== null
+    const hasTouchedFiles = tailInfo.touchedFiles.length > 0
+    const hasStepCount = tailInfo.stepCount > 0
+    const hasTotalTokens = tailInfo.totalTokens > 0
+    const hasRecentError = tailInfo.hasRecentError
+    const fillUpdatedAtMs = !member.updatedAtMs && tailInfo.lastActivityAtMs > 0
+
+    if (
+      !fillModel &&
+      !hasSkills &&
+      !hasActivity &&
+      !hasDelivery &&
+      !hasTouchedFiles &&
+      !hasStepCount &&
+      !hasTotalTokens &&
+      !hasRecentError &&
+      !fillUpdatedAtMs
+    ) {
+      return null
+    }
+
+    return {
+      ...member,
+      ...(fillModel ? { model: tailInfo.model } : {}),
+      ...(hasSkills ? { activeSkills: tailInfo.activeSkills } : {}),
+      ...(hasActivity ? { currentActivity: tailInfo.currentActivity ?? undefined } : {}),
+      ...(hasDelivery ? { deliverySummary: tailInfo.deliverySummary ?? undefined } : {}),
+      ...(hasTouchedFiles ? { touchedFiles: tailInfo.touchedFiles } : {}),
+      ...(hasStepCount ? { stepCount: tailInfo.stepCount } : {}),
+      ...(hasTotalTokens ? { totalTokens: tailInfo.totalTokens } : {}),
+      ...(hasRecentError
+        ? {
+            hasRecentError: true,
+            ...(tailInfo.lastErrorSummary !== null
+              ? { lastErrorSummary: tailInfo.lastErrorSummary }
+              : {})
+          }
+        : {}),
+      ...(fillUpdatedAtMs ? { updatedAtMs: tailInfo.lastActivityAtMs } : {})
+    }
+  }
+
   await Promise.all([
     ...activeEntries.map(async ([swarmId, record]) => {
       const activeTargetIndices: number[] = []
@@ -1778,37 +1829,19 @@ export async function discoverParallelRuns(params: {
 
       for (let i = 0; i < activeTargetIndices.length; i += 1) {
         const memberIdx = activeTargetIndices[i]
-        const member = nextMembers[memberIdx]
-        const tailInfo = activeTailInfos[i]
-        const hasSkills = tailInfo.activeSkills.length > 0
-        const hasActivity = tailInfo.currentActivity !== null
-        const fillModel = !member.model && tailInfo.model.length > 0
-        if (!hasSkills && !hasActivity && !fillModel) {
-          continue
-        }
-        changed = true
-        nextMembers[memberIdx] = {
-          ...member,
-          ...(fillModel ? { model: tailInfo.model } : {}),
-          ...(hasSkills ? { activeSkills: tailInfo.activeSkills } : {}),
-          ...(hasActivity ? { currentActivity: tailInfo.currentActivity ?? undefined } : {})
+        const enriched = enrichMemberFromTail(nextMembers[memberIdx], activeTailInfos[i], 'active')
+        if (enriched) {
+          changed = true
+          nextMembers[memberIdx] = enriched
         }
       }
 
       for (let i = 0; i < doneDeliveryIndices.length; i += 1) {
         const memberIdx = doneDeliveryIndices[i]
-        const member = nextMembers[memberIdx]
-        const tailInfo = doneTailInfos[i]
-        const hasDelivery = tailInfo.deliverySummary !== null
-        const fillModel = !member.model && tailInfo.model.length > 0
-        if (!hasDelivery && !fillModel) {
-          continue
-        }
-        changed = true
-        nextMembers[memberIdx] = {
-          ...member,
-          ...(fillModel ? { model: tailInfo.model } : {}),
-          ...(hasDelivery ? { deliverySummary: tailInfo.deliverySummary ?? undefined } : {})
+        const enriched = enrichMemberFromTail(nextMembers[memberIdx], doneTailInfos[i], 'done')
+        if (enriched) {
+          changed = true
+          nextMembers[memberIdx] = enriched
         }
       }
 
@@ -1859,18 +1892,10 @@ export async function discoverParallelRuns(params: {
       const nextMembers = [...record.detail.members]
       for (let i = 0; i < targetIndices.length; i += 1) {
         const memberIdx = targetIndices[i]
-        const member = nextMembers[memberIdx]
-        const tailInfo = tailInfos[i]
-        const hasDelivery = tailInfo.deliverySummary !== null
-        const fillModel = !member.model && tailInfo.model.length > 0
-        if (!hasDelivery && !fillModel) {
-          continue
-        }
-        changed = true
-        nextMembers[memberIdx] = {
-          ...member,
-          ...(fillModel ? { model: tailInfo.model } : {}),
-          ...(hasDelivery ? { deliverySummary: tailInfo.deliverySummary ?? undefined } : {})
+        const enriched = enrichMemberFromTail(nextMembers[memberIdx], tailInfos[i], 'done')
+        if (enriched) {
+          changed = true
+          nextMembers[memberIdx] = enriched
         }
       }
 

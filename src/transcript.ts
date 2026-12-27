@@ -9,8 +9,11 @@ export const DEFAULT_TRANSCRIPT_STEP_LIMIT = 20
 export const MAX_TRANSCRIPT_STEP_LIMIT = 100
 export const TURN_ACTIVITY_CACHE_MAX_SIZE = 128
 export const MAX_ACTIVE_SKILLS = 3
+export const MAX_TOUCHED_FILES = 5
 const MAX_SKILL_NAME_CHARS = 40
+const MAX_TOUCHED_FILE_NAME_CHARS = 48
 const MAX_CURRENT_ACTIVITY_CHARS = 100
+const MAX_ERROR_SUMMARY_CHARS = 80
 export const MAX_DELIVERY_SUMMARY_CHARS = 220
 const MAX_SUMMARY_CHARS = 320
 const MAX_THINKING_PREVIEW_CHARS = 240
@@ -33,6 +36,12 @@ export interface TurnActivityInfo {
   activeSkills: string[]
   currentActivity: string | null
   deliverySummary: string | null
+  touchedFiles: string[]
+  stepCount: number
+  totalTokens: number
+  hasRecentError: boolean
+  lastErrorSummary: string | null
+  lastActivityAtMs: number
 }
 
 interface TurnActivityCacheEntry {
@@ -570,6 +579,66 @@ function recordRecentSkill(skills: string[], skill: string): void {
   }
 }
 
+const TOUCHED_FILE_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content'
+])
+
+function sanitizeTouchedFileName(rawPath: string): string | null {
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '')
+  if (trimmed.length === 0 || isSensitivePathOrText(trimmed)) {
+    return null
+  }
+  const normalized = trimmed.replace(/\\/g, '/')
+  const base = path.posix.basename(normalized).trim()
+  if (base.length === 0 || base === '.' || base === '..' || base.includes(':')) {
+    return null
+  }
+  const cleaned = base.replace(/[/\\:\u0000-\u001f]+/g, '').trim()
+  if (
+    cleaned.length === 0 ||
+    cleaned === '.' ||
+    cleaned === '..' ||
+    isSensitivePathOrText(cleaned) ||
+    ENV_FILE_TOKEN_RE.test(cleaned)
+  ) {
+    return null
+  }
+  if (cleaned.length <= MAX_TOUCHED_FILE_NAME_CHARS) {
+    return cleaned
+  }
+  return `${cleaned.slice(0, MAX_TOUCHED_FILE_NAME_CHARS - 1)}…`
+}
+
+function recordTouchedFile(files: string[], fileName: string): void {
+  const existingIdx = files.indexOf(fileName)
+  if (existingIdx >= 0) {
+    files.splice(existingIdx, 1)
+  }
+  files.unshift(fileName)
+  if (files.length > MAX_TOUCHED_FILES) {
+    files.length = MAX_TOUCHED_FILES
+  }
+}
+
+function formatCommandErrorSummary(cmdSummary: string | null, exitCode: number): string {
+  if (cmdSummary) {
+    const sanitizedSummary = redactSensitiveTokens(cmdSummary).replace(/\s+/g, ' ').trim()
+    if (
+      sanitizedSummary.length > 0 &&
+      !/^(?:\[redacted\]|[\s.,;:!?—–-])*$/i.test(sanitizedSummary)
+    ) {
+      const suffix = ` (exit ${exitCode})`
+      const maxSummaryChars = Math.max(1, MAX_ERROR_SUMMARY_CHARS - suffix.length)
+      const trimmedSummary = truncateText(sanitizedSummary, maxSummaryChars)
+      return truncateText(`${trimmedSummary}${suffix}`, MAX_ERROR_SUMMARY_CHARS)
+    }
+  }
+  return truncateText(`Command exited with code ${exitCode}`, MAX_ERROR_SUMMARY_CHARS)
+}
+
 function parseToolCallArgs(rawArgs: unknown): Record<string, unknown> {
   if (isRecord(rawArgs)) {
     return rawArgs
@@ -666,12 +735,40 @@ function parseTurnActivityDetailed(lines: readonly string[]): {
 
   const turnRecords = lastUserInputIdx >= 0 ? records.slice(lastUserInputIdx) : records
   const activeSkills: string[] = []
+  const touchedFiles: string[] = []
+  let maxStepIndex = -1
+  let ioTokensSum = 0
+  let cacheReadTokensSum = 0
+  let hasRecentError = false
+  let lastErrorSummary: string | null = null
+  let lastRunCommandSummary: string | null = null
   let lastInProgressStepTitle: string | null = null
   let lastToolActivity: string | null = null
   let lastSendMessageSummary: string | null = null
   let lastPlannerResponseSummary: string | null = null
 
   for (const rec of turnRecords) {
+    const stepIdx = readNumber(rec, 'step_index', 'stepIndex', 'index')
+    if (stepIdx !== null && stepIdx >= 0) {
+      const floored = Math.floor(stepIdx)
+      if (floored > maxStepIndex) {
+        maxStepIndex = floored
+      }
+    }
+
+    const inTok = readNumber(rec, 'input_tokens', 'inputTokens')
+    if (inTok !== null && inTok > 0) {
+      ioTokensSum += Math.round(inTok)
+    }
+    const outTok = readNumber(rec, 'output_tokens', 'outputTokens')
+    if (outTok !== null && outTok > 0) {
+      ioTokensSum += Math.round(outTok)
+    }
+    const cacheTok = readNumber(rec, 'cache_read_tokens', 'cacheReadTokens')
+    if (cacheTok !== null && cacheTok > 0) {
+      cacheReadTokensSum += Math.round(cacheTok)
+    }
+
     const recType = (readString(rec, 'type') ?? '').trim().toUpperCase()
     if (recType === 'USER_INPUT') {
       continue
@@ -686,83 +783,119 @@ function parseTurnActivityDetailed(lines: readonly string[]): {
       }
     }
     const rawCalls = rec.tool_calls ?? rec.toolCalls
-    if (!Array.isArray(rawCalls)) {
-      continue
+    if (Array.isArray(rawCalls)) {
+      for (const call of rawCalls) {
+        if (!isRecord(call)) {
+          continue
+        }
+        const toolName = (readString(call, 'name', 'tool') ?? '').trim()
+        if (toolName.length === 0) {
+          continue
+        }
+        const toolLower = toolName.toLowerCase()
+        const args = parseToolCallArgs(call.args ?? call.arguments)
+
+        if (TOUCHED_FILE_TOOLS.has(toolLower)) {
+          const rawPath = unwrapToolArgString(
+            args.Path ??
+              args.path ??
+              args.TargetFile ??
+              args.targetFile ??
+              args.AbsolutePath ??
+              args.absolutePath
+          )
+          const touchedName = sanitizeTouchedFileName(rawPath)
+          if (touchedName) {
+            recordTouchedFile(touchedFiles, touchedName)
+          }
+        }
+
+        if (toolLower === 'send_message') {
+          const msg = unwrapToolArgString(args.Message ?? args.message)
+          if (msg.length > 0) {
+            const cleaned = cleanDeliverySummary(msg)
+            if (cleaned) {
+              lastSendMessageSummary = cleaned
+            }
+          }
+        } else if (toolLower === 'read_file' || toolLower === 'view_file') {
+          const rawPath = unwrapToolArgString(
+            args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath
+          )
+          const skill = extractSkillFromPath(rawPath)
+          if (skill) {
+            recordRecentSkill(activeSkills, skill)
+          }
+        } else if (toolLower === 'run_command') {
+          const cmdSummary = unwrapToolArgString(args.toolSummary ?? args.ToolSummary)
+          lastRunCommandSummary = cmdSummary.length > 0 ? cmdSummary : null
+          const cmd = unwrapToolArgString(args.CommandLine ?? args.commandLine ?? args.command)
+          if (cmd.length > 0) {
+            SKILLS_GET_CMD_RE.lastIndex = 0
+            let match: RegExpExecArray | null = SKILLS_GET_CMD_RE.exec(cmd)
+            while (match !== null) {
+              const skill = match[1] ? sanitizeSkillName(match[1]) : null
+              if (skill) {
+                recordRecentSkill(activeSkills, skill)
+              }
+              match = SKILLS_GET_CMD_RE.exec(cmd)
+            }
+          }
+        }
+
+        if (toolLower === 'update_steps') {
+          const steps = parseToolArgArray(args.steps ?? args.Steps)
+          let inProgressTitle: string | null = null
+          for (const step of steps) {
+            if (!isRecord(step)) {
+              continue
+            }
+            const status = (readString(step, 'status') ?? '').trim().toLowerCase()
+            if (status === 'in_progress') {
+              const title = readNonEmptyString(step, 'title')
+              if (title) {
+                inProgressTitle = truncateText(title, MAX_CURRENT_ACTIVITY_CHARS)
+                break
+              }
+            }
+          }
+          lastInProgressStepTitle = inProgressTitle
+        } else {
+          const activity = formatToolActivity(toolLower, args)
+          if (activity !== null) {
+            lastToolActivity = truncateText(activity, MAX_CURRENT_ACTIVITY_CHARS)
+          }
+        }
+      }
     }
-    for (const call of rawCalls) {
-      if (!isRecord(call)) {
-        continue
-      }
-      const toolName = (readString(call, 'name', 'tool') ?? '').trim()
-      if (toolName.length === 0) {
-        continue
-      }
-      const toolLower = toolName.toLowerCase()
-      const args = parseToolCallArgs(call.args ?? call.arguments)
 
-      if (toolLower === 'send_message') {
-        const msg = unwrapToolArgString(args.Message ?? args.message)
-        if (msg.length > 0) {
-          const cleaned = cleanDeliverySummary(msg)
-          if (cleaned) {
-            lastSendMessageSummary = cleaned
-          }
-        }
-      } else if (toolLower === 'read_file' || toolLower === 'view_file') {
-        const rawPath = unwrapToolArgString(
-          args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath
-        )
-        const skill = extractSkillFromPath(rawPath)
-        if (skill) {
-          recordRecentSkill(activeSkills, skill)
-        }
-      } else if (toolLower === 'run_command') {
-        const cmd = unwrapToolArgString(args.CommandLine ?? args.commandLine ?? args.command)
-        if (cmd.length > 0) {
-          SKILLS_GET_CMD_RE.lastIndex = 0
-          let match: RegExpExecArray | null = SKILLS_GET_CMD_RE.exec(cmd)
-          while (match !== null) {
-            const skill = match[1] ? sanitizeSkillName(match[1]) : null
-            if (skill) {
-              recordRecentSkill(activeSkills, skill)
-            }
-            match = SKILLS_GET_CMD_RE.exec(cmd)
-          }
-        }
-      }
-
-      if (toolLower === 'update_steps') {
-        const steps = parseToolArgArray(args.steps ?? args.Steps)
-        let inProgressTitle: string | null = null
-        for (const step of steps) {
-          if (!isRecord(step)) {
-            continue
-          }
-          const status = (readString(step, 'status') ?? '').trim().toLowerCase()
-          if (status === 'in_progress') {
-            const title = readNonEmptyString(step, 'title')
-            if (title) {
-              inProgressTitle = truncateText(title, MAX_CURRENT_ACTIVITY_CHARS)
-              break
-            }
-          }
-        }
-        lastInProgressStepTitle = inProgressTitle
+    const exitCode = readNumber(rec, 'exit_code', 'exitCode')
+    if (exitCode !== null) {
+      if (exitCode !== 0) {
+        hasRecentError = true
+        lastErrorSummary = formatCommandErrorSummary(lastRunCommandSummary, exitCode)
       } else {
-        const activity = formatToolActivity(toolLower, args)
-        if (activity !== null) {
-          lastToolActivity = truncateText(activity, MAX_CURRENT_ACTIVITY_CHARS)
-        }
+        hasRecentError = false
+        lastErrorSummary = null
       }
     }
   }
+
+  const stepCount = maxStepIndex >= 0 ? maxStepIndex + 1 : turnRecords.length
+  const totalTokens = ioTokensSum > 0 ? ioTokensSum : cacheReadTokensSum
 
   return {
     info: {
       model,
       activeSkills,
       currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null,
-      deliverySummary: lastSendMessageSummary ?? lastPlannerResponseSummary ?? null
+      deliverySummary: lastSendMessageSummary ?? lastPlannerResponseSummary ?? null,
+      touchedFiles,
+      stepCount,
+      totalTokens,
+      hasRecentError,
+      lastErrorSummary,
+      lastActivityAtMs: 0
     },
     sawUserInput: lastUserInputIdx >= 0
   }
@@ -777,7 +910,13 @@ function cloneTurnActivityInfo(info: TurnActivityInfo): TurnActivityInfo {
     model: info.model,
     activeSkills: [...info.activeSkills],
     currentActivity: info.currentActivity,
-    deliverySummary: info.deliverySummary
+    deliverySummary: info.deliverySummary,
+    touchedFiles: [...info.touchedFiles],
+    stepCount: info.stepCount,
+    totalTokens: info.totalTokens,
+    hasRecentError: info.hasRecentError,
+    lastErrorSummary: info.lastErrorSummary,
+    lastActivityAtMs: info.lastActivityAtMs
   }
 }
 
@@ -824,7 +963,13 @@ export async function extractTurnActivityFromTail(
     model: '',
     activeSkills: [],
     currentActivity: null,
-    deliverySummary: null
+    deliverySummary: null,
+    touchedFiles: [],
+    stepCount: 0,
+    totalTokens: 0,
+    hasRecentError: false,
+    lastErrorSummary: null,
+    lastActivityAtMs: 0
   }
   const transcriptPath = resolveMemberTranscriptPath(brainRoot, conversationId)
   if (!transcriptPath) {
@@ -852,23 +997,31 @@ export async function extractTurnActivityFromTail(
     return cached
   }
 
+  const lastActivityAtMs =
+    mtimeMs > 0 && Number.isFinite(mtimeMs) ? Math.round(mtimeMs) : 0
+
   let fileHandle: Awaited<ReturnType<typeof open>> | null = null
   try {
     fileHandle = await open(transcriptPath, 'r')
     let windowBytes = TRANSCRIPT_TAIL_MAX_BYTES
-    let info: TurnActivityInfo = empty
+    let info: TurnActivityInfo = { ...empty, lastActivityAtMs }
 
     while (true) {
       const { chunk, startOffset } = await readTailBytes(fileHandle, fileSize, windowBytes)
 
       const lines = chunk.split(/\r?\n/).filter((l) => l.trim().length > 0)
       const parsed = parseTurnActivityDetailed(lines)
-      info = parsed.info
+      info = {
+        ...parsed.info,
+        lastActivityAtMs
+      }
       const hasUsefulData =
         Boolean(info.model) ||
         info.activeSkills.length > 0 ||
         Boolean(info.currentActivity) ||
-        Boolean(info.deliverySummary)
+        Boolean(info.deliverySummary) ||
+        info.touchedFiles.length > 0 ||
+        info.hasRecentError
       const needsEarlierTurnContext = !parsed.sawUserInput && info.activeSkills.length === 0
 
       if (

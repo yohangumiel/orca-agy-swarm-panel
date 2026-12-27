@@ -1716,14 +1716,26 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
       model: '',
       activeSkills: [],
       currentActivity: null,
-      deliverySummary: null
+      deliverySummary: null,
+      touchedFiles: [],
+      stepCount: 0,
+      totalTokens: 0,
+      hasRecentError: false,
+      lastErrorSummary: null,
+      lastActivityAtMs: 0
     })
     const ads = await extractTurnActivityFromTail(brainRoot, 'conv:stream')
     assert.deepEqual(ads, {
       model: '',
       activeSkills: [],
       currentActivity: null,
-      deliverySummary: null
+      deliverySummary: null,
+      touchedFiles: [],
+      stepCount: 0,
+      totalTokens: 0,
+      hasRecentError: false,
+      lastErrorSummary: null,
+      lastActivityAtMs: 0
     })
 
     // Create a > 80 KiB transcript where earlier skill is outside the 64 KiB tail
@@ -2912,5 +2924,334 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     assert.equal(killedSub.killed, true)
     assert.equal(killedSub.deliverySummary, 'Delivered full audit report before shutdown.')
     assert.equal(killedSub.model, 'MODEL_KILLED_DELIVERY')
+  })
+
+  test('v0.15.0: parseTurnActivityFromLines extracts touchedFiles (safe/dedup/max 5), stepCount, totalTokens, and error recovery', () => {
+    // 1. Touched files across edit_file, write_file, replace_file_content, multi_replace_file_content
+    //    with deduplication, max 5 cap, sensitive path exclusion, and USER_INPUT boundary
+    const longBase = `${'very_long_component_module_name_segment_1234567890'}.ts`
+    const turnLines = [
+      // Previous turn (must NOT leak into current turn)
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: 'Old turn'
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 9999,
+        output_tokens: 8888,
+        tool_calls: [
+          { name: 'edit_file', args: { Path: JSON.stringify('D:\\repos\\proj\\src\\stale.ts') } },
+          { name: 'run_command', args: { toolSummary: JSON.stringify('Old failing cmd') } }
+        ]
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        exit_code: 2
+      }),
+      // Current turn boundary
+      JSON.stringify({
+        step_index: 3,
+        type: 'USER_INPUT',
+        content: 'New turn'
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_V15',
+        input_tokens: 1200,
+        output_tokens: 300,
+        cache_read_tokens: 5000,
+        tool_calls: [
+          { name: 'edit_file', args: { Path: JSON.stringify('D:\\repos\\proj\\.env.local') } },
+          { name: 'write_file', args: { Path: JSON.stringify('D:\\INCOR\\segredos\\keys.json') } },
+          { name: 'edit_file', args: { Path: JSON.stringify('C:\\tmp\\evil:ads.txt') } },
+          { name: 'edit_file', args: { Path: JSON.stringify('D:\\repos\\proj\\src\\one.ts') } },
+          { name: 'write_file', args: { path: JSON.stringify('/repo/src/two.ts') } },
+          {
+            name: 'replace_file_content',
+            args: { TargetFile: JSON.stringify('D:\\repos\\proj\\src\\three.ts') }
+          },
+          {
+            name: 'multi_replace_file_content',
+            args: { TargetFile: JSON.stringify('D:\\repos\\proj\\src\\four.ts') }
+          },
+          { name: 'edit_file', args: { Path: JSON.stringify('D:\\repos\\proj\\src\\five.ts') } },
+          { name: 'edit_file', args: { Path: JSON.stringify(`D:\\repos\\proj\\src\\${longBase}`) } },
+          // Touch two.ts again -> moves to most recent and stays deduplicated
+          { name: 'edit_file', args: { Path: JSON.stringify('src/two.ts') } },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('SECRET_KEY=sk-proj-ShouldNeverLeak123456 npm test'),
+              toolSummary: JSON.stringify('Unit test execution')
+            }
+          }
+        ]
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        input_tokens: 400,
+        output_tokens: 100,
+        exit_code: 1
+      })
+    ]
+
+    const errInfo = parseTurnActivityFromLines(turnLines)
+    assert.equal(errInfo.stepCount, 6)
+    assert.equal(errInfo.totalTokens, 2000)
+    assert.equal(errInfo.touchedFiles.length, 5)
+    assert.equal(errInfo.touchedFiles[0], 'two.ts')
+    assert.ok(errInfo.touchedFiles[1].length <= 48)
+    assert.ok(errInfo.touchedFiles[1].endsWith('…'))
+    assert.deepEqual(errInfo.touchedFiles.slice(2), ['five.ts', 'four.ts', 'three.ts'])
+    for (const f of errInfo.touchedFiles) {
+      assert.ok(!f.includes('/') && !f.includes('\\') && !f.includes(':'))
+      assert.ok(!f.toLowerCase().includes('.env') && !f.toLowerCase().includes('segredo'))
+    }
+    assert.equal(errInfo.hasRecentError, true)
+    assert.equal(errInfo.lastErrorSummary, 'Unit test execution (exit 1)')
+    assert.ok(!errInfo.lastErrorSummary.includes('ShouldNeverLeak'))
+
+    // 2. Subsequent command exiting with 0 clears hasRecentError and lastErrorSummary
+    const recoveredInfo = parseTurnActivityFromLines([
+      ...turnLines,
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('npm test'),
+              toolSummary: JSON.stringify('Retry unit tests')
+            }
+          }
+        ]
+      }),
+      JSON.stringify({
+        step_index: 7,
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        exit_code: 0
+      })
+    ])
+    assert.equal(recoveredInfo.stepCount, 8)
+    assert.equal(recoveredInfo.hasRecentError, false)
+    assert.equal(recoveredInfo.lastErrorSummary, null)
+
+    // 3. Fallback when toolSummary is absent, redaction of secrets, <= 80 char cap,
+    //    stepCount fallback without step_index, and cache_read_tokens fallback
+    const fallbackErrorInfo = parseTurnActivityFromLines([
+      JSON.stringify({ type: 'USER_INPUT', content: 'Check cache tokens and error fallback' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        cache_read_tokens: 3456,
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('cat D:\\INCOR\\segredos\\token.env')
+            }
+          }
+        ]
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        exit_code: 127
+      })
+    ])
+    assert.equal(fallbackErrorInfo.stepCount, 3)
+    assert.equal(fallbackErrorInfo.totalTokens, 3456)
+    assert.equal(fallbackErrorInfo.hasRecentError, true)
+    assert.equal(fallbackErrorInfo.lastErrorSummary, 'Command exited with code 127')
+
+    // Redaction + <= 80 chars truncation on long/sensitive toolSummary
+    const longSensitiveSummary = `Verify D:\\INCOR\\segredos\\keys.json sk-proj-AbCdEf1234567890 ${'module '.repeat(15)}`
+    const redactedErrInfo = parseTurnActivityFromLines([
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'run_command', args: { toolSummary: JSON.stringify(longSensitiveSummary) } }
+        ]
+      }),
+      JSON.stringify({ type: 'GENERIC', source: 'TOOL_RESULT', exit_code: 1 })
+    ])
+    assert.equal(redactedErrInfo.hasRecentError, true)
+    assert.ok(redactedErrInfo.lastErrorSummary !== null)
+    assert.ok(redactedErrInfo.lastErrorSummary.length <= 80)
+    assert.ok(!redactedErrInfo.lastErrorSummary.toLowerCase().includes('segredo'))
+    assert.ok(!redactedErrInfo.lastErrorSummary.includes('sk-proj-'))
+    assert.ok(redactedErrInfo.lastErrorSummary.includes('(exit 1)'))
+
+    // Previous turn error cleared by new USER_INPUT
+    const newTurnClean = parseTurnActivityFromLines([
+      ...turnLines,
+      JSON.stringify({ step_index: 6, type: 'USER_INPUT', content: 'Fresh turn' }),
+      JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', content: 'Ready.' })
+    ])
+    assert.equal(newTurnClean.hasRecentError, false)
+    assert.equal(newTurnClean.lastErrorSummary, null)
+    assert.deepEqual(newTurnClean.touchedFiles, [])
+  })
+
+  test('v0.15.0: discoverSwarms propagates telemetry & backfills updatedAtMs on pure swarm workers, and enforceSnapshotBudget preserves/sheds safely', async () => {
+    clearSubagentCachesForTest()
+    const tmpRoot = await createTempDir('agy-v015-telemetry-')
+    const slotDir = path.join(tmpRoot, 'slot-v15')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'repo-v15')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 27, 23, 0, 0)
+    const swarmId = 'swarm-v15-pure'
+    const metaDir = path.join(brainRoot, swarmId, '.system_generated', 'swarm')
+    await mkdir(metaDir, { recursive: true })
+
+    await writeFile(
+      path.join(metaDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'local', swarm_id: swarmId }),
+      'utf8'
+    )
+    await writeFile(
+      path.join(metaDir, 'members.json'),
+      JSON.stringify({
+        title: 'Pure Swarm Telemetry',
+        members: {
+          coordinator: {
+            conversation_id: swarmId,
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            workspace: projectDir,
+            model: 'MODEL_COORD',
+            killed: false
+          },
+          worker1: {
+            conversation_id: 'swarm-v15-w1',
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            workspace: projectDir,
+            model: 'MODEL_W1',
+            killed: false
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    await writeTranscript(brainRoot, 'swarm-v15-w1', [
+      { step_index: 0, type: 'USER_INPUT', content: 'Implement feature' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_W1',
+        input_tokens: 1500,
+        output_tokens: 500,
+        tool_calls: [
+          { name: 'edit_file', args: { Path: JSON.stringify('D:\\repos\\repo-v15\\src\\transcript.ts') } },
+          { name: 'write_file', args: { Path: JSON.stringify('D:\\repos\\repo-v15\\src\\parser.ts') } },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('npm test'),
+              toolSummary: JSON.stringify('Plugin test suite')
+            }
+          }
+        ]
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        exit_code: 1
+      }
+    ])
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: {
+        workspaceId: 'ws-v15',
+        displayName: 'RepoV15',
+        branch: 'main',
+        path: projectDir,
+        canonicalPath: canonicalizeFsPath(projectDir)
+      },
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+
+    const swarm = res.swarms.find((s) => s.summary.swarmId === swarmId)
+    assert.ok(swarm)
+    const worker = swarm.detail.members.find((m) => m.name === 'worker1')
+    assert.ok(worker)
+    assert.deepEqual(worker.touchedFiles, ['parser.ts', 'transcript.ts'])
+    assert.equal(worker.stepCount, 3)
+    assert.equal(worker.totalTokens, 2000)
+    assert.equal(worker.hasRecentError, true)
+    assert.equal(worker.lastErrorSummary, 'Plugin test suite (exit 1)')
+    // Pure swarm worker had no SQLite row -> updatedAtMs backfilled from transcript mtimeMs
+    assert.ok(typeof worker.updatedAtMs === 'number' && worker.updatedAtMs > 0)
+
+    // Verify enforceSnapshotBudget preserves all 5 fields under Step 1 trimming,
+    // and drops touchedFiles + lastErrorSummary before dropping members under Step 5 pressure
+    const snapshot: SwarmPanelSnapshot = {
+      generatedAt: nowMs,
+      workspace: {
+        workspaceId: 'ws-v15',
+        displayName: 'RepoV15',
+        branch: 'main',
+        path: projectDir
+      },
+      selectionMode: 'auto',
+      selectedSwarmId: swarmId,
+      activeSwarmId: swarmId,
+      activeSwarm: {
+        ...swarm.detail,
+        narrator: { summary: 'Summary', raw: { huge: 'X'.repeat(4000) } }
+      },
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
+      recentSwarms: [swarm.summary],
+      warnings: []
+    }
+
+    const preserved = enforceSnapshotBudget(snapshot, 4000)
+    const preservedW = preserved.activeSwarm?.members.find((m) => m.name === 'worker1')
+    assert.ok(preservedW)
+    assert.deepEqual(preservedW.touchedFiles, ['parser.ts', 'transcript.ts'])
+    assert.equal(preservedW.stepCount, 3)
+    assert.equal(preservedW.totalTokens, 2000)
+    assert.equal(preservedW.hasRecentError, true)
+    assert.equal(preservedW.lastErrorSummary, 'Plugin test suite (exit 1)')
+
+    // Tighten budget so Step 5 must shed touchedFiles & lastErrorSummary while keeping worker1 alive
+    const tightSnapshot: SwarmPanelSnapshot = {
+      ...snapshot,
+      activeSwarm: {
+        ...swarm.detail,
+        narrator: null,
+        plan: null
+      }
+    }
+    const tightBytes = Buffer.byteLength(JSON.stringify(tightSnapshot), 'utf8')
+    const shed = enforceSnapshotBudget(tightSnapshot, tightBytes - 20)
+    const shedW = shed.activeSwarm?.members.find((m) => m.name === 'worker1')
+    assert.ok(shedW, 'member should survive when dropping touchedFiles/lastErrorSummary frees enough bytes')
+    assert.equal(shedW.touchedFiles, undefined)
+    assert.equal(shedW.lastErrorSummary, undefined)
+    assert.equal(shedW.hasRecentError, true)
+    assert.equal(shedW.stepCount, 3)
+    assert.equal(shedW.totalTokens, 2000)
+    assert.ok(Buffer.byteLength(JSON.stringify(shed), 'utf8') < tightBytes - 20)
   })
 })

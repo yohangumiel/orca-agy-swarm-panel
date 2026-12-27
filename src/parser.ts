@@ -624,7 +624,12 @@ export function enforceSnapshotBudget(
             ...(m.inCurrentTurn !== undefined ? { inCurrentTurn: m.inCurrentTurn } : {}),
             ...(m.activeSkills !== undefined ? { activeSkills: [...m.activeSkills] } : {}),
             ...(m.currentActivity !== undefined ? { currentActivity: m.currentActivity } : {}),
-            ...(m.deliverySummary !== undefined ? { deliverySummary: m.deliverySummary } : {})
+            ...(m.deliverySummary !== undefined ? { deliverySummary: m.deliverySummary } : {}),
+            ...(m.touchedFiles !== undefined ? { touchedFiles: [...m.touchedFiles] } : {}),
+            ...(m.stepCount !== undefined ? { stepCount: m.stepCount } : {}),
+            ...(m.totalTokens !== undefined ? { totalTokens: m.totalTokens } : {}),
+            ...(m.hasRecentError !== undefined ? { hasRecentError: m.hasRecentError } : {}),
+            ...(m.lastErrorSummary !== undefined ? { lastErrorSummary: m.lastErrorSummary } : {})
           })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,
@@ -774,6 +779,22 @@ export function enforceSnapshotBudget(
           return m
         }
         const { deliverySummary: _dropped, ...rest } = m
+        return rest
+      })
+      if (measureJsonBytes(cloned) < maxBytes) {
+        return cloned
+      }
+    }
+    if (
+      cloned.activeSwarm.members.some(
+        (m) => m.touchedFiles !== undefined || m.lastErrorSummary !== undefined
+      )
+    ) {
+      cloned.activeSwarm.members = cloned.activeSwarm.members.map((m) => {
+        if (m.touchedFiles === undefined && m.lastErrorSummary === undefined) {
+          return m
+        }
+        const { touchedFiles: _droppedFiles, lastErrorSummary: _droppedErr, ...rest } = m
         return rest
       })
       if (measureJsonBytes(cloned) < maxBytes) {

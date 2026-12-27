@@ -42,6 +42,11 @@ export interface SwarmMember {
   activeSkills?: string[]
   currentActivity?: string
   deliverySummary?: string
+  touchedFiles?: string[]
+  stepCount?: number
+  totalTokens?: number
+  hasRecentError?: boolean
+  lastErrorSummary?: string
 }
 
 export interface BoardMessage {

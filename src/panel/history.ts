@@ -6,6 +6,11 @@ import {
   formatRelativeTime
 } from '../panel-format'
 import { renderBeeAvatarSvg } from '../bee-sprites'
+import {
+  formatUsageLabel,
+  renderMemberAlertsHtml,
+  renderTouchedFilesRowHtml
+} from './details'
 import { SVG_KIND_PARALLEL, SVG_KIND_SWARM } from './dom'
 import {
   getPlanTaskSafe,
@@ -42,8 +47,11 @@ export function createHistoryController(ctx: PanelContext): HistoryController {
     const isExpanded = state.expandedMember === member.name
     const statusLabel = origin === 'parallel' ? 'Done' : 'Retired'
     const modelLabel = formatModelLabel(member.model || '')
+    const usageLabel = formatUsageLabel(member.stepCount, member.totalTokens)
     const brief = member.taskBrief?.trim() || getPlanTaskSafe(swarm.plan, member.name)
     const delivery = member.deliverySummary?.trim() || ''
+    const alertsHtml = renderMemberAlertsHtml(swarm, member, 0, false)
+    const filesRowHtml = renderTouchedFilesRowHtml(member.touchedFiles)
 
     const fields: string[] = []
     if (brief) {
@@ -61,6 +69,9 @@ export function createHistoryController(ctx: PanelContext): HistoryController {
           <span class="detail-field-value is-out">${escapeHtml(delivery)}</span>
         </div>
       `)
+    }
+    if (filesRowHtml) {
+      fields.push(filesRowHtml)
     }
 
     const drawerHtml = isExpanded
@@ -84,12 +95,16 @@ export function createHistoryController(ctx: PanelContext): HistoryController {
               <span class="detail-card-chevron" aria-hidden="true">${isExpanded ? '▾' : '▸'}</span>
             </span>
             ${
-              modelLabel
-                ? `<span class="detail-card-sub-row"><span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span></span>`
+              modelLabel || usageLabel
+                ? `<span class="detail-card-sub-row">
+                    ${modelLabel ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>` : ''}
+                    ${usageLabel ? `<span class="detail-usage-pill" title="Recorded steps and tokens">${escapeHtml(usageLabel)}</span>` : ''}
+                  </span>`
                 : ''
             }
           </span>
         </button>
+        ${alertsHtml}
         ${
           fields.length > 0
             ? `<div class="detail-card-fields" data-toggle-member-area="${escapeHtml(member.name)}">${fields.join('')}</div>`
@@ -191,7 +206,7 @@ export function createHistoryController(ctx: PanelContext): HistoryController {
       earlierItems
         .map(
           ({ member, origin }) =>
-            `${origin}:${member.name}:${member.model}:${member.taskBrief ?? ''}:${member.deliverySummary ?? ''}:${member.updatedAtMs ?? 0}`
+            `${origin}:${member.name}:${member.model}:${member.taskBrief ?? ''}:${member.deliverySummary ?? ''}:${member.updatedAtMs ?? 0}:${(member.touchedFiles ?? []).join(',')}:${member.stepCount ?? 0}:${member.totalTokens ?? 0}:${member.hasRecentError ? 1 : 0}:${member.lastErrorSummary ?? ''}`
         )
         .join(';'),
       ...snap.recentSwarms.map(
@@ -230,13 +245,17 @@ export function createHistoryController(ctx: PanelContext): HistoryController {
             member.taskBrief?.trim() || getPlanTaskSafe(activeSwarm.plan, member.name)
           ).toLowerCase()
           const delivery = (member.deliverySummary ?? '').toLowerCase()
+          const touchedFiles = (member.touchedFiles ?? []).join(' ').toLowerCase()
+          const errorSummary = (member.lastErrorSummary ?? '').toLowerCase()
           return (
             member.name.toLowerCase().includes(queryLower) ||
             member.role.toLowerCase().includes(queryLower) ||
             member.model.toLowerCase().includes(queryLower) ||
             modelLabel.includes(queryLower) ||
             brief.includes(queryLower) ||
-            delivery.includes(queryLower)
+            delivery.includes(queryLower) ||
+            touchedFiles.includes(queryLower) ||
+            errorSummary.includes(queryLower)
           )
         })
         .sort((a, b) => (b.member.updatedAtMs ?? 0) - (a.member.updatedAtMs ?? 0))
