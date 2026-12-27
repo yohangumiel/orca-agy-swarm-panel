@@ -317,6 +317,143 @@ function stripEnvelopeBoilerplate(raw: string): string {
   return lines.join('\n').trim()
 }
 
+const MIN_CLEAN_PERSONA_CHARS = 4
+const MAX_PERSONA_CLEAN_INPUT_CHARS = 600
+
+const AGENT_LABEL_WITH_ROLE_RE =
+  /^(?:(?:you are|act as) (?:the )?|voc[êe] [ée] (?:o|a) |atue como (?:o|a) |(?:role|papel) ?: ?)(?:agent|subagent|worker|reviewer|agente|subagente) [A-Za-z0-9#_-]{1,16} ?\(([^()]{2,200}(?:\([^()]{1,24}\))?)\)/i
+
+const PERSONA_PREFIX_RE =
+  /^(?:you(?:'re| are) (?:an?|the) |act as (?:an?|the) |voc[êe] [ée] (?:um|uma|o|a) |atue como (?:um|uma|o|a) |(?:papel|role) ?: ?)/i
+
+const INTRO_ADJECTIVE_RE =
+  /^(?:independent|cross[- ]family|(?:strictly )?read[- ]only|(?:estritamente )?somente(?:[- ]em)?[- ]leitura)(?:, ?| )/i
+
+const MODEL_PAREN_RE =
+  /\((?:gemini|claude|gpt|codex|deepseek|qwen|llama|mistral|grok|openai|o[134])(?:[\s/_-]{1,2}(?:v?\d{1,3}(?:\.\d{1,3}){0,2}[a-z]?|opus|sonnet|haiku|fable|neon|pro|flash|lite|mini|nano|max|high|medium|low|ultra|turbo|preview|thinking|instant|reasoning|fast|plus|exp|r\d{1,2})){0,6}(?: \((?:high|medium|low)\))?\)/gi
+
+const MODEL_ONLY_RE =
+  /^(?:gemini|claude|gpt|codex|deepseek|qwen|llama|mistral|grok|openai|o[134])(?:[\s/_-]{1,2}(?:v?\d{1,3}(?:\.\d{1,3}){0,2}[a-z]?|opus|sonnet|haiku|fable|neon|pro|flash|lite|mini|nano|max|high|medium|low|ultra|turbo|preview|thinking|instant|reasoning|fast|plus|exp|r\d{1,2})){0,6}(?: \((?:high|medium|low)\))?$/i
+
+const TRAILING_MODEL_SUFFIX_RE =
+  /(?:[—–|] ?| - )(?:gemini|claude|gpt|codex|deepseek|qwen|llama|mistral|grok|openai|o[134])\b[^()]{0,60}(?:\([^()]{1,24}\))?$/i
+
+const RESTRICTION_PAREN_RE =
+  /\((?:strictly )?(?:read[- ]only|do not (?:edit|modify|write|commit|change)\b|n[ãa]o (?:edite|modifique|altere|escreva|fa[çc]a commit)\b|(?:estritamente )?somente(?:[- ]em)?[- ]leitura)[^()]{0,200}(?:\)|$)/gi
+
+const PERFORMING_READONLY_AUDIT_RE =
+  /(?:^|[,;:] ?|[—–] ?| - | )performing (?:a )?(?:strictly )?read[- ]only audit(?: of [^.,;\n]{1,120})?\.?(?=$|[.;\n])/gi
+
+const BOUNDED_READONLY_CLAUSE_RE =
+  /(?:^|[,;:] ?|[—–] ?| - )(?:(?:strictly )?read[- ]only|(?:estritamente )?somente(?:[- ]em)?[- ]leitura)(?=$|[,.;\n])/gi
+
+const BOUNDED_PROHIBITION_CLAUSE_RE =
+  /(^|[,;:] ?|[—–] ?| - )(?:do not (?:edit|modify|write|commit|change)\b|n[ãa]o (?:edite|modifique|altere|escreva|fa[çc]a commit)\b)[^,.;\n]{0,80}(?:[,;] ?(?:but|apenas|only|s[óo]) )?/gi
+
+const INLINE_READONLY_RE =
+  /\b(?:strictly read[- ]only|(?:estritamente )?somente(?:[- ]em)?[- ]leitura)\b/gi
+
+function trimTrailingPersonaPunct(input: string): string {
+  let end = input.length
+  while (end > 0) {
+    const ch = input[end - 1]
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === ',' ||
+      ch === ';' ||
+      ch === ':' ||
+      ch === '-' ||
+      ch === '—' ||
+      ch === '–'
+    ) {
+      end -= 1
+    } else if (ch === '.' && end >= 2 && input[end - 2] === ' ') {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  return input.slice(0, end)
+}
+
+function trimLeadingSeparator(input: string): { sep: string; rest: string } {
+  let i = 0
+  while (i < input.length && (input[i] === ' ' || input[i] === '\t')) i += 1
+  let sep = ''
+  if (i < input.length) {
+    const ch = input[i]
+    if (ch === '—' || ch === '–' || ch === '-' || ch === ':' || ch === ';' || ch === ',') {
+      sep = ch
+      i += 1
+    }
+  }
+  while (i < input.length && (input[i] === ' ' || input[i] === '\t')) i += 1
+  return { sep, rest: input.slice(i) }
+}
+
+function stripPersonaOperationalNoise(input: string): string {
+  let s = input.slice(0, MAX_PERSONA_CLEAN_INPUT_CHARS).replace(/\s+/g, ' ').trim()
+  if (MODEL_ONLY_RE.test(s)) {
+    return ''
+  }
+  s = s.replace(MODEL_PAREN_RE, ' ')
+  s = s.replace(RESTRICTION_PAREN_RE, ' ')
+  s = s.replace(/\s+/g, ' ').replace(/\s+([,;:])/g, '$1').trim()
+  s = s.replace(PERFORMING_READONLY_AUDIT_RE, '')
+  s = s.replace(BOUNDED_PROHIBITION_CLAUSE_RE, (_m, lead: string) => lead)
+  s = s.replace(BOUNDED_READONLY_CLAUSE_RE, '')
+  s = s.replace(INLINE_READONLY_RE, ' ')
+  s = s.replace(/\s+/g, ' ').replace(/\s+([,;:])/g, '$1').trim()
+  s = s.replace(TRAILING_MODEL_SUFFIX_RE, '').trim()
+  s = trimTrailingPersonaPunct(s)
+  return s
+}
+
+function cleanPersonaPreamble(raw: string): string {
+  const normalized = raw.slice(0, MAX_PERSONA_CLEAN_INPUT_CHARS).replace(/\s+/g, ' ').trim()
+  if (normalized.length < MIN_CLEAN_PERSONA_CHARS) {
+    return normalized
+  }
+
+  const agentRoleMatch = AGENT_LABEL_WITH_ROLE_RE.exec(normalized)
+  if (agentRoleMatch && agentRoleMatch[1]) {
+    const cleanedRole = stripPersonaOperationalNoise(agentRoleMatch[1])
+    const rawTail = normalized.slice(agentRoleMatch[0].length)
+    const { sep, rest } = trimLeadingSeparator(rawTail)
+    const cleanedTail = trimTrailingPersonaPunct(
+      stripPersonaOperationalNoise(rest).replace(/^[.\s]+/, '')
+    )
+    if (cleanedRole.length >= MIN_CLEAN_PERSONA_CHARS) {
+      if (cleanedTail.length >= MIN_CLEAN_PERSONA_CHARS) {
+        const joiner = sep === ':' ? ': ' : ' — '
+        return `${cleanedRole}${joiner}${cleanedTail}`
+      }
+      return cleanedRole
+    }
+  }
+
+  const prefixMatch = PERSONA_PREFIX_RE.exec(normalized)
+  if (!prefixMatch) {
+    return normalized
+  }
+
+  let candidate = normalized.slice(prefixMatch[0].length).trim()
+  for (let i = 0; i < 6; i += 1) {
+    const next = candidate.replace(INTRO_ADJECTIVE_RE, '').trim()
+    if (next === candidate) {
+      break
+    }
+    candidate = next
+  }
+
+  candidate = stripPersonaOperationalNoise(candidate)
+  if (candidate.length < MIN_CLEAN_PERSONA_CHARS) {
+    return normalized
+  }
+  return candidate
+}
+
 function extractBriefFromSingleText(raw: string): string {
   const stripped = stripEnvelopeBoilerplate(raw)
   if (stripped.length === 0) {
@@ -373,10 +510,11 @@ function extractBriefFromSingleText(raw: string): string {
     if (boilerplatePreambleLineRe.test(cleanedRaw)) {
       continue
     }
-    const cleaned = cleanedRaw.replace(boilerplatePreamblePrefixRe, '').trim()
-    if (cleaned.length < 3) {
+    const withoutPrefix = cleanedRaw.replace(boilerplatePreamblePrefixRe, '').trim()
+    if (withoutPrefix.length < 3) {
       continue
     }
+    const cleaned = cleanPersonaPreamble(withoutPrefix)
     // If very long single paragraph, prefer first sentence if it is substantive.
     if (cleaned.length > MAX_TASK_BRIEF_CHARS) {
       const sentenceMatch = /^(.{24,}?[.!?])(?:\s|$)/.exec(cleaned)

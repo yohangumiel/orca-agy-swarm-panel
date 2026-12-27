@@ -284,6 +284,122 @@ describe('subagents: helper parsing & phase mapping', () => {
     assert.equal(verbatimHeaderOnly, 'Fallback title')
   })
 
+  test('extractTaskBrief cleans EN/PT persona preambles while preserving OBJETIVO, direct tasks, and short-result fallback', () => {
+    // Pattern 1: Agent A with parenthesized role, em-dash/hyphen model suffix, and READ-ONLY clause
+    assert.equal(
+      extractTaskBrief(
+        'You are Agent A (Linear Requirements Auditor — Gemini 4 Neon), STRICTLY READ-ONLY.'
+      ),
+      'Linear Requirements Auditor'
+    )
+    assert.equal(
+      extractTaskBrief(
+        '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T16:00:00Z sender=parent-1 priority=HIGH content=You are Agent 2 (SQL Safety Reviewer - Claude Opus 5.5), STRICTLY READ-ONLY (do NOT edit files).\n</SYSTEM_MESSAGE>'
+      ),
+      'SQL Safety Reviewer'
+    )
+
+    // Pattern 2: Agent 3 with parenthesized role followed by "performing a strictly READ-ONLY audit..."
+    assert.equal(
+      extractTaskBrief(
+        "You are Agent 3 (Hostile Devil's Advocate / Clinical & Regression Critic — Gemini 4 Neon) performing a strictly READ-ONLY audit of the entire codebase."
+      ),
+      "Hostile Devil's Advocate / Clinical & Regression Critic"
+    )
+
+    // Pattern 3: "You are an independent cross-family ..." + model paren + READ-ONLY clause
+    assert.equal(
+      extractTaskBrief(
+        'You are an independent cross-family Adversarial Code Reviewer (Gemini 4 Neon), STRICTLY READ-ONLY (do NOT edit files, do not commit).'
+      ),
+      'Adversarial Code Reviewer'
+    )
+
+    // Pattern 4: "Act as a ...", "Você é um ...", and "Papel: ..." with restriction clauses
+    assert.equal(
+      extractTaskBrief(
+        'Act as a Senior Database Debugger investigating SQLite write locks.'
+      ),
+      'Senior Database Debugger investigating SQLite write locks.'
+    )
+    assert.equal(
+      extractTaskBrief(
+        'Act as a Senior Database Debugger (Claude Opus 5.5), STRICTLY READ-ONLY (do NOT edit files).'
+      ),
+      'Senior Database Debugger'
+    )
+    assert.equal(
+      extractTaskBrief(
+        'Você é um revisor de código focado em correção e vazamento de dados.'
+      ),
+      'revisor de código focado em correção e vazamento de dados.'
+    )
+    assert.equal(
+      extractTaskBrief(
+        'Papel: Revisor adversarial somente em leitura (NÃO edite arquivos nem faça commit).'
+      ),
+      'Revisor adversarial'
+    )
+    assert.equal(
+      extractTaskBrief(
+        'Papel: Auditor de contratos (STRICTLY READ-ONLY, do NOT edit files)'
+      ),
+      'Auditor de contratos'
+    )
+
+    // Regression (v0.9 review): real task clauses following role/prohibition must NOT be wiped
+    assert.equal(
+      extractTaskBrief('You are the reviewer: read-only audit of src/panel.ts for XSS'),
+      'reviewer: read-only audit of src/panel.ts for XSS'
+    )
+    assert.equal(
+      extractTaskBrief('Act as a senior engineer; do not modify tests, but refactor the parser'),
+      'senior engineer; refactor the parser'
+    )
+    assert.equal(
+      extractTaskBrief('Atue como o arquiteto - não edite nada, apenas proponha o plano de migração'),
+      'arquiteto - proponha o plano de migração'
+    )
+    assert.equal(
+      extractTaskBrief('You are agent W1 (frontend dev) — implement the dashboard with filters'),
+      'frontend dev — implement the dashboard with filters'
+    )
+
+    // Regression (v0.9 review): pathological punctuation runs stay linear-time (no ReDoS)
+    const t0 = Date.now()
+    const pathological = extractTaskBrief(`Role: ${', '.repeat(12_000)}real task`)
+    assert.ok(Date.now() - t0 < 200)
+    assert.ok(pathological.length > 0)
+
+    // Regression: explicit OBJETIVO / Goal still wins even if preceded by persona preamble
+    const personaWithObjective = [
+      'You are Agent A (Linear Requirements Auditor — Gemini 4 Neon), STRICTLY READ-ONLY.',
+      '',
+      '1. OBJETIVO',
+      'Verificar cobertura de parse_transcript_head_chunk em src/subagents.ts.'
+    ].join('\n')
+    assert.equal(
+      extractTaskBrief(personaWithObjective),
+      'Verificar cobertura de parse_transcript_head_chunk em src/subagents.ts.'
+    )
+
+    // Regression: direct task without persona preamble is untouched (including snake_case and read-only terms)
+    assert.equal(
+      extractTaskBrief(
+        'Audit parse_transcript_head_chunk for read-only cache eviction bugs.'
+      ),
+      'Audit parse_transcript_head_chunk for read-only cache eviction bugs.'
+    )
+
+    // Fallback safeguard: keep pre-cleanup string if aggressive stripping leaves < 4 chars
+    assert.equal(extractTaskBrief('You are a bot'), 'You are a bot')
+    assert.equal(extractTaskBrief('Papel: QA'), 'Papel: QA')
+    assert.equal(
+      extractTaskBrief('You are an independent strictly read-only.'),
+      'You are an independent strictly read-only.'
+    )
+  })
+
   test('mapSubagentPhase maps killed, running/busy/not_fully_idle, waiting, and idle/stopped accurately', () => {
     assert.deepEqual(
       mapSubagentPhase({

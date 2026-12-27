@@ -1,8 +1,11 @@
 import { assert, describe, test } from 'orca/testing'
 import type { BoardMessage, SwarmMember, SwarmPlan } from './protocol'
 import {
+  renderParallelDiagramCompactHtml,
   renderParallelDiagramSvg,
+  renderSoloDiagramCompactHtml,
   renderSoloDiagramSvg,
+  renderSwarmCycleDiagramCompactHtml,
   renderSwarmCycleDiagramSvg
 } from './flow-diagrams'
 
@@ -320,5 +323,228 @@ describe('renderSwarmCycleDiagramSvg', () => {
     assert.equal(rxss.legendHtml.includes('<script'), false)
     assert.ok(rxss.svgHtml.includes('&lt;script&gt;'))
     assert.ok(rxss.svgHtml.includes('&lt;svg/onload=alert(1)&gt;'))
+  })
+})
+
+describe('renderSoloDiagramCompactHtml', () => {
+  test('renders crisp HTML cards and pure SVG vertical connector for narrow sidebars', () => {
+    const html = renderSoloDiagramCompactHtml({ workspaceName: 'orca-agy-swarm-panel' })
+    assert.ok(html.includes('compact-flow-root is-solo'))
+    assert.ok(html.includes('Você'))
+    assert.ok(html.includes('Chat direto'))
+    assert.ok(html.includes('↓ prompt'))
+    assert.ok(html.includes('↑ resposta'))
+    assert.ok(html.includes('Agente único'))
+    assert.ok(html.includes('Single-agent chat'))
+    assert.ok(html.includes('compact-connector-svg'))
+    assert.ok(html.includes('orca-agy-swarm-panel'))
+  })
+
+  test('escapes XSS payloads in workspaceName', () => {
+    const html = renderSoloDiagramCompactHtml({
+      workspaceName: `<script>alert("xss")</script><img src=x onerror=alert(1)>`
+    })
+    assert.equal(html.includes('<script>'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.ok(html.includes('&lt;script&gt;'))
+  })
+})
+
+describe('renderParallelDiagramCompactHtml', () => {
+  test('renders Orchestrator, ↓ brief vs ↑ entrega badges, formatted models, and clickable data-jump-member cards', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working', model: 'gemini-4-neon-high' }),
+      makeMember({
+        name: 'coder-1',
+        role: 'coder',
+        phase: 'working',
+        model: 'gemini-4-neon-high',
+        taskBrief: 'Implementar renderizadores compactos'
+      }),
+      makeMember({
+        name: 'reviewer-2',
+        role: 'reviewer',
+        phase: 'waiting',
+        model: 'claude-opus-5-5-high',
+        taskBrief: 'Revisar diff de layout responsivo'
+      }),
+      makeMember({
+        name: 'research-3',
+        role: 'research',
+        phase: 'stopped',
+        killed: true,
+        model: 'gemini-4-carbon-high',
+        taskBrief: 'Mapear breakpoints do painel'
+      })
+    ]
+
+    const html = renderParallelDiagramCompactHtml(members, null, { isLive: true })
+    assert.ok(html.includes('Orchestrator'))
+    assert.ok(html.includes('1 rodando'))
+    assert.ok(html.includes('1 aguardando'))
+    assert.ok(html.includes('1 done'))
+    assert.ok(html.includes('só falam com o Orquestrador · isolados'))
+    assert.ok(html.includes('↓ brief'))
+    assert.ok(html.includes('↑ entrega'))
+    assert.ok(html.includes('Running'))
+    assert.ok(html.includes('Waiting'))
+    assert.ok(html.includes('Done'))
+    assert.ok(html.includes('Gemini 4 Neon · High'))
+    assert.ok(html.includes('Claude Opus 5.5 · High'))
+    assert.ok(html.includes('data-jump-member="orchestrator"'))
+    assert.ok(html.includes('data-jump-member="coder-1"'))
+    assert.ok(html.includes('data-jump-member="reviewer-2"'))
+    assert.ok(html.includes('data-jump-member="research-3"'))
+    assert.ok(html.includes('Implementar renderizadores compactos'))
+    assert.equal(html.includes('data-toggle-overview-parallel'), false)
+  })
+
+  test('respects showAll=false (all active + max 5 completed) vs showAll=true with toggle button', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working' }),
+      makeMember({ name: 'active-1', phase: 'working' }),
+      makeMember({ name: 'wait-1', phase: 'waiting' }),
+      ...Array.from({ length: 7 }, (_, i) =>
+        makeMember({ name: `done-${i + 1}`, phase: 'stopped', killed: true })
+      )
+    ]
+
+    const collapsed = renderParallelDiagramCompactHtml(members, null, { showAll: false })
+    assert.ok(collapsed.includes('data-jump-member="active-1"'))
+    assert.ok(collapsed.includes('data-jump-member="wait-1"'))
+    assert.ok(collapsed.includes('data-jump-member="done-5"'))
+    assert.equal(collapsed.includes('data-jump-member="done-6"'), false)
+    assert.equal(collapsed.includes('data-jump-member="done-7"'), false)
+    assert.ok(collapsed.includes('data-toggle-overview-parallel="true"'))
+    assert.ok(collapsed.includes('Mostrar todos (9)'))
+
+    const expanded = renderParallelDiagramCompactHtml(members, null, { showAll: true })
+    assert.ok(expanded.includes('data-jump-member="done-6"'))
+    assert.ok(expanded.includes('data-jump-member="done-7"'))
+    assert.ok(expanded.includes('data-toggle-overview-parallel="true"'))
+    assert.ok(expanded.includes('Mostrar menos'))
+
+    const forcedAllNoToggle = renderParallelDiagramCompactHtml(members, null, {
+      showAll: true,
+      hideOverflowToggle: true
+    })
+    assert.ok(forcedAllNoToggle.includes('data-jump-member="done-7"'))
+    assert.equal(forcedAllNoToggle.includes('data-toggle-overview-parallel'), false)
+  })
+
+  test('escapes XSS payloads and guards plan.tasks lookup with Object.hasOwn', () => {
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'toString',
+        role: 'worker',
+        phase: 'working',
+        model: '<svg onload=alert(1)>',
+        taskBrief: ''
+      }),
+      makeMember({
+        name: 'bad<img src=x onerror=alert(1)>',
+        role: '<script>x</script>',
+        phase: 'stopped',
+        killed: true,
+        taskBrief: '<script>alert("xss")</script>'
+      })
+    ]
+    const plan = makePlan({ tasks: { safeKey: 'Tarefa segura' } })
+    const html = renderParallelDiagramCompactHtml(members, plan)
+    assert.equal(html.includes('<script>'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.equal(html.includes('<svg onload='), false)
+    assert.equal(html.includes('function toString'), false)
+    assert.ok(html.includes('&lt;script&gt;'))
+    assert.ok(html.includes('&lt;svg onload=alert(1)&gt;'))
+  })
+})
+
+describe('renderSwarmCycleDiagramCompactHtml', () => {
+  test('renders coordinator, MURAL · N POSTS, up to 3 clickable data-jump-seq chips, cycle rail, and excludes parallel subagents', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'working', model: 'gemini-4-neon-high' }),
+      makeMember({
+        name: 'auditor-testes',
+        role: 'worker',
+        phase: 'working',
+        memberOrigin: 'swarm',
+        model: 'gemini-4-neon-high',
+        taskBrief: 'Validar cobertura de testes'
+      }),
+      makeMember({
+        name: 'revisor',
+        role: 'worker',
+        phase: 'waiting',
+        memberOrigin: 'swarm',
+        model: 'claude-opus-5-5-high',
+        taskBrief: 'Auditar edge cases XSS'
+      }),
+      makeMember({
+        name: 'subagent-parallel-9',
+        role: 'coder',
+        phase: 'working',
+        memberOrigin: 'parallel',
+        taskBrief: 'Não deve aparecer no ciclo Swarm'
+      })
+    ]
+
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', mentions: ['auditor-testes'], text: 'Começar auditoria' }),
+      makeMessage({ seq: 2, agent: 'auditor-testes', kind: 'message', mentions: ['revisor'], text: 'Rodada 1 pronta' }),
+      makeMessage({ seq: 3, agent: 'revisor', kind: 'message', mentions: ['auditor-testes'], text: 'Corrigir caso B1' }),
+      makeMessage({ seq: 4, agent: 'auditor-testes', kind: 'done', mentions: ['coordinator'], text: 'Tudo verde' }),
+      makeMessage({ seq: 5, agent: 'revisor', kind: 'done', mentions: ['coordinator'], text: 'Aprovado' })
+    ]
+
+    const html = renderSwarmCycleDiagramCompactHtml(members, messages, null, {
+      isLive: true,
+      totalMessageCount: 7
+    })
+
+    assert.ok(html.includes('@coordinator'))
+    assert.ok(html.includes('MURAL · 7 POSTS'))
+    assert.ok(html.includes('⇄ debate em ciclo'))
+    assert.ok(html.includes('compact-cycle-rail'))
+    assert.ok(html.includes('data-jump-member="auditor-testes"'))
+    assert.ok(html.includes('data-jump-member="revisor"'))
+    assert.equal(html.includes('subagent-parallel-9'), false)
+    assert.ok(html.includes('data-jump-seq="5"'))
+    assert.ok(html.includes('data-jump-seq="4"'))
+    assert.ok(html.includes('data-jump-seq="3"'))
+    assert.ok(html.includes('#5 @revisor → @coordinator'))
+    assert.ok(html.includes('#4 @auditor-testes ⇄ @coordinator (2×)'))
+    assert.ok(html.includes('#3 @revisor ⇄ @auditor-testes (2×)'))
+    assert.ok(html.includes('Gemini 4 Neon · High'))
+    assert.ok(html.includes('Claude Opus 5.5 · High'))
+    assert.ok(html.includes('agentes revisam entre si no mural'))
+
+    // Never more than 3 exchange chips
+    const chipMatches = html.match(/class="compact-exchange-chip(?:\s|")/g) ?? []
+    assert.ok(chipMatches.length <= 3)
+    assert.equal(chipMatches.length, 3)
+  })
+
+  test('escapes XSS payloads and ignores prototype keys in plan.tasks', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator' }),
+      makeMember({ name: 'toString', role: 'worker', taskBrief: '' }),
+      makeMember({ name: '<script>evil</script>', role: 'worker', taskBrief: '<img src=x onerror=alert(1)>' })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({
+        seq: 5,
+        agent: '<script>evil</script>',
+        mentions: ['coordinator'],
+        text: '<svg/onload=alert(1)>'
+      })
+    ]
+    const plan = makePlan({ tasks: { regular: 'ok' } })
+    const html = renderSwarmCycleDiagramCompactHtml(members, messages, plan)
+    assert.equal(html.includes('<script'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.equal(html.includes('<svg/'), false)
+    assert.equal(html.includes('function toString'), false)
+    assert.ok(html.includes('&lt;script&gt;'))
   })
 })

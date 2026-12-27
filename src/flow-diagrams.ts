@@ -3,7 +3,7 @@
 // Zero DOM dependencies and zero network requests so every helper is unit-testable.
 import type { BoardMessage, SwarmMember, SwarmPlan } from './protocol'
 import { classifyMemberPhase, escapeHtml, formatModelLabel } from './panel-format'
-import { isCoordinatorBee, pickBeePalette, renderBeeSvgGroup } from './bee-sprites'
+import { isCoordinatorBee, pickBeePalette, renderBeeAvatarSvg, renderBeeSvgGroup } from './bee-sprites'
 import { summarizeBubbleText } from './stage-sim'
 
 export interface SoloDiagramOptions {
@@ -11,10 +11,20 @@ export interface SoloDiagramOptions {
   idPrefix?: string
 }
 
+export interface SoloCompactDiagramOptions {
+  workspaceName?: string
+}
+
 export interface ParallelDiagramOptions {
   isLive?: boolean
   idPrefix?: string
   maxCards?: number
+}
+
+export interface ParallelCompactDiagramOptions {
+  isLive?: boolean
+  showAll?: boolean
+  hideOverflowToggle?: boolean
 }
 
 export interface ParallelDiagramResult {
@@ -28,6 +38,11 @@ export interface SwarmCycleDiagramOptions {
   isLive?: boolean
   idPrefix?: string
   maxWorkers?: number
+  totalMessageCount?: number
+}
+
+export interface SwarmCompactDiagramOptions {
+  isLive?: boolean
   totalMessageCount?: number
 }
 
@@ -1165,4 +1180,549 @@ export function renderSwarmCycleDiagramSvg(
     legendHtml,
     latestExchangeText
   }
+}
+
+function formatCompactPhaseLabel(phase: 'working' | 'waiting' | 'done' | 'unknown'): string {
+  if (phase === 'working') return 'Running'
+  if (phase === 'waiting') return 'Waiting'
+  if (phase === 'done') return 'Done'
+  return 'Idle'
+}
+
+function renderVerticalDualArrowSvg(leftColor: string, rightColor: string): string {
+  return [
+    '<svg class="compact-connector-svg" viewBox="0 0 28 24" width="28" height="24" fill="none" aria-hidden="true">',
+    `<line x1="9" y1="2" x2="9" y2="19" stroke="${leftColor}" stroke-width="1.8" stroke-linecap="round"/>`,
+    `<path d="M5.5 16.5 L9 21 L12.5 16.5" stroke="${leftColor}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+    `<line x1="19" y1="22" x2="19" y2="5" stroke="${rightColor}" stroke-width="1.8" stroke-linecap="round"/>`,
+    `<path d="M15.5 7.5 L19 3 L22.5 7.5" stroke="${rightColor}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+    '</svg>'
+  ].join('')
+}
+
+/**
+ * Renders a crisp, readable HTML+SVG Solo mode diagram designed for narrow
+ * sidebars (`< 440px`, down to `219px`): native HTML cards + pure SVG vertical connector.
+ */
+export function renderSoloDiagramCompactHtml(options?: SoloCompactDiagramOptions): string {
+  const wsName = options?.workspaceName?.trim() || ''
+  const wsCaption = wsName
+    ? `<div class="compact-flow-caption" title="${escapeHtml(wsName)}">${escapeHtml(truncateLine(wsName, 44))}</div>`
+    : ''
+
+  return [
+    '<div class="compact-flow-root is-solo" role="region" aria-label="Modo Solo: chat direto entre Você e Agente único">',
+    '<div class="compact-flow-node is-solo-user">',
+    '<div class="compact-node-top">',
+    '<span class="compact-node-title">Você</span>',
+    '<span class="compact-node-sub">Chat direto</span>',
+    '</div>',
+    '</div>',
+    '<div class="compact-flow-connector">',
+    renderVerticalDualArrowSvg('#94a3b8', '#94a3b8'),
+    '<div class="compact-connector-meta">',
+    '<span class="compact-connector-pills"><span class="compact-dir-badge is-neutral">↓ prompt</span><span class="compact-dir-badge is-neutral">↑ resposta</span></span>',
+    '</div>',
+    '</div>',
+    '<div class="compact-flow-node is-solo-agent">',
+    '<div class="compact-node-top">',
+    `<span class="compact-node-avatar">${renderBeeAvatarSvg('solo-agent', 'worker', { size: 22 })}</span>`,
+    '<div class="compact-node-heading">',
+    '<span class="compact-node-title">Agente único</span>',
+    '<span class="compact-node-sub">Single-agent chat</span>',
+    '</div>',
+    '</div>',
+    '</div>',
+    wsCaption,
+    '</div>'
+  ].join('')
+}
+
+/**
+ * Renders a crisp, readable HTML+SVG Parallel (1→N Fan-out) diagram for narrow
+ * sidebars (`< 440px`, down to `219px`):
+ * - Golden Orchestrator card on top;
+ * - Pure vertical SVG connector (`↓ brief` blue / `↑ entrega` green) with `"isolados"` note;
+ * - Native HTML subagent cards (zero horizontal lines between cards), clickable via `data-jump-member`.
+ */
+export function renderParallelDiagramCompactHtml(
+  members: readonly SwarmMember[],
+  plan: SwarmPlan | null,
+  options?: ParallelCompactDiagramOptions
+): string {
+  const isLive = Boolean(options?.isLive)
+  const showAll = Boolean(options?.showAll)
+
+  const orchestrator = members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
+  const rawSubagents = members.filter((m) => m !== orchestrator)
+
+  const classified = rawSubagents.map((member, index) => ({
+    member,
+    phase: classifyMemberPhase(member),
+    index
+  }))
+
+  let workingCount = 0
+  let waitingCount = 0
+  let doneCount = 0
+  for (const item of classified) {
+    if (item.phase === 'working') workingCount += 1
+    else if (item.phase === 'waiting') waitingCount += 1
+    else if (item.phase === 'done') doneCount += 1
+  }
+
+  const sorted = [...classified].sort((a, b) => {
+    const diff = phasePriority(a.phase) - phasePriority(b.phase)
+    if (diff !== 0) return diff
+    if (b.member.lastReadSeq !== a.member.lastReadSeq) {
+      return b.member.lastReadSeq - a.member.lastReadSeq
+    }
+    return a.index - b.index
+  })
+
+  const activeItems = sorted.filter((i) => i.phase === 'working' || i.phase === 'waiting')
+  const inactiveItems = sorted.filter((i) => i.phase !== 'working' && i.phase !== 'waiting')
+  const maxInactivePreview = 5
+  const visible = showAll
+    ? [...activeItems, ...inactiveItems]
+    : [...activeItems, ...inactiveItems.slice(0, maxInactivePreview)]
+  const hasHiddenToggle =
+    !options?.hideOverflowToggle && inactiveItems.length > maxInactivePreview
+  const totalAgents = rawSubagents.length
+
+  const orchName = orchestrator?.name || 'orchestrator'
+  const orchModel = formatModelLabel(orchestrator?.model || '')
+  const countParts: string[] = []
+  if (workingCount > 0) countParts.push(`${workingCount} rodando`)
+  if (waitingCount > 0) countParts.push(`${waitingCount} aguardando`)
+  countParts.push(`${doneCount} done`)
+  const orchCountsText = totalAgents > 0 ? countParts.join(' · ') : '0 agentes'
+
+  const orchInner = [
+    '<div class="compact-node-top">',
+    `<span class="compact-node-avatar">${renderBeeAvatarSvg(orchName, 'coordinator', {
+      size: 22,
+      activeDot: isLive && workingCount > 0
+    })}</span>`,
+    '<div class="compact-node-heading">',
+    '<span class="compact-node-title">Orchestrator</span>',
+    `<span class="compact-node-sub">${escapeHtml(orchCountsText)}</span>`,
+    '</div>',
+    '</div>',
+    orchModel
+      ? `<div class="compact-node-meta"><span class="model-badge" title="${escapeHtml(orchModel)}">${escapeHtml(orchModel)}</span></div>`
+      : ''
+  ].join('')
+
+  const orchestratorCardHtml = orchestrator
+    ? `<button type="button" class="compact-flow-node is-orchestrator" data-jump-member="${escapeHtml(orchName)}" title="Open Live Transcript for @${escapeHtml(orchName)}">${orchInner}</button>`
+    : `<div class="compact-flow-node is-orchestrator">${orchInner}</div>`
+
+  const connectorHtml = [
+    '<div class="compact-flow-connector">',
+    renderVerticalDualArrowSvg('#38bdf8', '#4ade80'),
+    '<div class="compact-connector-meta">',
+    '<span class="compact-connector-pills">',
+    '<span class="compact-dir-badge is-brief">↓ brief</span>',
+    '<span class="compact-dir-badge is-delivery">↑ entrega</span>',
+    '</span>',
+    '<span class="compact-connector-note">só falam com o Orquestrador · isolados</span>',
+    '</div>',
+    '</div>'
+  ].join('')
+
+  const cardsHtml =
+    visible.length === 0
+      ? '<div class="compact-flow-empty">Nenhum subagente paralelo registrado ainda</div>'
+      : visible
+          .map(({ member, phase }) => {
+            const isDone = phase === 'done'
+            const isWorking = phase === 'working'
+            const isWaiting = phase === 'waiting'
+            const statusLabel = formatCompactPhaseLabel(phase)
+            const dirBadgeHtml = isDone
+              ? '<span class="compact-dir-badge is-delivery">↑ entrega</span>'
+              : isWorking || isWaiting
+                ? '<span class="compact-dir-badge is-brief">↓ brief</span>'
+                : '<span class="compact-dir-badge is-neutral">↓ brief</span>'
+
+            const rawBrief =
+              member.taskBrief?.trim() || getSafePlanTask(plan, member.name)
+            const briefText = rawBrief
+              ? summarizeBubbleText(rawBrief, 140)
+              : isDone
+                ? 'Tarefa concluída · entregue ao Orquestrador'
+                : 'Executando tarefa · isolado dos pares'
+
+            const modelLabel = formatModelLabel(member.model || '')
+            const roleTrim = (member.role || '').trim()
+            const roleLower = roleTrim.toLowerCase()
+            const hasSpecificRole =
+              Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
+            const handleLabel = hasSpecificRole ? `${roleTrim} · @${member.name}` : `@${member.name}`
+
+            const titleText = rawBrief ? `${member.name} — ${rawBrief}` : member.name
+
+            return [
+              `<button type="button" class="compact-flow-node is-parallel is-${phase}" data-jump-member="${escapeHtml(member.name)}" title="${escapeHtml(titleText)}">`,
+              '<div class="compact-node-top">',
+              `<span class="compact-node-avatar">${renderBeeAvatarSvg(member.name, member.role || 'worker', {
+                size: 20,
+                retired: isDone,
+                activeDot: isLive && isWorking
+              })}</span>`,
+              dirBadgeHtml,
+              `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
+              '</div>',
+              `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
+              '<div class="compact-node-meta">',
+              `<span class="compact-node-handle" title="${escapeHtml(handleLabel)}">${escapeHtml(handleLabel)}</span>`,
+              modelLabel
+                ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>`
+                : '',
+              '</div>',
+              '</button>'
+            ].join('')
+          })
+          .join('')
+
+  const toggleBtnHtml = hasHiddenToggle
+    ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${showAll ? 'Mostrar menos' : `Mostrar todos (${totalAgents})`}</button>`
+    : ''
+
+  return [
+    `<div class="compact-flow-root is-parallel" role="region" aria-label="Desenho compacto Parallel Fan-out com ${totalAgents} agentes independentes">`,
+    orchestratorCardHtml,
+    connectorHtml,
+    `<div class="compact-flow-list">${cardsHtml}</div>`,
+    toggleBtnHtml,
+    '</div>'
+  ].join('')
+}
+
+/**
+ * Renders a crisp, readable HTML+SVG Swarm Collaborative Cycle diagram for narrow
+ * sidebars (`< 440px`, down to `219px`):
+ * - Golden `@coordinator` card on top;
+ * - Vertical `⇄` connector into a central `MURAL · N POSTS · ⇄ debate em ciclo` bar
+ *   with up to 3 clickable exchange chips (`data-jump-seq`);
+ * - Left amber/blue `.compact-cycle-rail` connecting clickable Swarm worker cards
+ *   (strictly excluding `memberOrigin === 'parallel'`).
+ */
+export function renderSwarmCycleDiagramCompactHtml(
+  members: readonly SwarmMember[],
+  messages: readonly BoardMessage[],
+  plan: SwarmPlan | null,
+  options?: SwarmCompactDiagramOptions
+): string {
+  const isLive = Boolean(options?.isLive)
+  const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
+
+  // Scope strictly to Swarm members (never include parallel subagents in hybrid runs)
+  const parallelLower = new Set<string>()
+  for (const m of members) {
+    if (m.memberOrigin === 'parallel') {
+      parallelLower.add(m.name.toLowerCase())
+    }
+  }
+
+  const swarmOnlyMembers = members.filter((m) => m.memberOrigin !== 'parallel')
+  const coordinatorMember =
+    swarmOnlyMembers.find((m) => isOrchestratorOrCoordinator(m)) ??
+    members.find((m) => isOrchestratorOrCoordinator(m)) ??
+    null
+
+  const workerList: SwarmMember[] = swarmOnlyMembers.filter((m) => m !== coordinatorMember)
+  const knownLower = new Set<string>()
+  if (coordinatorMember) knownLower.add(coordinatorMember.name.toLowerCase())
+  knownLower.add('coordinator')
+  knownLower.add('orchestrator')
+  for (const w of workerList) {
+    knownLower.add(w.name.toLowerCase())
+  }
+
+  for (const msg of sortedMessages) {
+    const agent = msg.agent.trim()
+    const lower = agent.toLowerCase()
+    if (!agent || knownLower.has(lower) || parallelLower.has(lower) || BROADCAST_TARGETS.has(lower)) {
+      continue
+    }
+    knownLower.add(lower)
+    workerList.push({
+      name: agent,
+      conversationId: '',
+      role: 'worker',
+      phase: 'unknown',
+      wakeMode: '',
+      model: '',
+      workspaceMode: 'inherit',
+      workspacePath: null,
+      waitSince: 0,
+      lastReadSeq: msg.seq,
+      killed: false
+    })
+  }
+
+  const coordResolved: SwarmMember = coordinatorMember ?? {
+    name: 'coordinator',
+    conversationId: '',
+    role: 'coordinator',
+    phase: isLive ? 'working' : 'unknown',
+    wakeMode: '',
+    model: '',
+    workspaceMode: 'inherit',
+    workspacePath: null,
+    waitSince: 0,
+    lastReadSeq: 0,
+    killed: false
+  }
+
+  const coordId = coordResolved.name
+  const coordPhase = classifyMemberPhase(coordResolved)
+  const coordModel = formatModelLabel(coordResolved.model || '')
+
+  const memberNameByLower = new Map<string, string>()
+  memberNameByLower.set('coordinator', coordId)
+  memberNameByLower.set('orchestrator', coordId)
+  memberNameByLower.set(coordId.toLowerCase(), coordId)
+  for (const w of workerList) {
+    memberNameByLower.set(w.name.toLowerCase(), w.name)
+  }
+
+  const activityCounts = new Map<string, number>()
+  const latestMsgByAgent = new Map<string, BoardMessage>()
+  const directedEdges = new Map<
+    string,
+    { from: string; to: string; count: number; lastSeq: number; lastKind: BoardMessage['kind'] }
+  >()
+
+  for (const msg of sortedMessages) {
+    const fromLower = msg.agent.trim().toLowerCase()
+    const fromName = memberNameByLower.get(fromLower)
+    if (fromLower) {
+      activityCounts.set(fromLower, (activityCounts.get(fromLower) ?? 0) + 1)
+      latestMsgByAgent.set(fromLower, msg)
+    }
+    if (!fromName) continue
+
+    const isFromCoord = fromName.toLowerCase() === coordId.toLowerCase()
+    const resolvedTargets: string[] = []
+    const seenTargets = new Set<string>()
+    for (const rawTarget of msg.mentions) {
+      const cleaned = rawTarget.trim()
+      const lower = cleaned.toLowerCase()
+      if (!cleaned || BROADCAST_TARGETS.has(lower)) continue
+      const targetName = memberNameByLower.get(lower)
+      if (!targetName || targetName.toLowerCase() === fromName.toLowerCase() || seenTargets.has(targetName)) {
+        continue
+      }
+      seenTargets.add(targetName)
+      resolvedTargets.push(targetName)
+      activityCounts.set(targetName.toLowerCase(), (activityCounts.get(targetName.toLowerCase()) ?? 0) + 1)
+    }
+
+    if (resolvedTargets.length === 0 && !isFromCoord) {
+      resolvedTargets.push(coordId)
+    }
+
+    for (const targetName of resolvedTargets) {
+      const key = `${fromName}->${targetName}`
+      const existing = directedEdges.get(key)
+      if (existing) {
+        existing.count += 1
+        existing.lastSeq = msg.seq
+        existing.lastKind = msg.kind
+      } else {
+        directedEdges.set(key, {
+          from: fromName,
+          to: targetName,
+          count: 1,
+          lastSeq: msg.seq,
+          lastKind: msg.kind
+        })
+      }
+    }
+  }
+
+  // Group directed edges into up to 3 concise, clickable exchange chips (merging A<->B into A ⇄ B)
+  interface CompactExchangeChip {
+    from: string
+    to: string
+    bidirectional: boolean
+    count: number
+    lastSeq: number
+    lastKind: BoardMessage['kind']
+  }
+
+  const chips: CompactExchangeChip[] = []
+  const visitedPairs = new Set<string>()
+  let bidirectionalPairs = 0
+
+  for (const edge of directedEdges.values()) {
+    const rev = directedEdges.get(`${edge.to}->${edge.from}`)
+    if (rev) {
+      const pairKey = [edge.from, edge.to].sort().join('<->')
+      if (visitedPairs.has(pairKey)) continue
+      visitedPairs.add(pairKey)
+      bidirectionalPairs += 1
+      const latest = edge.lastSeq >= rev.lastSeq ? edge : rev
+      chips.push({
+        from: latest.from,
+        to: latest.to,
+        bidirectional: true,
+        count: edge.count + rev.count,
+        lastSeq: latest.lastSeq,
+        lastKind: latest.lastKind
+      })
+    } else {
+      chips.push({
+        from: edge.from,
+        to: edge.to,
+        bidirectional: false,
+        count: edge.count,
+        lastSeq: edge.lastSeq,
+        lastKind: edge.lastKind
+      })
+    }
+  }
+
+  chips.sort((a, b) => b.lastSeq - a.lastSeq)
+  const topChips = chips.slice(0, 3)
+
+  const rankedWorkers = workerList
+    .map((member, index) => ({
+      member,
+      phase: classifyMemberPhase(member),
+      activity: activityCounts.get(member.name.toLowerCase()) ?? 0,
+      index
+    }))
+    .sort((a, b) => {
+      const pDiff = phasePriority(a.phase) - phasePriority(b.phase)
+      if (pDiff !== 0) return pDiff
+      if (b.activity !== a.activity) return b.activity - a.activity
+      return a.index - b.index
+    })
+
+  const postCount =
+    typeof options?.totalMessageCount === 'number' && Number.isFinite(options.totalMessageCount)
+      ? Math.max(sortedMessages.length, Math.round(options.totalMessageCount))
+      : sortedMessages.length
+  const muralTitle = `MURAL · ${postCount} ${postCount === 1 ? 'POST' : 'POSTS'}`
+  const muralSub =
+    bidirectionalPairs > 0
+      ? '⇄ debate em ciclo'
+      : postCount > 0
+        ? '⇄ mural em ciclo'
+        : 'aguardando posts'
+
+  const coordInner = [
+    '<div class="compact-node-top">',
+    `<span class="compact-node-avatar">${renderBeeAvatarSvg(coordId, 'coordinator', {
+      size: 22,
+      activeDot: isLive && coordPhase === 'working'
+    })}</span>`,
+    '<div class="compact-node-heading">',
+    `<span class="compact-node-title">@${escapeHtml(coordId)}</span>`,
+    `<span class="compact-node-sub">${escapeHtml(coordModel || 'Coordinator')}</span>`,
+    '</div>',
+    '</div>'
+  ].join('')
+
+  const coordCardHtml = coordinatorMember
+    ? `<button type="button" class="compact-flow-node is-orchestrator" data-jump-member="${escapeHtml(coordId)}" title="Open Live Transcript for @${escapeHtml(coordId)}">${coordInner}</button>`
+    : `<div class="compact-flow-node is-orchestrator">${coordInner}</div>`
+
+  const connectorHtml = [
+    '<div class="compact-flow-connector is-cycle">',
+    renderVerticalDualArrowSvg('#f59e0b', '#60a5fa'),
+    '<span class="compact-cycle-symbol" aria-hidden="true">⇄</span>',
+    '</div>'
+  ].join('')
+
+  const chipsHtml =
+    topChips.length > 0
+      ? `<div class="compact-exchange-chips">${topChips
+          .map((chip) => {
+            const arrow = chip.bidirectional ? '⇄' : '→'
+            const countSuffix = chip.count > 1 ? ` (${chip.count}×)` : ''
+            const label = `#${chip.lastSeq} @${truncateLine(chip.from, 14)} ${arrow} @${truncateLine(chip.to, 14)}${countSuffix}`
+            const chipCls = chip.bidirectional
+              ? 'is-bidir'
+              : chip.lastKind === 'done'
+                ? 'is-done'
+                : ''
+            return `<button type="button" class="compact-exchange-chip ${chipCls}" data-jump-seq="${chip.lastSeq}" title="Ir para #${chip.lastSeq} no Board">${escapeHtml(label)}</button>`
+          })
+          .join('')}</div>`
+      : ''
+
+  const muralBarHtml = [
+    '<div class="compact-mural-bar">',
+    '<div class="compact-mural-head">',
+    `<span class="compact-mural-title">${escapeHtml(muralTitle)}</span>`,
+    `<span class="compact-mural-sub">${escapeHtml(muralSub)}</span>`,
+    '</div>',
+    chipsHtml,
+    '</div>'
+  ].join('')
+
+  const workersHtml =
+    rankedWorkers.length === 0
+      ? '<div class="compact-flow-empty">Aguardando workers entrarem no ciclo</div>'
+      : `<div class="compact-cycle-rail">${rankedWorkers
+          .map(({ member, phase }) => {
+            const isDone = phase === 'done'
+            const isWorking = phase === 'working'
+            const statusLabel = formatCompactPhaseLabel(phase)
+            const modelLabel = formatModelLabel(member.model || '')
+            const lastMsg = latestMsgByAgent.get(member.name.toLowerCase())
+            const rawBrief =
+              member.taskBrief?.trim() ||
+              getSafePlanTask(plan, member.name) ||
+              (lastMsg ? summarizeBubbleText(lastMsg.text, 120) : '')
+            const briefText = rawBrief || (isDone ? 'Concluído' : 'No mural do enxame')
+            const seqLabel = lastMsg ? `#${lastMsg.seq}` : ''
+
+            return [
+              '<div class="compact-rail-item">',
+              '<span class="compact-rail-mark" aria-hidden="true">⇄</span>',
+              `<button type="button" class="compact-flow-node is-swarm is-${phase}" data-jump-member="${escapeHtml(member.name)}" title="@${escapeHtml(member.name)} — ${escapeHtml(briefText)}">`,
+              '<div class="compact-node-top">',
+              `<span class="compact-node-avatar">${renderBeeAvatarSvg(member.name, member.role || 'worker', {
+                size: 20,
+                retired: isDone,
+                activeDot: isLive && isWorking
+              })}</span>`,
+              `<span class="compact-node-title">@${escapeHtml(member.name)}</span>`,
+              `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
+              '</div>',
+              `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
+              modelLabel || seqLabel
+                ? [
+                    '<div class="compact-node-meta">',
+                    modelLabel
+                      ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>`
+                      : '<span></span>',
+                    seqLabel ? `<span class="compact-node-seq">${escapeHtml(seqLabel)}</span>` : '',
+                    '</div>'
+                  ].join('')
+                : '',
+              '</button>',
+              '</div>'
+            ].join('')
+          })
+          .join('')}</div>`
+
+  const legendHtml =
+    '<div class="compact-flow-legend">⇄ debate em ciclo · agentes revisam entre si no mural</div>'
+
+  return [
+    `<div class="compact-flow-root is-swarm" role="region" aria-label="Desenho compacto Swarm Ciclo Colaborativo com ${rankedWorkers.length} workers e ${postCount} posts">`,
+    coordCardHtml,
+    connectorHtml,
+    muralBarHtml,
+    workersHtml,
+    legendHtml,
+    '</div>'
+  ].join('')
 }

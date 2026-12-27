@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Live Google Antigravity monitor for Orca distinguishing Swarm (Hive/Mentions + Board), Parallel subagents (Fan-out), Solo chats, and an interactive 2D Room.",
   "author": {
     "name": "437204933",

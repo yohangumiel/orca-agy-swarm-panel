@@ -48,8 +48,11 @@ import {
 import { StageSimulation, summarizeBubbleText } from './stage-sim'
 import type { StageActor } from './stage-sim'
 import {
+  renderParallelDiagramCompactHtml,
   renderParallelDiagramSvg,
+  renderSoloDiagramCompactHtml,
   renderSoloDiagramSvg,
+  renderSwarmCycleDiagramCompactHtml,
   renderSwarmCycleDiagramSvg
 } from './flow-diagrams'
 
@@ -95,6 +98,8 @@ interface PanelUiState {
   expandedThreadIds: Set<string>
   overviewShowAllParallel: boolean
   overviewDiagramLayer: OverviewDiagramLayer
+  isCompactOverview: boolean
+  diagramModalOpen: boolean
   // Board state
   filterAgent: string
   filterKind: BoardKindFilter
@@ -136,6 +141,7 @@ interface PanelUiState {
   lastBoardFiltersSignature: string
   lastBoardListSignature: string
   lastGraphSvgSignature: string
+  lastDiagramModalSignature: string
   transcripts: Map<string, TranscriptCacheEntry>
   screenshots: Map<string, ScreenshotCacheEntry>
 }
@@ -211,6 +217,7 @@ interface PanelDomRefs {
   roomCanvas: HTMLCanvasElement
   roomFooter: HTMLElement
   lightbox: HTMLElement
+  diagramModal: HTMLElement
 }
 
 const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members', 'graph', 'room']
@@ -605,15 +612,16 @@ select:focus-visible,
   background: color-mix(in srgb, var(--orca-foreground) 6%, transparent);
 }
 
-/* Underline top-level tab bar (compact for 240-320px sidebars) */
+/* Underline top-level tab bar (scrollable without cut-off down to 219px) */
 .tabs-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   padding: 0 12px;
   border-bottom: 1px solid var(--agy-border);
   overflow-x: auto;
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 }
 
 .tabs-bar::-webkit-scrollbar {
@@ -635,6 +643,18 @@ select:focus-visible,
   white-space: nowrap;
   flex-shrink: 0;
   transition: color 120ms ease, border-color 120ms ease;
+}
+
+@media (max-width: 300px) {
+  .tabs-bar {
+    gap: 10px;
+    padding: 0 8px;
+  }
+
+  .tab-btn {
+    padding: 6px 1px 7px;
+    font-size: 11px;
+  }
 }
 
 .tab-btn:hover {
@@ -664,6 +684,7 @@ select:focus-visible,
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -886,7 +907,7 @@ select:focus-visible,
   max-height: 226px;
 }
 
-/* v0.8.0 Architecture Flow Diagrams (Solo / Parallel / Swarm / Hybrid) */
+/* v0.8.0 / v0.9.0 Architecture Flow Diagrams (Solo / Parallel / Swarm / Hybrid) */
 .flow-diagram-box {
   background: color-mix(in srgb, var(--orca-background, #0d1016) 82%, transparent);
   border: 1px solid var(--agy-border);
@@ -894,6 +915,413 @@ select:focus-visible,
   padding: 8px;
   overflow: hidden;
   width: 100%;
+}
+
+.flow-diagram-box.is-compact {
+  padding: 7px;
+  overflow: visible;
+}
+
+.diagram-zoom-btn {
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.compact-flow-root {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.compact-flow-node {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--agy-border);
+  background: var(--agy-surface);
+  color: var(--orca-foreground);
+  text-align: left;
+  min-width: 0;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+button.compact-flow-node:hover {
+  border-color: color-mix(in srgb, var(--agy-blue) 58%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-foreground) 4%, var(--agy-surface));
+}
+
+.compact-flow-node.is-orchestrator {
+  border-color: color-mix(in srgb, var(--agy-amber) 45%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-amber) 9%, var(--agy-surface));
+}
+
+button.compact-flow-node.is-orchestrator:hover {
+  border-color: var(--agy-amber);
+}
+
+.compact-flow-node.is-parallel,
+.compact-flow-node.is-swarm {
+  border-left-width: 3px;
+}
+
+.compact-flow-node.is-working {
+  border-left-color: var(--agy-blue);
+}
+
+.compact-flow-node.is-waiting {
+  border-left-color: var(--agy-amber);
+}
+
+.compact-flow-node.is-done {
+  border-left-color: var(--agy-green);
+}
+
+.compact-flow-node.is-unknown {
+  border-left-color: var(--agy-muted);
+}
+
+.compact-node-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.compact-node-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.compact-node-heading {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.compact-node-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compact-node-sub {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compact-node-status {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.compact-node-brief {
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--orca-foreground);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.compact-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.compact-node-handle {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.compact-node-seq {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.compact-flow-connector {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 6px;
+  min-width: 0;
+}
+
+.compact-flow-connector.is-cycle {
+  justify-content: center;
+  gap: 6px;
+  padding: 1px 4px;
+}
+
+.compact-connector-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.compact-connector-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.compact-connector-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.compact-connector-note {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.compact-dir-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.compact-dir-badge.is-brief {
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+  border: 1px solid color-mix(in srgb, var(--agy-blue) 35%, transparent);
+}
+
+.compact-dir-badge.is-delivery {
+  background: var(--agy-green-soft);
+  color: var(--agy-green);
+  border: 1px solid color-mix(in srgb, var(--agy-green) 38%, transparent);
+}
+
+.compact-dir-badge.is-neutral {
+  background: color-mix(in srgb, var(--orca-foreground) 7%, transparent);
+  color: var(--agy-muted);
+  border: 1px solid var(--agy-border);
+}
+
+.compact-cycle-symbol {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--agy-amber);
+}
+
+.compact-flow-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.compact-mural-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--agy-amber) 42%, transparent);
+  background: color-mix(in srgb, var(--agy-amber) 9%, var(--agy-surface));
+  min-width: 0;
+}
+
+.compact-mural-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.compact-mural-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--agy-amber);
+}
+
+.compact-mural-sub {
+  font-size: 10.5px;
+  color: var(--orca-foreground);
+}
+
+.compact-exchange-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.compact-exchange-chip {
+  display: block;
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--agy-blue) 38%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-background, #111318) 70%, transparent);
+  color: var(--agy-blue);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.compact-exchange-chip:hover {
+  border-color: var(--agy-blue);
+  background: var(--agy-blue-soft);
+}
+
+.compact-exchange-chip.is-bidir {
+  color: var(--agy-amber);
+  border-color: color-mix(in srgb, var(--agy-amber) 45%, var(--agy-border));
+}
+
+.compact-exchange-chip.is-bidir:hover {
+  border-color: var(--agy-amber);
+  background: var(--agy-amber-soft);
+}
+
+.compact-exchange-chip.is-done {
+  color: var(--agy-green);
+  border-color: color-mix(in srgb, var(--agy-green) 45%, var(--agy-border));
+}
+
+.compact-exchange-chip.is-done:hover {
+  border-color: var(--agy-green);
+  background: var(--agy-green-soft);
+}
+
+.compact-cycle-rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-left: 16px;
+  margin-left: 4px;
+  border-left: 2px solid color-mix(in srgb, var(--agy-amber) 60%, var(--agy-blue));
+  min-width: 0;
+}
+
+.compact-rail-item {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.compact-rail-mark {
+  position: absolute;
+  left: -24px;
+  top: 12px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--orca-background, #111318);
+  border: 1px solid color-mix(in srgb, var(--agy-amber) 55%, var(--agy-blue));
+  color: var(--agy-amber);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.compact-flow-legend {
+  padding-top: 5px;
+  border-top: 1px solid color-mix(in srgb, var(--agy-border) 75%, transparent);
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  line-height: 1.35;
+}
+
+.compact-flow-empty {
+  padding: 10px 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--agy-border);
+  font-size: 11px;
+  color: var(--agy-muted);
+  text-align: center;
+}
+
+.compact-flow-caption {
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagram-modal-dialog {
+  width: 100%;
+  max-width: 720px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--agy-border);
+  background: var(--orca-card, #161920);
+  min-width: 0;
+}
+
+.diagram-modal-scroll {
+  overflow: auto;
+  max-height: 74vh;
+  border-radius: 8px;
+  border: 1px solid var(--agy-border);
+  background: color-mix(in srgb, var(--orca-background, #0d1016) 85%, transparent);
+  padding: 8px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.diagram-modal-canvas {
+  min-width: 620px;
 }
 
 .flow-stage-svg {
@@ -3174,6 +3602,7 @@ function buildShellDom(): PanelDomRefs {
       </section>
     </main>
     <div class="lightbox-backdrop is-hidden" data-ref="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview"></div>
+    <div class="lightbox-backdrop is-hidden" data-ref="diagramModal" role="dialog" aria-modal="true" aria-label="Diagrama panorâmico"></div>
   `
 
   document.body.appendChild(root)
@@ -3254,12 +3683,46 @@ function buildShellDom(): PanelDomRefs {
     roomCaption: req('[data-ref="roomCaption"]'),
     roomCanvas: req('[data-ref="roomCanvas"]'),
     roomFooter: req('[data-ref="roomFooter"]'),
-    lightbox: req('[data-ref="lightbox"]')
+    lightbox: req('[data-ref="lightbox"]'),
+    diagramModal: req('[data-ref="diagramModal"]')
   }
 }
 
 function initPanel(): void {
   const dom = buildShellDom()
+
+  const COMPACT_ENTER_PX = 440
+  const COMPACT_EXIT_PX = 456
+
+  const measureMainContentWidth = (widthOverride?: number): number => {
+    if (typeof widthOverride === 'number' && widthOverride > 0) {
+      return widthOverride
+    }
+    const clientW = dom.main.clientWidth
+    if (clientW > 0) {
+      let padX = 24
+      if (typeof window.getComputedStyle === 'function') {
+        const cs = window.getComputedStyle(dom.main)
+        const pl = Number.parseFloat(cs.paddingLeft || '0') || 0
+        const pr = Number.parseFloat(cs.paddingRight || '0') || 0
+        padX = pl + pr
+      }
+      return Math.max(0, clientW - padX)
+    }
+    return window.innerWidth
+  }
+
+  const measureCompactOverview = (
+    widthOverride?: number,
+    currentCompact?: boolean
+  ): boolean => {
+    const measured = measureMainContentWidth(widthOverride)
+    if (measured <= 0) return Boolean(currentCompact)
+    if (currentCompact === true) {
+      return measured < COMPACT_EXIT_PX
+    }
+    return measured < COMPACT_ENTER_PX
+  }
 
   const state: PanelUiState = {
     snapshot: null,
@@ -3274,6 +3737,8 @@ function initPanel(): void {
     expandedThreadIds: new Set(),
     overviewShowAllParallel: false,
     overviewDiagramLayer: 'auto',
+    isCompactOverview: measureCompactOverview(),
+    diagramModalOpen: false,
     filterAgent: 'all',
     filterKind: 'all',
     searchQuery: '',
@@ -3309,6 +3774,7 @@ function initPanel(): void {
     lastBoardFiltersSignature: '',
     lastBoardListSignature: '',
     lastGraphSvgSignature: '',
+    lastDiagramModalSignature: '',
     transcripts: new Map(),
     screenshots: new Map()
   }
@@ -3385,6 +3851,69 @@ function initPanel(): void {
     renderLightbox()
   }
 
+  let diagramModalOpener: HTMLElement | null = null
+  let compactResizeRafId: number | null = null
+
+  const closeDiagramModal = (restoreFocus = true): void => {
+    if (!state.diagramModalOpen) return
+    state.diagramModalOpen = false
+    state.lastDiagramModalSignature = ''
+    renderDiagramModal()
+    const opener = diagramModalOpener
+    diagramModalOpener = null
+    if (restoreFocus && opener && opener.isConnected) {
+      opener.focus()
+    }
+  }
+
+  const openDiagramModal = (): void => {
+    diagramModalOpener =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    state.diagramModalOpen = true
+    state.lastDiagramModalSignature = ''
+    renderDiagramModal()
+    const focusTarget =
+      dom.diagramModal.querySelector<HTMLElement>('[data-close-diagram-modal]') ??
+      dom.diagramModal.querySelector<HTMLElement>('.diagram-modal-dialog')
+    focusTarget?.focus()
+  }
+
+  const syncCompactOverview = (widthOverride?: number): void => {
+    const nextCompact = measureCompactOverview(widthOverride, state.isCompactOverview)
+    if (nextCompact === state.isCompactOverview) return
+    state.isCompactOverview = nextCompact
+    const snap = state.snapshot
+    if (!snap) return
+    if (snap.activeSwarm) {
+      if (state.activeTab === 'overview') {
+        renderOverview(snap.activeSwarm)
+      } else if (state.activeTab === 'graph' && isParallelRun(snap.activeSwarm)) {
+        renderGraph(snap.activeSwarm)
+      }
+    } else {
+      renderEmpty(snap)
+    }
+  }
+
+  const scheduleCompactOverviewSync = (widthOverride?: number): void => {
+    if (compactResizeRafId !== null) {
+      cancelAnimationFrame(compactResizeRafId)
+    }
+    compactResizeRafId = requestAnimationFrame(() => {
+      compactResizeRafId = null
+      syncCompactOverview(widthOverride)
+    })
+  }
+
+  let mainResizeObserver: ResizeObserver | null = null
+  if (typeof ResizeObserver === 'function') {
+    mainResizeObserver = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect?.width
+      scheduleCompactOverviewSync(width && width > 0 ? width : undefined)
+    })
+    mainResizeObserver.observe(dom.main)
+  }
+
   const stopRoomLoop = (): void => {
     if (roomRafId !== null) {
       cancelAnimationFrame(roomRafId)
@@ -3438,8 +3967,12 @@ function initPanel(): void {
     if (changed) {
       render()
     }
+    const activeBtn = getTabButton(resolvedTab)
+    if (typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+    }
     if (focusTabBtn) {
-      getTabButton(resolvedTab).focus()
+      activeBtn.focus()
     }
   }
 
@@ -3448,6 +3981,9 @@ function initPanel(): void {
     stopRoomReplay(false)
     stopRoomLoop()
     closeLightbox()
+    closeDiagramModal(false)
+    state.diagramModalOpen = false
+    state.lastDiagramModalSignature = ''
     state.replayStepIndex = null
     state.roomReplayStepIndex = null
     state.roomSelectedAgent = null
@@ -3473,8 +4009,10 @@ function initPanel(): void {
     state.lastBoardFiltersSignature = ''
     state.lastBoardListSignature = ''
     state.lastGraphSvgSignature = ''
+    state.lastDiagramModalSignature = ''
     dom.boardSearchInput.value = ''
     dom.membersSearchInput.value = ''
+
     updateNewMsgsButton()
   }
 
@@ -4562,6 +5100,11 @@ function initPanel(): void {
       (target instanceof HTMLElement && target.isContentEditable)
 
     if (event.key === 'Escape') {
+      if (state.diagramModalOpen) {
+        event.preventDefault()
+        closeDiagramModal()
+        return
+      }
       if (state.lightboxScreenshot) {
         event.preventDefault()
         closeLightbox()
@@ -4596,6 +5139,37 @@ function initPanel(): void {
         dom.membersSearchInput.value = ''
         renderMembers()
       }
+      return
+    }
+
+    if (state.diagramModalOpen) {
+      if (event.key === 'Tab') {
+        const focusables = Array.from(
+          dom.diagramModal.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        )
+        if (focusables.length === 0) {
+          event.preventDefault()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement
+        if (event.shiftKey) {
+          if (active === first || !dom.diagramModal.contains(active)) {
+            event.preventDefault()
+            last.focus()
+          }
+        } else if (active === last || !dom.diagramModal.contains(active)) {
+          event.preventDefault()
+          first.focus()
+        }
+      }
+      return
+    }
+
+    if (state.lightboxScreenshot) {
       return
     }
 
@@ -4643,18 +5217,29 @@ function initPanel(): void {
   })
 
   window.addEventListener('resize', () => {
+    syncCompactOverview()
     if (isRoomActiveView()) {
       drawRoomFrame()
     }
   })
 
   window.addEventListener('pagehide', () => {
+    mainResizeObserver?.disconnect()
+    if (compactResizeRafId !== null) {
+      cancelAnimationFrame(compactResizeRafId)
+      compactResizeRafId = null
+    }
     stopReplay(false)
     stopRoomReplay(false)
     stopRoomLoop()
   })
 
   window.addEventListener('beforeunload', () => {
+    mainResizeObserver?.disconnect()
+    if (compactResizeRafId !== null) {
+      cancelAnimationFrame(compactResizeRafId)
+      compactResizeRafId = null
+    }
     stopReplay(false)
     stopRoomReplay(false)
     stopRoomLoop()
@@ -4680,6 +5265,10 @@ function initPanel(): void {
   dom.emptyView.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
+    if (target.closest('[data-open-diagram-modal]')) {
+      openDiagramModal()
+      return
+    }
     const item = target.closest('[data-select-swarm]')
     if (item instanceof HTMLElement && item.dataset.selectSwarm) {
       void requestSelectSwarm(item.dataset.selectSwarm)
@@ -4730,6 +5319,69 @@ function initPanel(): void {
     }
   })
 
+  // Diagram modal events (panoramic zoom)
+  dom.diagramModal.addEventListener('click', (event) => {
+    const target = event.target
+    if (target === dom.diagramModal) {
+      closeDiagramModal()
+      return
+    }
+    if (!(target instanceof Element)) return
+    if (target.closest('[data-close-diagram-modal]')) {
+      closeDiagramModal()
+      return
+    }
+    const seqHit = target.closest('[data-jump-seq]')
+    if (seqHit instanceof Element) {
+      const seqRaw = seqHit.getAttribute('data-jump-seq')
+      const seq = seqRaw ? Number.parseInt(seqRaw, 10) : 0
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        closeDiagramModal(false)
+        jumpToBoardSeq(seq)
+      }
+      return
+    }
+    const memberHit = target.closest('[data-jump-member], [data-graph-member]')
+    if (memberHit instanceof Element) {
+      const name =
+        memberHit.getAttribute('data-jump-member') || memberHit.getAttribute('data-graph-member')
+      if (name) {
+        closeDiagramModal(false)
+        jumpToMember(name)
+      }
+    }
+  })
+
+  dom.diagramModal.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (target.tagName === 'BUTTON' || target.tagName === 'A' || target.tagName === 'INPUT') {
+      return
+    }
+    const seqHit = target.closest('[data-jump-seq]')
+    if (seqHit instanceof Element) {
+      const raw = seqHit.getAttribute('data-jump-seq')
+      const seq = raw ? Number.parseInt(raw, 10) : 0
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        event.preventDefault()
+        closeDiagramModal(false)
+        jumpToBoardSeq(seq)
+        return
+      }
+    }
+    const memberHit = target.closest('[data-jump-member], [data-graph-member]')
+    if (memberHit instanceof Element) {
+      const name =
+        memberHit.getAttribute('data-jump-member') || memberHit.getAttribute('data-graph-member')
+      if (name) {
+        event.preventDefault()
+        closeDiagramModal(false)
+        jumpToMember(name)
+      }
+    }
+  })
+
   const handleSvgRoleButtonKeydown = (event: KeyboardEvent): void => {
     if (event.key !== 'Enter' && event.key !== ' ') return
     const target = event.target
@@ -4768,6 +5420,11 @@ function initPanel(): void {
     const alertKind = target.closest('[data-filter-kind]')
     if (alertKind instanceof HTMLElement && alertKind.dataset.filterKind) {
       filterBoardByKind(alertKind.dataset.filterKind as BoardKindFilter)
+      return
+    }
+
+    if (target.closest('[data-open-diagram-modal]')) {
+      openDiagramModal()
       return
     }
 
@@ -5116,6 +5773,11 @@ function initPanel(): void {
   dom.graphSvgHost.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
+
+    if (target.closest('[data-open-diagram-modal]')) {
+      openDiagramModal()
+      return
+    }
 
     const memberHit = target.closest('[data-graph-member]')
     if (memberHit instanceof Element) {
@@ -5474,6 +6136,7 @@ function initPanel(): void {
       snap.workspace.displayName ?? '',
       snap.showOtherWorkspaces ? '1' : '0',
       state.showOtherWorkspacesOverride ? '1' : '0',
+      state.isCompactOverview ? '1' : '0',
       state.historySearchQuery,
       ...snap.recentSwarms.map(
         (s) =>
@@ -5489,6 +6152,10 @@ function initPanel(): void {
       ? `No active Swarm or parallel subagents in "${escapeHtml(wsName)}".`
       : 'No active Swarm or parallel subagents.'
 
+    const soloDiagramHtml = state.isCompactOverview
+      ? `<div class="flow-diagram-box is-compact">${renderSoloDiagramCompactHtml({ workspaceName: wsName })}</div>`
+      : `<div class="flow-diagram-box">${renderSoloDiagramSvg({ workspaceName: wsName, idPrefix: 'empty-solo' })}</div>`
+
     dom.emptyHero.innerHTML = `
       <div class="surface-card solo-diagram-card">
         <div class="solo-diagram-head">
@@ -5496,11 +6163,12 @@ function initPanel(): void {
             <span class="run-kind-tag is-solo">${SVG_KIND_SOLO}<span>Solo</span></span>
             <h2 class="empty-title">Chat normal (1 agente)</h2>
           </div>
-          <span class="overview-section-meta">Idle</span>
+          <span class="overview-graph-actions">
+            <button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>
+            <span class="overview-section-meta">Idle</span>
+          </span>
         </div>
-        <div class="flow-diagram-box">
-          ${renderSoloDiagramSvg({ workspaceName: wsName, idPrefix: 'empty-solo' })}
-        </div>
+        ${soloDiagramHtml}
         <div class="flow-legend-bar">
           <span>Sem delegação nem enxame — apenas você e o agente principal.</span>
         </div>
@@ -5686,6 +6354,21 @@ function initPanel(): void {
     `
   }
 
+  function resolveOverviewActiveLayer(
+    isHybrid: boolean,
+    swarmWorkers: readonly SwarmMember[],
+    parallelSubagents: readonly SwarmMember[]
+  ): 'swarm' | 'parallel' {
+    if (!isHybrid) return 'swarm'
+    if (state.overviewDiagramLayer === 'swarm' || state.overviewDiagramLayer === 'parallel') {
+      return state.overviewDiagramLayer
+    }
+    return parallelSubagents.some((m) => isMemberWorking(m)) &&
+      !swarmWorkers.some((m) => isMemberWorking(m))
+      ? 'parallel'
+      : 'swarm'
+  }
+
   function renderOverview(swarm: SwarmDetail): void {
     const isParallel = isParallelRun(swarm)
     const screenshots = swarm.screenshots ?? []
@@ -5715,7 +6398,8 @@ function initPanel(): void {
       screenshots.map((s) => `${s.seq}:${s.path}:${s.caption}`).join(';'),
       [...state.expandedThreadIds].sort().join(','),
       state.overviewShowAllParallel ? '1' : '0',
-      state.overviewDiagramLayer
+      state.overviewDiagramLayer,
+      state.isCompactOverview ? '1' : '0'
     ].join('|')
 
     if (sig === state.lastOverviewSignature) {
@@ -5738,6 +6422,9 @@ function initPanel(): void {
       ? []
       : allWorkers.filter((m) => m.memberOrigin !== 'parallel')
     const isHybrid = !isParallel && parallelSubagents.length > 0
+    const isCompact = state.isCompactOverview
+    const zoomBtnHtml =
+      '<button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>'
 
     const swarmProgress = computePhaseProgress(swarm.plan, swarmWorkers)
     const excludedParallelNames = new Set(parallelSubagents.map((m) => m.name))
@@ -5863,35 +6550,64 @@ function initPanel(): void {
     }
 
     if (isParallel) {
-      // Pure Parallel: Full-width Parallel Fan-out Architecture Diagram + readable tasks below
-      const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
-        isLive: swarm.isActive,
-        idPrefix: 'ov-par',
-        maxCards: 6
-      })
-      const agentWord = parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'
+      const totalParallel = parallelSubagents.length
+      const agentWord = totalParallel === 1 ? 'agente' : 'agentes'
 
-      const diagramCardHtml = `
-        <div class="surface-card overview-graph-card">
-          <div class="overview-graph-head">
-            <span class="overview-graph-title">
-              <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
-              <span>Orquestrador + ${parallelDiagram.totalAgents} ${agentWord}</span>
-            </span>
-            <span class="overview-graph-actions">
-              <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
-            </span>
+      if (isCompact) {
+        const compactHtml = renderParallelDiagramCompactHtml(swarm.members, swarm.plan, {
+          isLive: swarm.isActive,
+          showAll: state.overviewShowAllParallel
+        })
+        bodySectionsHtml = `
+          <div class="surface-card overview-graph-card">
+            <div class="overview-graph-head">
+              <span class="overview-graph-title">
+                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
+                <span>${totalParallel} ${agentWord}</span>
+              </span>
+              <span class="overview-graph-actions">
+                ${zoomBtnHtml}
+                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+              </span>
+            </div>
+            <div class="flow-diagram-box is-compact">
+              ${compactHtml}
+            </div>
           </div>
-          <div class="flow-diagram-box">
-            ${parallelDiagram.svgHtml}
-          </div>
-          ${parallelDiagram.legendHtml}
-        </div>
-      `
+        `
+      } else {
+        const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
+          isLive: swarm.isActive,
+          idPrefix: 'ov-par',
+          maxCards: 6
+        })
 
-      bodySectionsHtml = `${diagramCardHtml}${renderParallelTaskListSection(parallelSubagents, false)}`
+        const diagramCardHtml = `
+          <div class="surface-card overview-graph-card">
+            <div class="overview-graph-head">
+              <span class="overview-graph-title">
+                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
+                <span>Orquestrador + ${parallelDiagram.totalAgents} ${agentWord}</span>
+              </span>
+              <span class="overview-graph-actions">
+                ${zoomBtnHtml}
+                <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
+              </span>
+            </div>
+            <div class="flow-diagram-box">
+              ${parallelDiagram.svgHtml}
+            </div>
+            ${parallelDiagram.legendHtml}
+          </div>
+        `
+
+        const extraTaskList =
+          parallelDiagram.shownAgents < parallelDiagram.totalAgents
+            ? renderParallelTaskListSection(parallelSubagents, false)
+            : ''
+        bodySectionsHtml = `${diagramCardHtml}${extraTaskList}`
+      }
     } else {
-      // Swarm or Hybrid: Full-width Architecture Diagram (with instant Swarm/Parallel switcher in Hybrid)
       const sortedSwarmWorkers = [...swarmWorkers].sort((a, b) => {
         const diff = phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b))
         return diff !== 0 ? diff : a.name.localeCompare(b.name)
@@ -5901,31 +6617,40 @@ function initPanel(): void {
         return p === 'working' || p === 'waiting'
       }).length
 
-      const activeLayer: 'swarm' | 'parallel' = isHybrid
-        ? state.overviewDiagramLayer === 'swarm' || state.overviewDiagramLayer === 'parallel'
-          ? state.overviewDiagramLayer
-          : parallelSubagents.some((m) => isMemberWorking(m)) &&
-              !swarmWorkers.some((m) => isMemberWorking(m))
-            ? 'parallel'
-            : 'swarm'
-        : 'swarm'
+      const activeLayer = resolveOverviewActiveLayer(isHybrid, swarmWorkers, parallelSubagents)
 
       let diagramCardHtml = ''
       if (isHybrid) {
         const isSwarmLayer = activeLayer === 'swarm'
         const parallelLayerMembers = [...(coordinator ? [coordinator] : []), ...parallelSubagents]
-        const activeDiagram = isSwarmLayer
-          ? renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
-              isLive: swarm.isActive,
-              idPrefix: 'ov-swm',
-              maxWorkers: 6,
-              totalMessageCount: swarm.totalMessageCount
-            })
-          : renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
-              isLive: swarm.isActive,
-              idPrefix: 'ov-par',
-              maxCards: 6
-            })
+
+        const diagramBodyHtml = isCompact
+          ? `<div class="flow-diagram-box is-compact">${
+              isSwarmLayer
+                ? renderSwarmCycleDiagramCompactHtml(swarm.members, sortedMsgs, swarm.plan, {
+                    isLive: swarm.isActive,
+                    totalMessageCount: swarm.totalMessageCount
+                  })
+                : renderParallelDiagramCompactHtml(parallelLayerMembers, swarm.plan, {
+                    isLive: swarm.isActive,
+                    showAll: state.overviewShowAllParallel
+                  })
+            }</div>`
+          : (() => {
+              const activeDiagram = isSwarmLayer
+                ? renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+                    isLive: swarm.isActive,
+                    idPrefix: 'ov-swm',
+                    maxWorkers: 6,
+                    totalMessageCount: swarm.totalMessageCount
+                  })
+                : renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
+                    isLive: swarm.isActive,
+                    idPrefix: 'ov-par',
+                    maxCards: 6
+                  })
+              return `<div class="flow-diagram-box">${activeDiagram.svgHtml}</div>${activeDiagram.legendHtml}`
+            })()
 
         diagramCardHtml = `
           <div class="surface-card overview-graph-card">
@@ -5935,129 +6660,143 @@ function initPanel(): void {
                 <button type="button" class="hybrid-layer-pill ${!isSwarmLayer ? 'is-on-parallel' : ''}" data-overview-layer="parallel" aria-pressed="${!isSwarmLayer ? 'true' : 'false'}">⑂ Parallel (${parallelSubagents.length})</button>
               </div>
               <span class="overview-graph-actions">
+                ${zoomBtnHtml}
                 <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
                 <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
-            <div class="flow-diagram-box">
-              ${activeDiagram.svgHtml}
-            </div>
-            ${activeDiagram.legendHtml}
+            ${diagramBodyHtml}
           </div>
         `
       } else {
-        const swarmDiagram = renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
-          isLive: swarm.isActive,
-          idPrefix: 'ov-swm',
-          maxWorkers: 6,
-          totalMessageCount: swarm.totalMessageCount
-        })
         const displayTotalMsgs = Math.max(swarm.totalMessageCount, sortedMsgs.length)
         const postLabel = displayTotalMsgs === 1 ? 'troca' : 'trocas'
 
+        const diagramBodyHtml = isCompact
+          ? `<div class="flow-diagram-box is-compact">${renderSwarmCycleDiagramCompactHtml(
+              swarm.members,
+              sortedMsgs,
+              swarm.plan,
+              {
+                isLive: swarm.isActive,
+                totalMessageCount: swarm.totalMessageCount
+              }
+            )}</div>`
+          : (() => {
+              const swarmDiagram = renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+                isLive: swarm.isActive,
+                idPrefix: 'ov-swm',
+                maxWorkers: 6,
+                totalMessageCount: swarm.totalMessageCount
+              })
+              return `<div class="flow-diagram-box">${swarmDiagram.svgHtml}</div>${swarmDiagram.legendHtml}`
+            })()
+
         diagramCardHtml = `
           <div class="surface-card overview-graph-card">
-            <div class="overview-graph-head">
+            <div class="overview-graph-head" style="flex-wrap:wrap;">
               <span class="overview-graph-title">
                 <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
                 <span>Ciclo colaborativo</span>
                 <span class="overview-graph-sub">${displayTotalMsgs} ${postLabel}</span>
               </span>
               <span class="overview-graph-actions">
+                ${zoomBtnHtml}
                 <button type="button" class="mini-btn" data-open-hive="true" title="Open Hive honeycomb graph">Hive</button>
                 <button type="button" class="mini-btn" data-open-room="true" title="Open interactive Room studio">Room ▶</button>
               </span>
             </div>
-            <div class="flow-diagram-box">
-              ${swarmDiagram.svgHtml}
-            </div>
-            ${swarmDiagram.legendHtml}
+            ${diagramBodyHtml}
           </div>
         `
       }
 
-      const coordName = coordinator?.name || 'coordinator'
-      const coordModelLabel = coordinator ? formatModelLabel(coordinator.model) : ''
-      const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
-      const coordSnippet = coordMsg
-        ? summarizeBubbleText(coordMsg.text, 96)
-        : coordinator?.taskBrief?.trim() || goalLine || 'Coordinating swarm tasks'
-      const coordCardHtml = `
-        <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}" title="Open @${escapeHtml(coordName)}">
-          ${renderBeeAvatarSvg(coordName, 'coordinator', {
-            size: 32,
-            activeDot: coordinator ? isMemberWorking(coordinator) : false
-          })}
-          <div class="coord-card-body">
-            <div class="coord-card-head">
-              <span class="coord-card-name">Coordinator</span>
-              ${coordModelLabel ? `<span class="model-badge" title="${escapeHtml(coordModelLabel)}">${escapeHtml(coordModelLabel)}</span>` : ''}
-            </div>
-            <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
-          </div>
-        </button>
-      `
-
-      if (isHybrid) {
-        // Hybrid block 1: Swarm · Threads & Workers
-        const swarmWorkerRowsHtml = sortedSwarmWorkers
-          .map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false))
-          .join('')
-        const swarmMeta =
-          swarmActiveCount > 0
-            ? `${swarmActiveCount} active · ${swarmDoneTasks}/${swarmTotalTasks} done`
-            : `${swarmDoneTasks}/${swarmTotalTasks} done`
-
-        const swarmSectionHtml = `
-          <div class="overview-section">
-            <div class="overview-section-head">
-              <span class="overview-section-title">
-                <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
-                <span>Threads &amp; Workers</span>
-              </span>
-              <span class="overview-section-meta">${escapeHtml(swarmMeta)}</span>
-            </div>
-            ${renderOverviewThreadsHtml(swarmProgress.threads, false)}
-            ${swarmWorkerRowsHtml ? `<div class="agent-task-list">${swarmWorkerRowsHtml}</div>` : ''}
-            ${coordCardHtml}
-          </div>
-        `
-
-        // Hybrid block 2: Parallel · Independent Tasks (N)
-        const parallelSectionHtml = renderParallelTaskListSection(parallelSubagents, true)
-
-        bodySectionsHtml = `${diagramCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
+      if (isCompact) {
+        // In compact mode (< 440px), the responsive diagram already renders every agent card
+        // cleanly — avoid repeating the same agent list below; keep only Threads when on Swarm layer.
+        const compactThreadsHtml =
+          activeLayer === 'swarm' ? renderOverviewThreadsHtml(swarmProgress.threads, true) : ''
+        bodySectionsHtml = `${diagramCardHtml}${compactThreadsHtml}`
       } else {
-        // Pure Swarm: Cycle Diagram -> Running / Tasks -> Threads -> Coordinator
-        const tasksTitle = swarmActiveCount > 0 ? `Running ${swarmActiveCount}` : 'Tasks'
-        const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} done`
-        const swarmRowsHtml =
-          sortedSwarmWorkers.length > 0
-            ? `<div class="agent-task-list">${sortedSwarmWorkers.map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false)).join('')}</div>`
-            : '<div class="muted-note">No workers assigned yet.</div>'
-
-        const tasksSectionHtml = `
-          <div class="overview-section">
-            <div class="overview-section-head">
-              <span class="overview-section-title">${escapeHtml(tasksTitle)}</span>
-              <span class="overview-section-meta">${escapeHtml(tasksMeta)}</span>
+        const coordName = coordinator?.name || 'coordinator'
+        const coordModelLabel = coordinator ? formatModelLabel(coordinator.model) : ''
+        const coordMsg = latestByAgent.get(coordName.toLowerCase()) ?? latestByAgent.get('coordinator')
+        const coordSnippet = coordMsg
+          ? summarizeBubbleText(coordMsg.text, 96)
+          : coordinator?.taskBrief?.trim() || goalLine || 'Coordinating swarm tasks'
+        const coordCardHtml = `
+          <button type="button" class="coord-card-btn" data-jump-member="${escapeHtml(coordName)}" title="Open @${escapeHtml(coordName)}">
+            ${renderBeeAvatarSvg(coordName, 'coordinator', {
+              size: 32,
+              activeDot: coordinator ? isMemberWorking(coordinator) : false
+            })}
+            <div class="coord-card-body">
+              <div class="coord-card-head">
+                <span class="coord-card-name">Coordinator</span>
+                ${coordModelLabel ? `<span class="model-badge" title="${escapeHtml(coordModelLabel)}">${escapeHtml(coordModelLabel)}</span>` : ''}
+              </div>
+              <div class="coord-card-snippet">${escapeHtml(coordSnippet)}</div>
             </div>
-            ${swarmRowsHtml}
-          </div>
+          </button>
         `
 
-        const threadsSectionHtml = renderOverviewThreadsHtml(swarmProgress.threads, true)
+        if (isHybrid) {
+          const swarmWorkerRowsHtml = sortedSwarmWorkers
+            .map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false))
+            .join('')
+          const swarmMeta =
+            swarmActiveCount > 0
+              ? `${swarmActiveCount} active · ${swarmDoneTasks}/${swarmTotalTasks} done`
+              : `${swarmDoneTasks}/${swarmTotalTasks} done`
 
-        const coordinatorSectionHtml = `
-          <div class="overview-section">
-            <div class="overview-section-head">
-              <span class="overview-section-title">Coordinator</span>
+          const swarmSectionHtml = `
+            <div class="overview-section">
+              <div class="overview-section-head">
+                <span class="overview-section-title">
+                  <span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>
+                  <span>Threads &amp; Workers</span>
+                </span>
+                <span class="overview-section-meta">${escapeHtml(swarmMeta)}</span>
+              </div>
+              ${renderOverviewThreadsHtml(swarmProgress.threads, false)}
+              ${swarmWorkerRowsHtml ? `<div class="agent-task-list">${swarmWorkerRowsHtml}</div>` : ''}
+              ${coordCardHtml}
             </div>
-            ${coordCardHtml}
-          </div>
-        `
+          `
 
-        bodySectionsHtml = `${diagramCardHtml}${tasksSectionHtml}${threadsSectionHtml}${coordinatorSectionHtml}`
+          const parallelSectionHtml = renderParallelTaskListSection(parallelSubagents, true)
+          bodySectionsHtml = `${diagramCardHtml}${swarmSectionHtml}${parallelSectionHtml}`
+        } else {
+          const tasksTitle = swarmActiveCount > 0 ? `Running ${swarmActiveCount}` : 'Tasks'
+          const tasksMeta = `${swarmDoneTasks}/${swarmTotalTasks} done`
+          const swarmRowsHtml =
+            sortedSwarmWorkers.length > 0
+              ? `<div class="agent-task-list">${sortedSwarmWorkers.map((w) => renderOverviewAgentRow(swarm, w, latestByAgent, false)).join('')}</div>`
+              : '<div class="muted-note">No workers assigned yet.</div>'
+
+          const tasksSectionHtml = `
+            <div class="overview-section">
+              <div class="overview-section-head">
+                <span class="overview-section-title">${escapeHtml(tasksTitle)}</span>
+                <span class="overview-section-meta">${escapeHtml(tasksMeta)}</span>
+              </div>
+              ${swarmRowsHtml}
+            </div>
+          `
+
+          const threadsSectionHtml = renderOverviewThreadsHtml(swarmProgress.threads, true)
+
+          const coordinatorSectionHtml = `
+            <div class="overview-section">
+              <div class="overview-section-head">
+                <span class="overview-section-title">Coordinator</span>
+              </div>
+              ${coordCardHtml}
+            </div>
+          `
+
+          bodySectionsHtml = `${diagramCardHtml}${tasksSectionHtml}${threadsSectionHtml}${coordinatorSectionHtml}`
+        }
       }
     }
 
@@ -6181,6 +6920,167 @@ function initPanel(): void {
       </div>
     `
     dom.lightbox.classList.remove('is-hidden')
+  }
+
+  function renderDiagramModal(): void {
+    if (!state.diagramModalOpen) {
+      state.lastDiagramModalSignature = ''
+      dom.diagramModal.classList.add('is-hidden')
+      dom.diagramModal.innerHTML = ''
+      return
+    }
+
+    const snap = state.snapshot
+    const swarm = snap?.activeSwarm ?? null
+    let modalSig = ''
+    let modalTitle = 'Diagrama panorâmico'
+    let svgHtml = ''
+    let legendHtml = ''
+
+    if (!swarm) {
+      const wsName = snap?.workspace.displayName ?? ''
+      modalSig = `solo|${wsName}`
+      if (modalSig === state.lastDiagramModalSignature) return
+      modalTitle = 'Solo · Chat direto'
+      svgHtml = renderSoloDiagramSvg({
+        workspaceName: wsName,
+        idPrefix: 'modal-solo'
+      })
+      legendHtml =
+        '<div class="flow-legend-bar"><span>Sem delegação nem enxame — apenas você e o agente principal.</span></div>'
+    } else if (isParallelRun(swarm)) {
+      modalSig = [
+        'par',
+        swarm.swarmId,
+        swarm.isActive ? '1' : '0',
+        swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
+        swarm.members
+          .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+          .join(';')
+      ].join('|')
+      if (modalSig === state.lastDiagramModalSignature) return
+      modalTitle = 'Parallel · Fan-out panorâmico'
+      const res = renderParallelDiagramSvg(swarm.members, swarm.plan, {
+        isLive: swarm.isActive,
+        idPrefix: 'modal-par',
+        maxCards: 12
+      })
+      svgHtml = res.svgHtml
+      legendHtml = res.legendHtml
+    } else {
+      const coordinator =
+        swarm.members.find((m) => isOrchestratorOrCoordinator(m) && m.memberOrigin !== 'parallel') ??
+        swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ??
+        null
+      const allWorkers = swarm.members.filter((m) => m !== coordinator)
+      const parallelSubagents = allWorkers.filter((m) => m.memberOrigin === 'parallel')
+      const swarmWorkers = allWorkers.filter((m) => m.memberOrigin !== 'parallel')
+      const isHybrid = parallelSubagents.length > 0
+      const activeLayer = resolveOverviewActiveLayer(isHybrid, swarmWorkers, parallelSubagents)
+
+      if (isHybrid && activeLayer === 'parallel') {
+        const parallelLayerMembers = [...(coordinator ? [coordinator] : []), ...parallelSubagents]
+        modalSig = [
+          'hyb-par',
+          swarm.swarmId,
+          swarm.isActive ? '1' : '0',
+          swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
+          parallelLayerMembers
+            .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+            .join(';')
+        ].join('|')
+        if (modalSig === state.lastDiagramModalSignature) return
+        modalTitle = 'Parallel · Fan-out panorâmico'
+        const res = renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
+          isLive: swarm.isActive,
+          idPrefix: 'modal-par',
+          maxCards: 12
+        })
+        svgHtml = res.svgHtml
+        legendHtml = res.legendHtml
+      } else {
+        const sortedMsgs = [...swarm.messages].sort((a, b) => a.seq - b.seq)
+        const lastMsg = sortedMsgs[sortedMsgs.length - 1]
+        modalSig = [
+          'swm',
+          swarm.swarmId,
+          swarm.isActive ? '1' : '0',
+          String(swarm.totalMessageCount),
+          lastMsg ? `${lastMsg.seq}:${lastMsg.agent}:${lastMsg.mentions.join(',')}:${lastMsg.text.length}` : '',
+          swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
+          swarm.members
+            .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}:${m.model}:${m.taskBrief ?? ''}`)
+            .join(';')
+        ].join('|')
+        if (modalSig === state.lastDiagramModalSignature) return
+        modalTitle = 'Swarm · Ciclo colaborativo panorâmico'
+        const res = renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+          isLive: swarm.isActive,
+          idPrefix: 'modal-swm',
+          maxWorkers: 6,
+          totalMessageCount: swarm.totalMessageCount
+        })
+        svgHtml = res.svgHtml
+        legendHtml = res.legendHtml
+      }
+    }
+
+    const prevScrollEl = dom.diagramModal.querySelector<HTMLElement>('.diagram-modal-scroll')
+    const savedScrollLeft = prevScrollEl?.scrollLeft ?? 0
+    const savedScrollTop = prevScrollEl?.scrollTop ?? 0
+    const activeEl = document.activeElement
+    let focusRestoreKind: 'close' | 'member' | 'seq' | null = null
+    let focusRestoreValue = ''
+    if (activeEl instanceof Element && dom.diagramModal.contains(activeEl)) {
+      if (activeEl.hasAttribute('data-close-diagram-modal')) {
+        focusRestoreKind = 'close'
+      } else if (activeEl.hasAttribute('data-jump-member')) {
+        focusRestoreKind = 'member'
+        focusRestoreValue = activeEl.getAttribute('data-jump-member') || ''
+      } else if (activeEl.hasAttribute('data-jump-seq')) {
+        focusRestoreKind = 'seq'
+        focusRestoreValue = activeEl.getAttribute('data-jump-seq') || ''
+      }
+    }
+
+    state.lastDiagramModalSignature = modalSig
+    dom.diagramModal.innerHTML = `
+      <div class="diagram-modal-dialog" tabindex="-1">
+        <div class="lightbox-head">
+          <strong>${escapeHtml(modalTitle)}</strong>
+          <button type="button" class="icon-ghost-btn" data-close-diagram-modal="true" aria-label="Fechar diagrama">×</button>
+        </div>
+        <div class="diagram-modal-scroll">
+          <div class="diagram-modal-canvas">${svgHtml}</div>
+        </div>
+        ${legendHtml}
+      </div>
+    `
+    dom.diagramModal.classList.remove('is-hidden')
+
+    const nextScrollEl = dom.diagramModal.querySelector<HTMLElement>('.diagram-modal-scroll')
+    if (nextScrollEl) {
+      nextScrollEl.scrollLeft = savedScrollLeft
+      nextScrollEl.scrollTop = savedScrollTop
+    }
+
+    if (focusRestoreKind === 'close') {
+      dom.diagramModal.querySelector<HTMLElement>('[data-close-diagram-modal]')?.focus()
+    } else if (focusRestoreKind === 'member' && focusRestoreValue) {
+      const match = Array.from(dom.diagramModal.querySelectorAll<Element>('[data-jump-member]')).find(
+        (el) => el.getAttribute('data-jump-member') === focusRestoreValue
+      )
+      if (match instanceof HTMLElement || match instanceof SVGElement) {
+        ;(match as HTMLElement).focus?.()
+      }
+    } else if (focusRestoreKind === 'seq' && focusRestoreValue) {
+      const match = Array.from(dom.diagramModal.querySelectorAll<Element>('[data-jump-seq]')).find(
+        (el) => el.getAttribute('data-jump-seq') === focusRestoreValue
+      )
+      if (match instanceof HTMLElement || match instanceof SVGElement) {
+        ;(match as HTMLElement).focus?.()
+      }
+    }
   }
 
   // ---- Board Tab (faithful to Print #2) ----
@@ -6695,9 +7595,10 @@ function initPanel(): void {
       dom.graphSvgHost.classList.add('is-fanout')
 
       const fanoutSig = [
-        'fanout-v08',
+        'fanout-v09',
         swarm.swarmId,
         swarm.isActive ? '1' : '0',
+        state.isCompactOverview ? '1' : '0',
         swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
         swarm.members
           .map(
@@ -6710,23 +7611,60 @@ function initPanel(): void {
       if (fanoutSig === state.lastGraphSvgSignature) return
       state.lastGraphSvgSignature = fanoutSig
 
-      const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
-        isLive: swarm.isActive,
-        idPrefix: 'fan-par',
-        maxCards: 12
-      })
-      const fanout = buildFanoutLayout(swarm.members, swarm.plan)
-      const lanesHtml = buildFanoutLanesMarkup(fanout)
+      const zoomBtnHtml =
+        '<button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>'
 
-      dom.graphSvgHost.innerHTML = `
-        <div class="fanout-diagram-shell">
-          <div class="flow-diagram-box">
-            ${parallelDiagram.svgHtml}
+      if (state.isCompactOverview) {
+        const compactHtml = renderParallelDiagramCompactHtml(swarm.members, swarm.plan, {
+          isLive: swarm.isActive,
+          showAll: true,
+          hideOverflowToggle: true
+        })
+        dom.graphSvgHost.innerHTML = `
+          <div class="surface-card overview-graph-card">
+            <div class="overview-graph-head">
+              <span class="overview-graph-title">
+                <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
+                <span>Orquestrador → Agentes</span>
+              </span>
+              <span class="overview-graph-actions">${zoomBtnHtml}</span>
+            </div>
+            <div class="flow-diagram-box is-compact">
+              ${compactHtml}
+            </div>
           </div>
-          ${parallelDiagram.legendHtml}
-          ${lanesHtml}
-        </div>
-      `
+        `
+      } else {
+        const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
+          isLive: swarm.isActive,
+          idPrefix: 'fan-par',
+          maxCards: 12
+        })
+        const fanout = buildFanoutLayout(swarm.members, swarm.plan)
+        const lanesHtml =
+          parallelDiagram.shownAgents < parallelDiagram.totalAgents
+            ? buildFanoutLanesMarkup(fanout)
+            : ''
+
+        dom.graphSvgHost.innerHTML = `
+          <div class="fanout-diagram-shell">
+            <div class="surface-card overview-graph-card">
+              <div class="overview-graph-head">
+                <span class="overview-graph-title">
+                  <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
+                  <span>Orquestrador → ${parallelDiagram.totalAgents} ${parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'}</span>
+                </span>
+                <span class="overview-graph-actions">${zoomBtnHtml}</span>
+              </div>
+              <div class="flow-diagram-box">
+                ${parallelDiagram.svgHtml}
+              </div>
+              ${parallelDiagram.legendHtml}
+            </div>
+            ${lanesHtml}
+          </div>
+        `
+      }
       return
     }
 
@@ -7187,6 +8125,7 @@ function initPanel(): void {
 
     if (showEmpty && state.snapshot) {
       renderEmpty(state.snapshot)
+      if (state.diagramModalOpen) renderDiagramModal()
       return
     }
 
@@ -7218,6 +8157,10 @@ function initPanel(): void {
       }
     } else if (!didAutoScroll && dom.main.scrollTop !== prevScrollTop) {
       dom.main.scrollTop = prevScrollTop
+    }
+
+    if (state.diagramModalOpen) {
+      renderDiagramModal()
     }
 
     updateNewMsgsButton()
