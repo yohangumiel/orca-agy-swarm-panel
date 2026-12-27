@@ -120,7 +120,7 @@ export function clampPollIntervalMs(value: unknown): number {
 
 export function parsePluginSettings(raw: Record<string, JsonValue> | undefined): PluginSettings {
   const autoOpenOnSwarmStart =
-    typeof raw?.autoOpenOnSwarmStart === 'boolean' ? raw.autoOpenOnSwarmStart : true
+    typeof raw?.autoOpenOnSwarmStart === 'boolean' ? raw.autoOpenOnSwarmStart : false
   const hideStatusBarWhenInactive =
     typeof raw?.hideStatusBarWhenInactive === 'boolean' ? raw.hideStatusBarWhenInactive : true
   const pollIntervalMs = clampPollIntervalMs(raw?.pollIntervalMs)

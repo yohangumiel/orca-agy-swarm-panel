@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Live Google Antigravity monitor for Orca distinguishing Swarm (Hive/Mentions + Board), Parallel subagents (Fan-out), Solo chats, and an interactive 2D Room.",
   "author": {
     "name": "437204933",
@@ -91,9 +91,9 @@
       {
         "key": "autoOpenOnSwarmStart",
         "title": "Auto-Open Panel When Swarm Starts",
-        "description": "Automatically open the right-sidebar AgY Swarm panel once when an active Swarm is detected in the focused workspace.",
+        "description": "Automatically open the right-sidebar AgY Swarm panel once when an active Swarm is detected in the focused workspace. Off by default so the panel stays closed until opened with Alt+S.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "hideStatusBarWhenInactive",

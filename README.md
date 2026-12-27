@@ -88,7 +88,7 @@ This plugin runs with `execution: "trusted-worker"` and requests the following c
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `autoOpenOnSwarmStart` | `boolean` | `true` | Automatically open the right-sidebar AgY Swarm panel once when an active Swarm is detected in the focused workspace. |
+| `autoOpenOnSwarmStart` | `boolean` | `false` | Automatically open the right-sidebar AgY Swarm panel once when an active Swarm is detected in the focused workspace. Off by default so the panel stays closed until opened with `Alt+S`. |
 | `hideStatusBarWhenInactive` | `boolean` | `true` | Hide the bottom status bar Swarm indicator when the focused workspace has no active AgY Swarm. |
 | `pollIntervalMs` | `integer` | `2000` | Fallback polling interval in milliseconds (`1000`–`15000`) alongside `fs.watch`. |
 | `keepFinishedSwarmVisible` | `boolean` | `false` | Keep the current workspace's just-finished Swarm or Parallel run pinned on screen instead of automatically clearing back to Solo/Ready + Recent History once the orchestrator returns the turn. |
