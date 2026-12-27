@@ -6,10 +6,11 @@ import type {
   SwarmScreenshotRef
 } from '../protocol'
 
-export type PanelTab = 'overview' | 'board' | 'members'
+export type PanelTab = 'overview' | 'board' | 'details' | 'history'
 export type OverviewViewMode = 'flow' | 'room' | 'hive'
 export type OverviewDiagramLayer = 'auto' | 'swarm' | 'parallel'
 export type BoardKindFilter = BoardMessageKind | 'all'
+export type HistoryKindFilter = 'all' | 'swarm' | 'parallel'
 export type GraphMode = 'hive' | 'mentions'
 export type ReplaySpeed = 1 | 2 | 4
 
@@ -49,7 +50,9 @@ export interface PanelUiState {
   scrollTopByView: Record<string, number>
   popoverOpen: boolean
   showOtherWorkspacesOverride: boolean
+  // History tab state
   historySearchQuery: string
+  historyKindFilter: HistoryKindFilter
   // Overview state
   expandedThreadIds: Set<string>
   overviewShowAllParallel: boolean
@@ -69,9 +72,8 @@ export interface PanelUiState {
   expandedMsgSeqs: Set<number>
   copiedFeedback: boolean
   boardNotice: string | null
-  // Members state
-  membersSearchQuery: string
-  retiredCollapsed: boolean
+  // Details & inline transcript state
+  detailsSearchQuery: string
   expandedMember: string | null
   showTranscriptThinking: boolean
   transcriptExpanded: boolean
@@ -97,7 +99,8 @@ export interface PanelUiState {
   lastBannerSignature: string
   lastEmptySignature: string
   lastOverviewSignature: string
-  lastMembersListSignature: string
+  lastDetailsSignature: string
+  lastHistorySignature: string
   lastBoardFiltersSignature: string
   lastBoardListSignature: string
   lastGraphSvgSignature: string
@@ -117,21 +120,23 @@ export interface PanelDomRefs {
   statusText: HTMLElement
   refreshBtn: HTMLButtonElement
   popover: HTMLElement
+  historyModeBar: HTMLElement
+  historyModeText: HTMLElement
   tabsBar: HTMLElement
   tabOverviewBtn: HTMLButtonElement
   tabBoardBtn: HTMLButtonElement
-  tabMembersBtn: HTMLButtonElement
+  tabDetailsBtn: HTMLButtonElement
+  tabHistoryBtn: HTMLButtonElement
   tabBoardCount: HTMLElement
-  tabMembersCount: HTMLElement
+  tabDetailsCount: HTMLElement
+  tabHistoryCount: HTMLElement
   main: HTMLElement
   bannerHost: HTMLElement
   loadingView: HTMLElement
   errorView: HTMLElement
   emptyView: HTMLElement
   emptyHero: HTMLElement
-  emptySearchWrap: HTMLElement
-  emptySearchInput: HTMLInputElement
-  emptyList: HTMLElement
+  emptyFooter: HTMLElement
   agoraPanel: HTMLElement
   agoraModeBar: HTMLElement
   agoraModeFlowBtn: HTMLButtonElement
@@ -145,9 +150,13 @@ export interface PanelDomRefs {
   boardFilterDrawer: HTMLElement
   boardList: HTMLElement
   boardNewMsgBtn: HTMLButtonElement
-  membersView: HTMLElement
-  membersSearchInput: HTMLInputElement
-  membersList: HTMLElement
+  detailsView: HTMLElement
+  detailsSearchInput: HTMLInputElement
+  detailsList: HTMLElement
+  historyView: HTMLElement
+  historySearchInput: HTMLInputElement
+  historyFilterPills: HTMLElement
+  historyList: HTMLElement
   graphView: HTMLElement
   graphControls: HTMLElement
   graphReplayRow: HTMLElement
@@ -191,18 +200,24 @@ export interface PanelActions {
   openDiagramModal(): void
   closeDiagramModal(restoreFocus?: boolean): void
   handleDiagramModalTab(event: KeyboardEvent): void
+  openScreenshotLightbox(idx: number): void
+  retryScreenshot(path: string): void
+  ensureScreenshotsLoaded(swarm: SwarmDetail): void
   closeLightbox(): void
   closePopover(): void
   renderBoardFilterControls(): void
   renderBoardMessages(allowAutoScroll: boolean): boolean
-  renderMembers(): void
+  renderDetails(): void
+  renderHistory(): void
   renderGraph(swarm: SwarmDetail): void
   renderRoom(swarm: SwarmDetail): void
   setActiveTab(tab: PanelTab, focusTabBtn?: boolean): void
   setOverviewViewMode(mode: OverviewViewMode): void
   requestRefresh(): Promise<void>
-  requestSelectSwarm(swarmId: string | null): Promise<void>
+  requestSelectSwarm(swarmId: string | null, options?: { switchToOverview?: boolean }): Promise<void>
   fetchMemberTranscript(swarmId: string, memberName: string, silent?: boolean): Promise<void>
+  toggleMemberTranscript(memberName: string): void
+  copyMemberTranscript(memberName: string): Promise<void>
   jumpToMember(memberName: string): void
   jumpToBoardSeq(seq: number): void
   filterBoardByAgent(agentName: string, highlightSeq?: number): void

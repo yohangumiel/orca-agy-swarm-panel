@@ -11,16 +11,28 @@ export const TURN_ACTIVITY_CACHE_MAX_SIZE = 128
 export const MAX_ACTIVE_SKILLS = 3
 const MAX_SKILL_NAME_CHARS = 40
 const MAX_CURRENT_ACTIVITY_CHARS = 100
+export const MAX_DELIVERY_SUMMARY_CHARS = 220
 const MAX_SUMMARY_CHARS = 320
 const MAX_THINKING_PREVIEW_CHARS = 240
 const VALID_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/
 const SKILL_PATH_RE = /skills[\\/]+([A-Za-z0-9_.-]+)[\\/]+SKILL\.md/i
 const SKILLS_GET_CMD_RE = /\bskills\s+get\s+([A-Za-z0-9_.-]{2,40})\b/gi
+const API_KEY_TOKEN_RE =
+  /(?:^|[=:/?&'"`(\[{])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{10,}|gh[pousr]_[0-9A-Za-z]{8,}|github_pat_[0-9A-Za-z_]{16,})/
+const ENV_FILE_TOKEN_RE =
+  /(?:^|[\\/=:'"`(\[{])[^\\/=:'"`(\[{\s]*\.env(?:\.[A-Za-z0-9_-]+)*(?:[:#?/\\]|$)/i
+const MAX_DELIVERY_CLEAN_INPUT_CHARS = 4000
+const MAX_DELIVERY_LINE_CHARS = 600
+const GENERIC_HEADER_ONLY_RE =
+  /^(?:relat[óo]rio(?:\s+(?:final|curto))?|resumo|summary|overview|resultado(?:s)?|result(?:s)?|conclus[ãa]o|conclusion|entrega|deliverables?|arquivos?\s+(?:alterados?|modificados?|criados?)(?:\s+e\s+o\s+que\s+mudou(?:\s+em\s+cada\s+um)?)?|files?\s+(?:changed|modified|updated)|o\s+que\s+(?:mudou|foi\s+(?:feito|alterado|verificado))|changes?|what\s+changed|verifica[çc][ãa]o|verification|pend[êe]ncias?)\s*[:—–-]*$/i
+const GENERIC_HEADER_PREFIX_RE =
+  /^(?:relat[óo]rio(?:\s+(?:final|curto))?|resumo|summary|overview|resultado(?:s)?|result(?:s)?|conclus[ãa]o|conclusion|entrega|arquivos?\s+(?:alterados?|modificados?|criados?)|files?\s+(?:changed|modified|updated))\s*[:—–-]\s*/i
 
 export interface TurnActivityInfo {
   model: string
   activeSkills: string[]
   currentActivity: string | null
+  deliverySummary: string | null
 }
 
 interface TurnActivityCacheEntry {
@@ -429,6 +441,110 @@ function isSensitivePathOrText(raw: string): boolean {
   return lower.includes('.env') || lower.includes('segredo')
 }
 
+const LEAD_PUNCT_CHARS = new Set(["'", '"', '`', '(', '[', '{'])
+const TRAIL_PUNCT_CHARS = new Set(['.', ',', ';', ':', '!', '?', "'", '"', '`', ')', ']', '}'])
+
+function redactSensitiveTokens(text: string): string {
+  return text.replace(/\S+/g, (token) => {
+    let start = 0
+    let end = token.length
+    while (start < end && LEAD_PUNCT_CHARS.has(token[start])) {
+      start += 1
+    }
+    while (end > start && TRAIL_PUNCT_CHARS.has(token[end - 1])) {
+      end -= 1
+    }
+    if (start >= end) {
+      return token
+    }
+    const lead = token.slice(0, start)
+    const core = token.slice(start, end)
+    const trail = token.slice(end)
+    const lowerCore = core.toLowerCase()
+    if (
+      lowerCore.includes('segredo') ||
+      ENV_FILE_TOKEN_RE.test(core) ||
+      API_KEY_TOKEN_RE.test(core)
+    ) {
+      return `${lead}[redacted]${trail}`
+    }
+    return token
+  })
+}
+
+export function cleanDeliverySummary(raw: string): string | null {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  let text = raw.slice(0, MAX_DELIVERY_CLEAN_INPUT_CHARS).replace(/\r\n/g, '\n').trim()
+  if (text.length === 0) {
+    return null
+  }
+
+  // Strip fenced code blocks before line processing.
+  text = text.replace(/```[\s\S]*?(?:```|$)/g, '\n')
+
+  const substantiveLines: string[] = []
+  let accumulatedChars = 0
+
+  for (const rawLine of text.split('\n')) {
+    let line = rawLine.slice(0, MAX_DELIVERY_LINE_CHARS).trim()
+    if (
+      line.length === 0 ||
+      /^[-=_*]{3,}$/.test(line) ||
+      /^(?:Created At|Completed At):/i.test(line)
+    ) {
+      continue
+    }
+
+    // Unwrap bounded markdown links [label](url) -> label (linear-time, no ReDoS).
+    line = line.replace(/\[([^\]\n]{1,120})\]\([^)\n]{1,300}\)/g, '$1')
+    // Strip heading hashes, list bullets/numbering, and blockquotes.
+    line = line.replace(/^#{1,6}\s+/, '')
+    line = line.replace(/^(?:[-*•>—–]+|\d+[.)])\s+/, '')
+    line = line.replace(/^#{1,6}\s+/, '')
+    // Strip inline markdown markers without mangling snake_case identifiers.
+    line = line.replace(/\*\*|__|[*`~]+/g, '')
+    line = line.replace(/^(?:[-*•>—–]+|\d+[.)])\s+/, '')
+    line = line.replace(/\s+/g, ' ').trim()
+
+    if (line.length === 0 || GENERIC_HEADER_ONLY_RE.test(line)) {
+      continue
+    }
+
+    line = line.replace(GENERIC_HEADER_PREFIX_RE, '').trim()
+    if (line.length === 0 || GENERIC_HEADER_ONLY_RE.test(line)) {
+      continue
+    }
+
+    line = redactSensitiveTokens(line)
+    line = line.replace(/\s+/g, ' ').trim()
+    if (line.length === 0) {
+      continue
+    }
+
+    substantiveLines.push(line)
+    accumulatedChars += line.length + 1
+    if (accumulatedChars >= MAX_DELIVERY_SUMMARY_CHARS + 80) {
+      break
+    }
+  }
+
+  if (substantiveLines.length === 0) {
+    return null
+  }
+
+  const joined = substantiveLines.join(' ').replace(/\s+/g, ' ').trim()
+  if (joined.length === 0 || /^(?:\[redacted\]|[\s.,;:!?—–-])*$/i.test(joined)) {
+    return null
+  }
+
+  if (joined.length <= MAX_DELIVERY_SUMMARY_CHARS) {
+    return joined
+  }
+  return `${joined.slice(0, MAX_DELIVERY_SUMMARY_CHARS - 1).trimEnd()}…`
+}
+
 function safeBasenameFromPath(rawPath: string): string | null {
   const trimmed = rawPath.trim().replace(/[\\/]+$/, '')
   if (trimmed.length === 0 || isSensitivePathOrText(trimmed)) {
@@ -552,11 +668,22 @@ function parseTurnActivityDetailed(lines: readonly string[]): {
   const activeSkills: string[] = []
   let lastInProgressStepTitle: string | null = null
   let lastToolActivity: string | null = null
+  let lastSendMessageSummary: string | null = null
+  let lastPlannerResponseSummary: string | null = null
 
   for (const rec of turnRecords) {
     const recType = (readString(rec, 'type') ?? '').trim().toUpperCase()
     if (recType === 'USER_INPUT') {
       continue
+    }
+    if (recType === 'PLANNER_RESPONSE') {
+      const plannerContent = readNonEmptyString(rec, 'content')
+      if (plannerContent) {
+        const cleaned = cleanDeliverySummary(plannerContent)
+        if (cleaned) {
+          lastPlannerResponseSummary = cleaned
+        }
+      }
     }
     const rawCalls = rec.tool_calls ?? rec.toolCalls
     if (!Array.isArray(rawCalls)) {
@@ -573,7 +700,15 @@ function parseTurnActivityDetailed(lines: readonly string[]): {
       const toolLower = toolName.toLowerCase()
       const args = parseToolCallArgs(call.args ?? call.arguments)
 
-      if (toolLower === 'read_file' || toolLower === 'view_file') {
+      if (toolLower === 'send_message') {
+        const msg = unwrapToolArgString(args.Message ?? args.message)
+        if (msg.length > 0) {
+          const cleaned = cleanDeliverySummary(msg)
+          if (cleaned) {
+            lastSendMessageSummary = cleaned
+          }
+        }
+      } else if (toolLower === 'read_file' || toolLower === 'view_file') {
         const rawPath = unwrapToolArgString(
           args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath
         )
@@ -626,7 +761,8 @@ function parseTurnActivityDetailed(lines: readonly string[]): {
     info: {
       model,
       activeSkills,
-      currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null
+      currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null,
+      deliverySummary: lastSendMessageSummary ?? lastPlannerResponseSummary ?? null
     },
     sawUserInput: lastUserInputIdx >= 0
   }
@@ -640,7 +776,8 @@ function cloneTurnActivityInfo(info: TurnActivityInfo): TurnActivityInfo {
   return {
     model: info.model,
     activeSkills: [...info.activeSkills],
-    currentActivity: info.currentActivity
+    currentActivity: info.currentActivity,
+    deliverySummary: info.deliverySummary
   }
 }
 
@@ -683,7 +820,12 @@ export async function extractTurnActivityFromTail(
   brainRoot: string,
   conversationId: string
 ): Promise<TurnActivityInfo> {
-  const empty: TurnActivityInfo = { model: '', activeSkills: [], currentActivity: null }
+  const empty: TurnActivityInfo = {
+    model: '',
+    activeSkills: [],
+    currentActivity: null,
+    deliverySummary: null
+  }
   const transcriptPath = resolveMemberTranscriptPath(brainRoot, conversationId)
   if (!transcriptPath) {
     return empty
@@ -723,7 +865,10 @@ export async function extractTurnActivityFromTail(
       const parsed = parseTurnActivityDetailed(lines)
       info = parsed.info
       const hasUsefulData =
-        Boolean(info.model) || info.activeSkills.length > 0 || Boolean(info.currentActivity)
+        Boolean(info.model) ||
+        info.activeSkills.length > 0 ||
+        Boolean(info.currentActivity) ||
+        Boolean(info.deliverySummary)
       const needsEarlierTurnContext = !parsed.sawUserInput && info.activeSkills.length === 0
 
       if (

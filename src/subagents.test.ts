@@ -21,8 +21,10 @@ import {
   readTranscriptHeadInfo
 } from './subagents'
 import {
+  cleanDeliverySummary,
   clearTurnActivityCacheForTest,
   extractTurnActivityFromTail,
+  MAX_DELIVERY_SUMMARY_CHARS,
   parseTurnActivityFromLines
 } from './transcript'
 
@@ -1710,9 +1712,19 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
 
     // Reject path traversal and Windows ADS conversation IDs
     const traversal = await extractTurnActivityFromTail(brainRoot, '../escape')
-    assert.deepEqual(traversal, { model: '', activeSkills: [], currentActivity: null })
+    assert.deepEqual(traversal, {
+      model: '',
+      activeSkills: [],
+      currentActivity: null,
+      deliverySummary: null
+    })
     const ads = await extractTurnActivityFromTail(brainRoot, 'conv:stream')
-    assert.deepEqual(ads, { model: '', activeSkills: [], currentActivity: null })
+    assert.deepEqual(ads, {
+      model: '',
+      activeSkills: [],
+      currentActivity: null,
+      deliverySummary: null
+    })
 
     // Create a > 80 KiB transcript where earlier skill is outside the 64 KiB tail
     const convId = 'conv-tail-1'
@@ -2446,5 +2458,459 @@ describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery
     assert.equal(info.model, 'MODEL_LATEST')
     assert.equal(info.currentActivity, 'Editing worker.ts')
     assert.deepEqual(info.activeSkills, ['orca-cli'])
+  })
+
+  test('v0.14.0: parseTurnActivityFromLines extracts deliverySummary (send_message priority, PLANNER_RESPONSE fallback, <= 220 chars, secret redaction)', () => {
+    // 1. send_message (JSON-escaped args.Message) wins over later PLANNER_RESPONSE.content and earlier turns
+    const sendMsgLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'send_message',
+            args: { Message: JSON.stringify('Stale report from previous turn') }
+          }
+        ]
+      }),
+      JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'Current turn task' }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_DELIVERY',
+        tool_calls: [
+          {
+            name: 'send_message',
+            args: { Message: JSON.stringify('Intermediate progress update') }
+          },
+          {
+            name: 'send_message',
+            args: {
+              Message: JSON.stringify(
+                [
+                  '## Summary',
+                  '1. Arquivos alterados:',
+                  '- `src/transcript.ts`: added **deliverySummary** extraction.',
+                  '- [src/parser.ts](file:///D:/repos/app/src/parser.ts): preserved field in budget.',
+                  '```ts',
+                  'const secret = "code block should be stripped";',
+                  '```',
+                  'All 42 unit tests passed.'
+                ].join('\n')
+              )
+            }
+          }
+        ]
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        content: 'Short closing acknowledgment that should not override send_message.'
+      })
+    ]
+
+    const sendInfo = parseTurnActivityFromLines(sendMsgLines)
+    assert.equal(
+      sendInfo.deliverySummary,
+      'src/transcript.ts: added deliverySummary extraction. src/parser.ts: preserved field in budget. All 42 unit tests passed.'
+    )
+    assert.ok(!sendInfo.deliverySummary.includes('code block should be stripped'))
+    assert.ok(!sendInfo.deliverySummary.includes('Arquivos alterados'))
+
+    // 2. Fallback to latest non-empty PLANNER_RESPONSE.content when there is no send_message
+    const fallbackLines = [
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'Check docs' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        content: 'First draft response.'
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        content: 'Summary: Updated README and verified all links.'
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        content: '   '
+      })
+    ]
+    const fallbackInfo = parseTurnActivityFromLines(fallbackLines)
+    assert.equal(fallbackInfo.deliverySummary, 'Updated README and verified all links.')
+
+    // 3. Truncates cleanly to <= 220 chars with ellipsis
+    const longMsg = `Completed refactoring across modules: ${'validated edge case handling and schema migration '.repeat(8)}`
+    const longInfo = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'send_message', args: { message: JSON.stringify(longMsg) } }]
+      })
+    ])
+    assert.ok(longInfo.deliverySummary !== null)
+    assert.ok(longInfo.deliverySummary.length <= MAX_DELIVERY_SUMMARY_CHARS)
+    assert.ok(longInfo.deliverySummary.endsWith('…'))
+
+    // 4. Redacts .env, D:\INCOR\segredos, and obvious API keys (sk-..., AIza..., ghp_...)
+    const secretText = [
+      'Checked .env.production and D:\\INCOR\\segredos\\keys.json.',
+      'Rotated sk-proj-AbCdEf1234567890, AIzaSyDummyKey1234567890, and ghp_SecretToken12345678 successfully.'
+    ].join('\n')
+    const redactedInfo = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'send_message', args: { Message: JSON.stringify(secretText) } }]
+      })
+    ])
+    assert.ok(redactedInfo.deliverySummary !== null)
+    assert.ok(!redactedInfo.deliverySummary.toLowerCase().includes('.env'))
+    assert.ok(!redactedInfo.deliverySummary.toLowerCase().includes('segredo'))
+    assert.ok(!redactedInfo.deliverySummary.includes('sk-proj-'))
+    assert.ok(!redactedInfo.deliverySummary.includes('AIzaSy'))
+    assert.ok(!redactedInfo.deliverySummary.includes('ghp_'))
+    assert.ok(redactedInfo.deliverySummary.includes('[redacted]'))
+
+    // Only sensitive content -> omitted as null
+    assert.equal(cleanDeliverySummary('D:\\INCOR\\segredos\\keys.env'), null)
+  })
+
+  test('v0.14.0: completed parallel subagents receive deliverySummary (no stale currentActivity), recent inactive runs are capped, and enforceSnapshotBudget preserves/truncates deliverySummary', async () => {
+    clearSubagentCachesForTest()
+    const tmpRoot = await createTempDir('agy-delivery-summary-')
+    const slotDir = path.join(tmpRoot, 'slot-delivery')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'repo-delivery')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    const wsUris = JSON.stringify([toFileUri(projectDir)])
+    const dbPath = path.join(slotDir, 'conversation_summaries.db')
+    const nowMs = Date.UTC(2026, 11, 27, 21, 0, 0)
+
+    await createConversationSummariesDb(dbPath, [
+      // Active parallel run with 1 running worker + 1 current-turn done worker + 1 older-turn done worker
+      {
+        conversation_id: 'par-live-orch',
+        title: 'Live Delivery Run',
+        last_modified_time: '2026-12-27 20:59:55+00:00',
+        last_user_input_time: '2026-12-27 20:55:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'par-live-running',
+        title: 'Still Running',
+        last_modified_time: '2026-12-27 20:59:58+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        agent_name: 'coder',
+        spawner_conversation_id: 'par-live-orch',
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'par-live-done-curr',
+        title: 'Finished This Turn',
+        last_modified_time: '2026-12-27 20:58:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'research',
+        spawner_conversation_id: 'par-live-orch',
+        not_fully_idle: 0
+      },
+      {
+        conversation_id: 'par-live-done-old',
+        title: 'Finished Earlier Turn',
+        last_modified_time: '2026-12-27 20:40:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'auditor',
+        spawner_conversation_id: 'par-live-orch',
+        not_fully_idle: 0
+      },
+      // Recently finished inactive parallel run
+      {
+        conversation_id: 'par-recent-done-orch',
+        title: 'Recent Completed Run',
+        last_modified_time: '2026-12-27 20:50:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0
+      },
+      {
+        conversation_id: 'par-recent-done-w1',
+        title: 'Finished Worker 1',
+        last_modified_time: '2026-12-27 20:49:50+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'coder',
+        spawner_conversation_id: 'par-recent-done-orch',
+        not_fully_idle: 0
+      }
+    ])
+
+    await writeTranscript(brainRoot, 'par-live-running', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_RUNNING',
+        tool_calls: [{ name: 'edit_file', args: { Path: JSON.stringify('src/live.ts') } }]
+      }
+    ])
+    await writeTranscript(brainRoot, 'par-live-done-curr', [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'Goal: Audit parser.' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_DONE_CURR',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/orca-cli/SKILL.md' } },
+          { name: 'edit_file', args: { Path: JSON.stringify('src/parser.ts') } },
+          {
+            name: 'send_message',
+            args: {
+              Message: JSON.stringify(
+                '1. Arquivos alterados:\n- `src/parser.ts`: preserved deliverySummary in enforceSnapshotBudget.'
+              )
+            }
+          }
+        ]
+      }
+    ])
+    await writeTranscript(brainRoot, 'par-live-done-old', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_DONE_OLD',
+        tool_calls: [
+          {
+            name: 'send_message',
+            args: { Message: JSON.stringify('Old turn delivery should not be loaded on active run.') }
+          }
+        ]
+      }
+    ])
+    await writeTranscript(brainRoot, 'par-recent-done-w1', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_RECENT_INACTIVE',
+        content: 'Completed backend cleanup and verified 100% of tests pass.'
+      }
+    ])
+
+    const workspace: FocusedWorkspaceInfo = {
+      workspaceId: 'ws-delivery',
+      displayName: 'DeliveryRepo',
+      branch: 'main',
+      path: projectDir,
+      canonicalPath: canonicalizeFsPath(projectDir)
+    }
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace,
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+
+    const liveRun = res.swarms.find((s) => s.summary.swarmId === 'par-live-orch')
+    assert.ok(liveRun)
+    const liveRunning = liveRun.detail.members.find((m) => m.conversationId === 'par-live-running')
+    const liveDoneCurr = liveRun.detail.members.find((m) => m.conversationId === 'par-live-done-curr')
+    const liveDoneOld = liveRun.detail.members.find((m) => m.conversationId === 'par-live-done-old')
+
+    assert.equal(liveRunning?.currentActivity, 'Editing live.ts')
+    assert.equal(liveRunning?.deliverySummary, undefined)
+
+    assert.equal(liveDoneCurr?.inCurrentTurn, true)
+    assert.equal(
+      liveDoneCurr?.deliverySummary,
+      'src/parser.ts: preserved deliverySummary in enforceSnapshotBudget.'
+    )
+    assert.equal(liveDoneCurr?.currentActivity, undefined)
+    assert.equal(liveDoneCurr?.activeSkills, undefined)
+    assert.equal(liveDoneCurr?.model, 'MODEL_DONE_CURR')
+
+    assert.equal(liveDoneOld?.inCurrentTurn, false)
+    assert.equal(liveDoneOld?.deliverySummary, undefined)
+
+    const inactiveRun = res.swarms.find((s) => s.summary.swarmId === 'par-recent-done-orch')
+    assert.ok(inactiveRun)
+    assert.equal(inactiveRun.detail.isActive, false)
+    const recentW1 = inactiveRun.detail.members.find((m) => m.conversationId === 'par-recent-done-w1')
+    assert.equal(recentW1?.deliverySummary, 'Completed backend cleanup and verified 100% of tests pass.')
+    assert.equal(recentW1?.currentActivity, undefined)
+    assert.equal(recentW1?.model, 'MODEL_RECENT_INACTIVE')
+
+    // Verify enforceSnapshotBudget preserves deliverySummary normally, truncates to <= 120 chars under pressure,
+    // and drops deliverySummary before dropping members under extreme pressure.
+    const longDelivery = 'D'.repeat(210)
+    const memberWithLongDelivery = {
+      ...liveDoneCurr!,
+      deliverySummary: longDelivery
+    }
+    const baseSnapshot: SwarmPanelSnapshot = {
+      generatedAt: nowMs,
+      workspace: {
+        workspaceId: 'ws-delivery',
+        displayName: 'DeliveryRepo',
+        branch: 'main',
+        path: projectDir
+      },
+      selectionMode: 'auto',
+      selectedSwarmId: liveRun.summary.swarmId,
+      activeSwarmId: liveRun.summary.swarmId,
+      activeSwarm: {
+        ...liveRun.detail,
+        members: [liveRun.detail.members[0], memberWithLongDelivery],
+        narrator: { summary: 'N'.repeat(1500), raw: { pad: 'R'.repeat(4000) } }
+      },
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
+      recentSwarms: [liveRun.summary],
+      warnings: []
+    }
+
+    // Step 1 drops narrator.raw -> deliverySummary preserved verbatim
+    const preserved = enforceSnapshotBudget(baseSnapshot, 4000)
+    const preservedMember = preserved.activeSwarm?.members.find(
+      (m) => m.conversationId === 'par-live-done-curr'
+    )
+    assert.equal(preservedMember?.deliverySummary, longDelivery)
+
+    // Step 3 pressure -> deliverySummary truncated to <= 120 chars (with ellipsis)
+    const pressureSnapshot: SwarmPanelSnapshot = {
+      ...baseSnapshot,
+      activeSwarm: {
+        ...liveRun.detail,
+        members: [liveRun.detail.members[0], memberWithLongDelivery],
+        narrator: null,
+        plan: null
+      }
+    }
+    const fullPressureBytes = Buffer.byteLength(JSON.stringify(pressureSnapshot), 'utf8')
+    const truncated = enforceSnapshotBudget(pressureSnapshot, fullPressureBytes - 20)
+    const truncatedMember = truncated.activeSwarm?.members.find(
+      (m) => m.conversationId === 'par-live-done-curr'
+    )
+    assert.ok(truncatedMember?.deliverySummary !== undefined)
+    assert.ok(truncatedMember.deliverySummary.length <= 120)
+    assert.ok(truncatedMember.deliverySummary.endsWith('…'))
+
+    // Step 5 extreme budget -> deliverySummary dropped while keeping members intact
+    const truncatedBytes = Buffer.byteLength(JSON.stringify(truncated), 'utf8')
+    const extreme = enforceSnapshotBudget(pressureSnapshot, truncatedBytes - 10)
+    const extremeMember = extreme.activeSwarm?.members.find(
+      (m) => m.conversationId === 'par-live-done-curr'
+    )
+    assert.ok(extremeMember)
+    assert.equal(extremeMember.deliverySummary, undefined)
+  })
+
+  test('v0.14.0 regressions: redacts quoted API keys and .env:line, avoids ReDoS, and enriches killed parallel subagents', async () => {
+    clearSubagentCachesForTest()
+
+    // 1. Quoted API keys & .env:line / .env#L10 must all be redacted
+    const secretLine = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      model: 'MODEL_SEC',
+      tool_calls: [
+        {
+          name: 'send_message',
+          args: {
+            Message: JSON.stringify(
+              'Updated config with OPENAI_API_KEY="sk-proj-AbCdEf1234567890" token:\'ghp_SecretToken123456\' {"api_key":"sk-ant-1234567890"} and checked src/.env:12 and .env.local#L10-L20 cleanly.'
+            )
+          }
+        }
+      ]
+    })
+    const parsedSec = parseTurnActivityFromLines([secretLine])
+    assert.ok(parsedSec.deliverySummary)
+    assert.equal(parsedSec.deliverySummary.includes('sk-proj-'), false)
+    assert.equal(parsedSec.deliverySummary.includes('ghp_Secret'), false)
+    assert.equal(parsedSec.deliverySummary.includes('sk-ant-'), false)
+    assert.equal(parsedSec.deliverySummary.includes('.env'), false)
+    assert.ok(parsedSec.deliverySummary.includes('[redacted]'))
+
+    // 2. Linear-time check on pathological punctuation & unclosed markdown brackets
+    const t0 = Date.now()
+    const pathoLine = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      content: `${'['.repeat(10_000)} ${'.'.repeat(40_000)}a finished safely.`
+    })
+    const parsedPatho = parseTurnActivityFromLines([pathoLine])
+    assert.ok(Date.now() - t0 < 200)
+    assert.ok(parsedPatho.deliverySummary !== null)
+
+    // 3. Killed parallel subagent that sent a delivery still receives deliverySummary
+    const tmpRoot = await createTempDir('agy-killed-delivery-')
+    const slotDir = path.join(tmpRoot, 'slot-kd')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'repo-kd')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    const wsUri = JSON.stringify([toFileUri(projectDir)])
+    const dbPath = path.join(slotDir, 'conversation_summaries.db')
+    const nowMs = Date.UTC(2026, 11, 27, 22, 55, 0)
+
+    await createConversationSummariesDb(dbPath, [
+      {
+        conversation_id: 'kd-parent',
+        title: 'Killed Subagent Run',
+        last_modified_time: '2026-12-27 22:54:50+00:00',
+        last_user_input_time: '2026-12-27 22:50:00+00:00',
+        workspace_uris: wsUri,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0
+      },
+      {
+        conversation_id: 'kd-child',
+        title: 'Killed Worker',
+        last_modified_time: '2026-12-27 22:54:00+00:00',
+        workspace_uris: wsUri,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'coder',
+        spawner_conversation_id: 'kd-parent',
+        not_fully_idle: 0,
+        killed: 1
+      }
+    ])
+
+    await writeTranscript(brainRoot, 'kd-child', [
+      {
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_KILLED_DELIVERY',
+        tool_calls: [
+          {
+            name: 'send_message',
+            args: { Message: JSON.stringify('Delivered full audit report before shutdown.') }
+          }
+        ]
+      }
+    ])
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: {
+        workspaceId: 'ws-kd',
+        displayName: 'KDRepo',
+        branch: 'main',
+        path: projectDir,
+        canonicalPath: canonicalizeFsPath(projectDir)
+      },
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+    assert.equal(res.swarms.length, 1)
+    const killedSub = res.swarms[0].detail.members.find((m) => m.conversationId === 'kd-child')
+    assert.ok(killedSub)
+    assert.equal(killedSub.killed, true)
+    assert.equal(killedSub.deliverySummary, 'Delivered full audit report before shutdown.')
+    assert.equal(killedSub.model, 'MODEL_KILLED_DELIVERY')
   })
 })

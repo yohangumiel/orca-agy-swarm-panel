@@ -623,7 +623,8 @@ export function enforceSnapshotBudget(
             ...(m.updatedAtMs !== undefined ? { updatedAtMs: m.updatedAtMs } : {}),
             ...(m.inCurrentTurn !== undefined ? { inCurrentTurn: m.inCurrentTurn } : {}),
             ...(m.activeSkills !== undefined ? { activeSkills: [...m.activeSkills] } : {}),
-            ...(m.currentActivity !== undefined ? { currentActivity: m.currentActivity } : {})
+            ...(m.currentActivity !== undefined ? { currentActivity: m.currentActivity } : {}),
+            ...(m.deliverySummary !== undefined ? { deliverySummary: m.deliverySummary } : {})
           })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,
@@ -703,9 +704,20 @@ export function enforceSnapshotBudget(
   }
 
   if (cloned.activeSwarm && cloned.activeSwarm.members.length > 0) {
-    cloned.activeSwarm.members = cloned.activeSwarm.members.map((m) =>
-      m.taskBrief ? { ...m, taskBrief: truncateString(m.taskBrief, 140) } : m
-    )
+    cloned.activeSwarm.members = cloned.activeSwarm.members.map((m) => {
+      const nextTaskBrief = m.taskBrief ? truncateString(m.taskBrief, 140) : m.taskBrief
+      const nextDelivery = m.deliverySummary
+        ? truncateString(m.deliverySummary, 120)
+        : m.deliverySummary
+      if (nextTaskBrief === m.taskBrief && nextDelivery === m.deliverySummary) {
+        return m
+      }
+      return {
+        ...m,
+        ...(nextTaskBrief !== undefined ? { taskBrief: nextTaskBrief } : {}),
+        ...(nextDelivery !== undefined ? { deliverySummary: nextDelivery } : {})
+      }
+    })
     if (measureJsonBytes(cloned) < maxBytes) {
       return cloned
     }
@@ -752,6 +764,18 @@ export function enforceSnapshotBudget(
     }
     if (cloned.activeSwarm.plan !== null) {
       cloned.activeSwarm.plan = null
+      if (measureJsonBytes(cloned) < maxBytes) {
+        return cloned
+      }
+    }
+    if (cloned.activeSwarm.members.some((m) => m.deliverySummary !== undefined)) {
+      cloned.activeSwarm.members = cloned.activeSwarm.members.map((m) => {
+        if (m.deliverySummary === undefined) {
+          return m
+        }
+        const { deliverySummary: _dropped, ...rest } = m
+        return rest
+      })
       if (measureJsonBytes(cloned) < maxBytes) {
         return cloned
       }

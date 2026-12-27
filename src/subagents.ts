@@ -35,6 +35,9 @@ const DEFAULT_SOLO_ACTIVE_STALE_MS = 30 * 60 * 1000
 const DB_CACHE_MAX_SIZE = 64
 const TURN_TIMESTAMP_TOLERANCE_MS = 2_000
 const FALLBACK_WAVE_WINDOW_MS = 5 * 60_000
+export const MAX_DELIVERY_ENRICH_PER_RUN = 8
+const MAX_DELIVERY_ENRICH_ACTIVE_PER_RUN = 12
+const MAX_RECENT_INACTIVE_DELIVERY_RUNS = 3
 
 interface SqliteStatement {
   all(...params: unknown[]): unknown[]
@@ -1687,14 +1690,39 @@ export async function discoverParallelRuns(params: {
   }
 
   // Enrich active runs (Pure Swarm, Hybrid Swarm, and Pure Parallel) with live activeSkills
-  // and currentActivity from transcript tails — strictly for coordinator/orchestrator and
-  // currently active members so dead/historical transcripts are never read.
+  // and currentActivity for coordinator/orchestrator and active members, plus deliverySummary
+  // for completed parallel subagents in the current turn. Also enrich deliverySummary for up
+  // to the 8 most recent completed parallel subagents across the 3 most recent inactive runs
+  // (all backed by the (mtimeMs, size) LRU cache in transcript.ts).
+  const isDoneParallelSubagent = (m: SwarmMember): boolean =>
+    (m.killed || m.phase === 'stopped' || m.phase === 'killed') &&
+    m.role !== 'coordinator' &&
+    m.memberOrigin === 'parallel' &&
+    m.conversationId.length > 0
+
   const activeEntries = Array.from(bySwarmId.entries()).filter(
     ([, record]) => record.detail.isActive
   )
-  await Promise.all(
-    activeEntries.map(async ([swarmId, record]) => {
-      const targetIndices: number[] = []
+  const inactiveDeliveryEntries = Array.from(bySwarmId.entries())
+    .filter(
+      ([, record]) =>
+        !record.detail.isActive && record.detail.members.some(isDoneParallelSubagent)
+    )
+    .sort(([idA, recA], [idB, recB]) => {
+      if (recA.detail.matchesWorkspace !== recB.detail.matchesWorkspace) {
+        return recA.detail.matchesWorkspace ? -1 : 1
+      }
+      if (recA.detail.updatedAtMs !== recB.detail.updatedAtMs) {
+        return recB.detail.updatedAtMs - recA.detail.updatedAtMs
+      }
+      return idA.localeCompare(idB)
+    })
+    .slice(0, MAX_RECENT_INACTIVE_DELIVERY_RUNS)
+
+  await Promise.all([
+    ...activeEntries.map(async ([swarmId, record]) => {
+      const activeTargetIndices: number[] = []
+      const doneDeliveryCandidates: number[] = []
       for (let i = 0; i < record.detail.members.length; i += 1) {
         const m = record.detail.members[i]
         if (
@@ -1705,12 +1733,118 @@ export async function discoverParallelRuns(params: {
             m.phase === 'waiting' ||
             m.phase === 'running')
         ) {
-          targetIndices.push(i)
+          activeTargetIndices.push(i)
+        } else if (isDoneParallelSubagent(m) && m.inCurrentTurn === true) {
+          doneDeliveryCandidates.push(i)
         }
       }
-      if (targetIndices.length === 0) {
+
+      doneDeliveryCandidates.sort((a, b) => {
+        const mA = record.detail.members[a]
+        const mB = record.detail.members[b]
+        const diff = (mB.updatedAtMs ?? 0) - (mA.updatedAtMs ?? 0)
+        return diff !== 0 ? diff : mA.name.localeCompare(mB.name)
+      })
+      const doneDeliveryIndices = doneDeliveryCandidates.slice(
+        0,
+        MAX_DELIVERY_ENRICH_ACTIVE_PER_RUN
+      )
+
+      if (activeTargetIndices.length === 0 && doneDeliveryIndices.length === 0) {
         return
       }
+
+      const [activeTailInfos, doneTailInfos] = await Promise.all([
+        Promise.all(
+          activeTargetIndices.map((idx) =>
+            extractTurnActivityFromTail(
+              record.detail.brainRoot,
+              record.detail.members[idx].conversationId
+            )
+          )
+        ),
+        Promise.all(
+          doneDeliveryIndices.map((idx) =>
+            extractTurnActivityFromTail(
+              record.detail.brainRoot,
+              record.detail.members[idx].conversationId
+            )
+          )
+        )
+      ])
+
+      let changed = false
+      const nextMembers = [...record.detail.members]
+
+      for (let i = 0; i < activeTargetIndices.length; i += 1) {
+        const memberIdx = activeTargetIndices[i]
+        const member = nextMembers[memberIdx]
+        const tailInfo = activeTailInfos[i]
+        const hasSkills = tailInfo.activeSkills.length > 0
+        const hasActivity = tailInfo.currentActivity !== null
+        const fillModel = !member.model && tailInfo.model.length > 0
+        if (!hasSkills && !hasActivity && !fillModel) {
+          continue
+        }
+        changed = true
+        nextMembers[memberIdx] = {
+          ...member,
+          ...(fillModel ? { model: tailInfo.model } : {}),
+          ...(hasSkills ? { activeSkills: tailInfo.activeSkills } : {}),
+          ...(hasActivity ? { currentActivity: tailInfo.currentActivity ?? undefined } : {})
+        }
+      }
+
+      for (let i = 0; i < doneDeliveryIndices.length; i += 1) {
+        const memberIdx = doneDeliveryIndices[i]
+        const member = nextMembers[memberIdx]
+        const tailInfo = doneTailInfos[i]
+        const hasDelivery = tailInfo.deliverySummary !== null
+        const fillModel = !member.model && tailInfo.model.length > 0
+        if (!hasDelivery && !fillModel) {
+          continue
+        }
+        changed = true
+        nextMembers[memberIdx] = {
+          ...member,
+          ...(fillModel ? { model: tailInfo.model } : {}),
+          ...(hasDelivery ? { deliverySummary: tailInfo.deliverySummary ?? undefined } : {})
+        }
+      }
+
+      if (changed) {
+        bySwarmId.set(swarmId, {
+          ...record,
+          detail: {
+            ...record.detail,
+            members: nextMembers
+          }
+        })
+      }
+    }),
+    ...inactiveDeliveryEntries.map(async ([swarmId, record]) => {
+      const doneCandidates: number[] = []
+      for (let i = 0; i < record.detail.members.length; i += 1) {
+        if (isDoneParallelSubagent(record.detail.members[i])) {
+          doneCandidates.push(i)
+        }
+      }
+      if (doneCandidates.length === 0) {
+        return
+      }
+
+      doneCandidates.sort((a, b) => {
+        const mA = record.detail.members[a]
+        const mB = record.detail.members[b]
+        const curA = mA.inCurrentTurn === true ? 1 : 0
+        const curB = mB.inCurrentTurn === true ? 1 : 0
+        if (curA !== curB) {
+          return curB - curA
+        }
+        const diff = (mB.updatedAtMs ?? 0) - (mA.updatedAtMs ?? 0)
+        return diff !== 0 ? diff : mA.name.localeCompare(mB.name)
+      })
+      const targetIndices = doneCandidates.slice(0, MAX_DELIVERY_ENRICH_PER_RUN)
 
       const tailInfos = await Promise.all(
         targetIndices.map((idx) =>
@@ -1727,18 +1861,16 @@ export async function discoverParallelRuns(params: {
         const memberIdx = targetIndices[i]
         const member = nextMembers[memberIdx]
         const tailInfo = tailInfos[i]
-        const hasSkills = tailInfo.activeSkills.length > 0
-        const hasActivity = tailInfo.currentActivity !== null
+        const hasDelivery = tailInfo.deliverySummary !== null
         const fillModel = !member.model && tailInfo.model.length > 0
-        if (!hasSkills && !hasActivity && !fillModel) {
+        if (!hasDelivery && !fillModel) {
           continue
         }
         changed = true
         nextMembers[memberIdx] = {
           ...member,
           ...(fillModel ? { model: tailInfo.model } : {}),
-          ...(hasSkills ? { activeSkills: tailInfo.activeSkills } : {}),
-          ...(hasActivity ? { currentActivity: tailInfo.currentActivity ?? undefined } : {})
+          ...(hasDelivery ? { deliverySummary: tailInfo.deliverySummary ?? undefined } : {})
         }
       }
 
@@ -1752,7 +1884,7 @@ export async function discoverParallelRuns(params: {
         })
       }
     })
-  )
+  ])
 }
 
 function pickSoloTitle(row: ConversationSummaryRow): string {

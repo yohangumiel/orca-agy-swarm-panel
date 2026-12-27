@@ -19,7 +19,7 @@ import type {
   TranscriptCacheEntry
 } from './types'
 
-export const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members']
+export const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'details', 'history']
 export const BOARD_KIND_OPTIONS: readonly BoardKindFilter[] = [
   'all',
   'brief',
@@ -39,6 +39,63 @@ export const MAX_TRANSCRIPT_CACHE = 24
 export const MAX_SCREENSHOT_CACHE = 20
 
 const BROADCAST_MENTIONS = new Set(['all', 'everyone', 'swarm', 'here'])
+
+export interface PartitionedSwarmMembers {
+  coordinator: SwarmMember | null
+  isParallel: boolean
+  isHybrid: boolean
+  detailsSwarmWorkers: SwarmMember[]
+  detailsParallelSubagents: SwarmMember[]
+  earlierSwarmWorkers: SwarmMember[]
+  earlierParallelSubagents: SwarmMember[]
+}
+
+export function partitionSwarmMembers(swarm: SwarmDetail): PartitionedSwarmMembers {
+  const isParallel = isParallelRun(swarm)
+  const coordinator = isParallel
+    ? swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
+    : swarm.members.find((m) => isOrchestratorOrCoordinator(m) && m.memberOrigin !== 'parallel') ??
+      swarm.members.find((m) => isOrchestratorOrCoordinator(m)) ??
+      null
+
+  const allWorkers = swarm.members.filter((m) => m !== coordinator)
+  const parallelSubagents = isParallel
+    ? allWorkers
+    : allWorkers.filter((m) => m.memberOrigin === 'parallel')
+  const swarmWorkers = isParallel
+    ? []
+    : allWorkers.filter((m) => m.memberOrigin !== 'parallel')
+  const isHybrid = !isParallel && parallelSubagents.length > 0
+
+  if (!swarm.isActive) {
+    // Finished or historical run selected for inspection: show all agents in Details
+    return {
+      coordinator,
+      isParallel,
+      isHybrid,
+      detailsSwarmWorkers: swarmWorkers,
+      detailsParallelSubagents: parallelSubagents,
+      earlierSwarmWorkers: [],
+      earlierParallelSubagents: []
+    }
+  }
+
+  // Live run: keep Details focused on current turn / active workers, move older/retired to History
+  const detailsSwarmWorkers = swarmWorkers.filter((m) => isSwarmWorkerLiveActive(m))
+  const earlierSwarmWorkers = swarmWorkers.filter((m) => !isSwarmWorkerLiveActive(m))
+  const detailsParallelSubagents = parallelSubagents.filter((m) => m.inCurrentTurn !== false)
+  const earlierParallelSubagents = parallelSubagents.filter((m) => m.inCurrentTurn === false)
+
+  return {
+    coordinator,
+    isParallel,
+    isHybrid,
+    detailsSwarmWorkers,
+    detailsParallelSubagents,
+    earlierSwarmWorkers,
+    earlierParallelSubagents
+  }
+}
 
 export function measureMainContentWidth(mainEl: HTMLElement, widthOverride?: number): number {
   if (typeof widthOverride === 'number') {
@@ -94,6 +151,7 @@ export function createInitialState(mainEl: HTMLElement): PanelUiState {
     popoverOpen: false,
     showOtherWorkspacesOverride: false,
     historySearchQuery: '',
+    historyKindFilter: 'all',
     expandedThreadIds: new Set(),
     overviewShowAllParallel: false,
     overviewShowWaveDone: false,
@@ -111,8 +169,7 @@ export function createInitialState(mainEl: HTMLElement): PanelUiState {
     expandedMsgSeqs: new Set(),
     copiedFeedback: false,
     boardNotice: null,
-    membersSearchQuery: '',
-    retiredCollapsed: true,
+    detailsSearchQuery: '',
     expandedMember: null,
     showTranscriptThinking: true,
     transcriptExpanded: false,
@@ -134,7 +191,8 @@ export function createInitialState(mainEl: HTMLElement): PanelUiState {
     lastBannerSignature: '',
     lastEmptySignature: '',
     lastOverviewSignature: '',
-    lastMembersListSignature: '',
+    lastDetailsSignature: '',
+    lastHistorySignature: '',
     lastBoardFiltersSignature: '',
     lastBoardListSignature: '',
     lastGraphSvgSignature: '',
@@ -212,22 +270,22 @@ export function resetSwarmScopedUi(ctx: PanelContext, nextSwarmId: string | null
   state.resolvedAutoHybridLayer = null
   state.expandedMember = null
   state.expandedMsgSeqs.clear()
-  state.retiredCollapsed = true
   state.filterAgent = 'all'
   state.filterKind = 'all'
   state.searchQuery = ''
   state.boardFilterDrawerOpen = false
   state.boardNotice = null
-  state.membersSearchQuery = ''
+  state.detailsSearchQuery = ''
   state.unseenBoardCount = 0
   state.lastRenderedBoardTailSeq = 0
   state.lastOverviewSignature = ''
-  state.lastMembersListSignature = ''
+  state.lastDetailsSignature = ''
+  state.lastHistorySignature = ''
   state.lastBoardFiltersSignature = ''
   state.lastBoardListSignature = ''
   state.lastGraphSvgSignature = ''
   dom.boardSearchInput.value = ''
-  dom.membersSearchInput.value = ''
+  dom.detailsSearchInput.value = ''
 
   actions.updateNewMsgsButton()
 }
@@ -243,7 +301,8 @@ export function applySnapshot(
   const nextWsKey = next.workspace.workspaceId || next.workspace.path || ''
   if (state.lastWorkspaceKey && nextWsKey && state.lastWorkspaceKey !== nextWsKey) {
     state.historySearchQuery = ''
-    dom.emptySearchInput.value = ''
+    state.historyKindFilter = 'all'
+    dom.historySearchInput.value = ''
     actions.closePopover()
   }
   if (nextWsKey) {
@@ -271,10 +330,12 @@ export function applySnapshot(
     }
   }
 
+  const visibleTabs = getVisibleTabs(next.activeSwarm)
+  if (!visibleTabs.includes(state.activeTab)) {
+    state.activeTab = 'overview'
+  }
+
   if (isParallelRun(next.activeSwarm)) {
-    if (state.activeTab === 'board') {
-      state.activeTab = 'overview'
-    }
     if (state.overviewViewMode === 'hive') {
       actions.stopReplay(false)
       state.overviewViewMode = 'flow'
@@ -322,13 +383,16 @@ export function isSwarmWorkerLiveActive(member: SwarmMember): boolean {
 }
 
 export function getVisibleTabs(swarm: SwarmDetail | null): readonly PanelTab[] {
-  return isParallelRun(swarm) ? (['overview', 'members'] as const) : TAB_ORDER
+  if (!swarm) return ['overview', 'history'] as const
+  if (isParallelRun(swarm)) return ['overview', 'details', 'history'] as const
+  return TAB_ORDER
 }
 
 export function getTabButton(dom: PanelDomRefs, tab: PanelTab): HTMLButtonElement {
   if (tab === 'overview') return dom.tabOverviewBtn
   if (tab === 'board') return dom.tabBoardBtn
-  return dom.tabMembersBtn
+  if (tab === 'details') return dom.tabDetailsBtn
+  return dom.tabHistoryBtn
 }
 
 export function isNearBottom(mainEl: HTMLElement): boolean {
@@ -356,6 +420,49 @@ export function buildLatestMessageByAgent(
     }
   }
   return map
+}
+
+export function buildLatestExchangeByAgent(
+  messages: readonly BoardMessage[]
+): Map<string, BoardMessage> {
+  const map = new Map<string, BoardMessage>()
+  for (const msg of sortBoardMessages(messages)) {
+    if (msg.agent) {
+      map.set(msg.agent.toLowerCase(), msg)
+    }
+    for (const rawTarget of msg.mentions) {
+      const clean = rawTarget.trim().toLowerCase()
+      if (!clean || BROADCAST_MENTIONS.has(clean)) continue
+      map.set(clean, msg)
+    }
+  }
+  return map
+}
+
+export function parseCreatedAtMs(createdAt: string | null | undefined): number | null {
+  if (!createdAt) return null
+  const trimmed = createdAt.trim()
+  if (!trimmed) return null
+  if (/^\d{10,16}$/.test(trimmed)) {
+    const n = Number(trimmed)
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return '<1s'
+  const totalSec = Math.floor(ms / 1000)
+  if (totalSec < 60) return `${totalSec}s`
+  const hours = Math.floor(totalSec / 3600)
+  const mins = Math.floor((totalSec % 3600) / 60)
+  const secs = totalSec % 60
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m`
+  }
+  return `${mins}m ${String(secs).padStart(2, '0')}s`
 }
 
 export function getPlanTaskSafe(plan: SwarmDetail['plan'], memberName: string): string {

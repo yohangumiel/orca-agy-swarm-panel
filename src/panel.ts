@@ -7,9 +7,12 @@ import {
   getErrorMessage,
   getTabButton,
   getViewScrollKey,
+  getVisibleTabs,
   isNearBottom,
   isParallelRun,
-  measureCompactOverview
+  measureCompactOverview,
+  partitionSwarmMembers,
+  transcriptKey
 } from './panel/state'
 import {
   bindHeaderAndEmptyEvents,
@@ -22,7 +25,9 @@ import {
 } from './panel/header-empty'
 import { createOverviewController } from './panel/overview'
 import { createBoardController } from './panel/board'
-import { createMembersController } from './panel/members'
+import { createDetailsController } from './panel/details'
+import { createHistoryController } from './panel/history'
+import { createTranscriptController } from './panel/transcript-drawer'
 import { createHiveController } from './panel/hive'
 import { createRoomController } from './panel/room'
 import type { OverviewViewMode, PanelActions, PanelContext, PanelTab } from './panel/types'
@@ -52,9 +57,13 @@ function initPanel(): void {
   const actions = {} as PanelActions
   const ctx: PanelContext = { dom, state, actions }
 
-  const overview = createOverviewController(ctx)
+  const details = createDetailsController(ctx)
+  const overview = createOverviewController(ctx, (imgPath) => {
+    details.updateScreenshotThumbInPlace(imgPath)
+  })
   const board = createBoardController(ctx)
-  const members = createMembersController(ctx)
+  const history = createHistoryController(ctx)
+  const transcript = createTranscriptController(ctx)
   const hive = createHiveController(ctx)
   const room = createRoomController(ctx)
 
@@ -77,7 +86,7 @@ function initPanel(): void {
       if (state.activeTab === 'overview' && state.overviewViewMode === 'flow') {
         overview.renderOverview(snap.activeSwarm)
       }
-    } else {
+    } else if (state.activeTab === 'overview') {
       renderEmpty(ctx, snap)
     }
   }
@@ -109,8 +118,8 @@ function initPanel(): void {
   }
 
   const setActiveTab = (tab: PanelTab, focusTabBtn = false): void => {
-    const resolvedTab: PanelTab =
-      tab === 'board' && isParallelRun(state.snapshot?.activeSwarm) ? 'overview' : tab
+    const visibleTabs = getVisibleTabs(state.snapshot?.activeSwarm ?? null)
+    const resolvedTab: PanelTab = visibleTabs.includes(tab) ? tab : 'overview'
     if (state.activeTab !== resolvedTab) {
       saveCurrentViewScroll()
       if (resolvedTab !== 'overview') {
@@ -128,9 +137,70 @@ function initPanel(): void {
     if (focusTabBtn) activeBtn.focus()
   }
 
+  const jumpToMember = (memberName: string): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const target = swarm.members.find((m) => m.name.toLowerCase() === memberName.toLowerCase())
+    if (!target) {
+      if (isParallelRun(swarm)) {
+        setActiveTab('details')
+      } else {
+        board.filterBoardByAgent(memberName)
+      }
+      return
+    }
+
+    const partitioned = partitionSwarmMembers(swarm)
+    const isInEarlier =
+      partitioned.earlierSwarmWorkers.some((m) => m.name === target.name) ||
+      partitioned.earlierParallelSubagents.some((m) => m.name === target.name)
+
+    hive.stopReplay(false)
+    room.stopReplay(false)
+    room.stopLoop()
+    state.expandedMember = target.name
+
+    const targetTab: PanelTab = isInEarlier ? 'history' : 'details'
+    if (targetTab === 'history') {
+      state.historySearchQuery = ''
+      state.historyKindFilter = 'all'
+      dom.historySearchInput.value = ''
+    } else {
+      state.detailsSearchQuery = ''
+      dom.detailsSearchInput.value = ''
+    }
+
+    const wasAlreadyOnTab = state.activeTab === targetTab
+    setActiveTab(targetTab)
+    if (wasAlreadyOnTab) {
+      if (targetTab === 'history') history.renderHistory()
+      else details.renderDetails()
+    }
+
+    const key = transcriptKey(swarm.swarmId, target.name)
+    const cached = state.transcripts.get(key)
+    if (!cached || (!cached.loading && (!cached.data || swarm.isActive))) {
+      void transcript.fetchMemberTranscript(swarm.swarmId, target.name, Boolean(cached?.data))
+    }
+
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(target.name)
+        : target.name.replace(/"/g, '\\"')
+    const container = targetTab === 'history' ? dom.historyList : dom.detailsList
+    const card = container.querySelector(`[data-member-card="${escaped}"]`)
+    if (card instanceof HTMLElement) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }
+
   const runSnapshotRequest = async (
     loader: () => Promise<SwarmPanelSnapshot>,
-    options: { isSelect?: boolean; clearInitialLoadingOnError?: boolean } = {}
+    options: {
+      isSelect?: boolean
+      switchToOverview?: boolean
+      clearInitialLoadingOnError?: boolean
+    } = {}
   ): Promise<void> => {
     const seq = ++state.requestSeq
     if (options.isSelect) state.pendingSelectSeq = seq
@@ -140,6 +210,9 @@ function initPanel(): void {
       const snap = await loader()
       if (disposed || seq !== state.requestSeq) return
       if (options.isSelect) state.pendingSelectSeq = null
+      if (options.switchToOverview) {
+        state.activeTab = 'overview'
+      }
       applySnapshot(ctx, snap)
     } catch (err) {
       if (disposed || seq !== state.requestSeq) return
@@ -170,18 +243,35 @@ function initPanel(): void {
       { clearInitialLoadingOnError: true }
     )
 
-  const requestSelectSwarm = (swarmId: string | null): Promise<void> => {
+  const requestSelectSwarm = (
+    swarmId: string | null,
+    options?: { switchToOverview?: boolean }
+  ): Promise<void> => {
     closePopover(ctx)
+    const switchToOverview = options?.switchToOverview ?? true
     return runSnapshotRequest(() => orca.plugin.request('swarm.select', { swarmId }), {
-      isSelect: true
+      isSelect: true,
+      switchToOverview
     })
   }
 
   function render(): void {
     const prevScrollTop = dom.main.scrollTop
     const wasNearBottom = isNearBottom(dom.main)
-    if (isParallelRun(state.snapshot?.activeSwarm)) {
-      if (state.activeTab === 'board') state.activeTab = 'overview'
+
+    const showLoading = state.initialLoading && !state.snapshot
+    const showErrorFull = !state.initialLoading && !state.snapshot && state.error !== null
+    const hasSnap = !showLoading && !showErrorFull && state.snapshot !== null
+    const activeSwarm = hasSnap ? state.snapshot!.activeSwarm : null
+
+    if (hasSnap) {
+      const visibleTabs = getVisibleTabs(activeSwarm)
+      if (!visibleTabs.includes(state.activeTab)) {
+        state.activeTab = 'overview'
+      }
+    }
+
+    if (isParallelRun(activeSwarm)) {
       if (state.overviewViewMode === 'hive') {
         hive.stopReplay(false)
         state.overviewViewMode = 'flow'
@@ -195,17 +285,12 @@ function initPanel(): void {
     renderHeader(ctx)
     renderBanners(ctx)
 
-    const showLoading = state.initialLoading && !state.snapshot
-    const showErrorFull = !state.initialLoading && !state.snapshot && state.error !== null
-    const showEmpty =
-      !showLoading &&
-      !showErrorFull &&
-      state.snapshot !== null &&
-      state.snapshot.activeSwarm === null
-    const activeSwarm =
-      !showLoading && !showErrorFull ? state.snapshot?.activeSwarm ?? null : null
     const isParallel = isParallelRun(activeSwarm)
-    const showAgora = Boolean(activeSwarm && state.activeTab === 'overview')
+    const showEmpty = hasSnap && activeSwarm === null && state.activeTab === 'overview'
+    const showAgora = hasSnap && activeSwarm !== null && state.activeTab === 'overview'
+    const showBoard = hasSnap && activeSwarm !== null && state.activeTab === 'board'
+    const showDetails = hasSnap && activeSwarm !== null && state.activeTab === 'details'
+    const showHistory = hasSnap && state.activeTab === 'history'
 
     dom.loadingView.classList.toggle('is-hidden', !showLoading)
     dom.errorView.classList.toggle('is-hidden', !showErrorFull)
@@ -217,8 +302,9 @@ function initPanel(): void {
       !showAgora || state.overviewViewMode !== 'hive' || isParallel
     )
     dom.roomView.classList.toggle('is-hidden', !showAgora || state.overviewViewMode !== 'room')
-    dom.boardView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'board')
-    dom.membersView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'members')
+    dom.boardView.classList.toggle('is-hidden', !showBoard)
+    dom.detailsView.classList.toggle('is-hidden', !showDetails)
+    dom.historyView.classList.toggle('is-hidden', !showHistory)
 
     if (!showAgora || state.overviewViewMode !== 'hive' || isParallel) hive.stopReplay(false)
     if (!showAgora || state.overviewViewMode !== 'room') {
@@ -231,48 +317,39 @@ function initPanel(): void {
       return
     }
 
-    if (showEmpty && state.snapshot) {
-      if (
-        state.lastRenderedSwarmId !== null ||
-        state.lastRenderedTab !== null ||
-        state.lastRenderedOverviewMode !== null
-      ) {
-        dom.main.scrollTop = 0
-        state.lastRenderedSwarmId = null
-        state.lastRenderedTab = null
-        state.lastRenderedOverviewMode = null
-        state.scrollTopByView = {}
-      }
-      renderEmpty(ctx, state.snapshot)
-      if (state.diagramModalOpen) overview.renderDiagramModal()
-      return
-    }
+    if (!hasSnap || !state.snapshot) return
 
-    if (!activeSwarm) return
-
-    const switchedSwarm = state.lastRenderedSwarmId !== activeSwarm.swarmId
-    state.lastRenderedSwarmId = activeSwarm.swarmId
+    const currentScopeId = activeSwarm?.swarmId ?? '__solo__'
+    const switchedSwarm = state.lastRenderedSwarmId !== currentScopeId
+    state.lastRenderedSwarmId = currentScopeId
     state.lastRenderedTab = state.activeTab
-    state.lastRenderedOverviewMode = state.activeTab === 'overview' ? state.overviewViewMode : null
+    state.lastRenderedOverviewMode =
+      state.activeTab === 'overview' && activeSwarm ? state.overviewViewMode : null
 
     let didBoardAdjustScroll = false
-    if (state.activeTab === 'overview') {
-      renderAgoraModeBar(ctx, isParallel)
-      if (state.overviewViewMode === 'flow') {
-        overview.renderOverview(activeSwarm)
-      } else if (state.overviewViewMode === 'room') {
-        room.renderRoom(activeSwarm)
-        if (switchedSwarm || switchedTab || switchedOverviewMode) room.onVisible()
-      } else if (!isParallel) {
-        hive.renderGraph(activeSwarm)
+    if (showEmpty) {
+      renderEmpty(ctx, state.snapshot)
+    } else if (showHistory) {
+      history.renderHistory()
+    } else if (activeSwarm) {
+      if (state.activeTab === 'overview') {
+        renderAgoraModeBar(ctx, isParallel)
+        if (state.overviewViewMode === 'flow') {
+          overview.renderOverview(activeSwarm)
+        } else if (state.overviewViewMode === 'room') {
+          room.renderRoom(activeSwarm)
+          if (switchedSwarm || switchedTab || switchedOverviewMode) room.onVisible()
+        } else if (!isParallel) {
+          hive.renderGraph(activeSwarm)
+        }
+      } else if (state.activeTab === 'board') {
+        board.renderBoardFilterControls()
+        didBoardAdjustScroll = board.renderBoardMessages(
+          switchedSwarm || switchedTab || wasNearBottom
+        )
+      } else if (state.activeTab === 'details') {
+        details.renderDetails()
       }
-    } else if (state.activeTab === 'board') {
-      board.renderBoardFilterControls()
-      didBoardAdjustScroll = board.renderBoardMessages(
-        switchedSwarm || switchedTab || wasNearBottom
-      )
-    } else {
-      members.renderMembers()
     }
 
     if (switchedSwarm) {
@@ -305,11 +382,15 @@ function initPanel(): void {
     openDiagramModal: () => overview.openDiagramModal(),
     closeDiagramModal: (restoreFocus) => overview.closeDiagramModal(restoreFocus),
     handleDiagramModalTab: (event) => overview.handleDiagramModalTab(event),
+    openScreenshotLightbox: (idx) => overview.openScreenshotLightbox(idx),
+    retryScreenshot: (path) => overview.retryScreenshot(path),
+    ensureScreenshotsLoaded: (swarm) => overview.ensureScreenshotsLoaded(swarm),
     closeLightbox: () => overview.closeLightbox(),
     closePopover: () => closePopover(ctx),
     renderBoardFilterControls: () => board.renderBoardFilterControls(),
     renderBoardMessages: (allowAutoScroll) => board.renderBoardMessages(allowAutoScroll),
-    renderMembers: () => members.renderMembers(),
+    renderDetails: () => details.renderDetails(),
+    renderHistory: () => history.renderHistory(),
     renderGraph: (swarm) => hive.renderGraph(swarm),
     renderRoom: (swarm) => room.renderRoom(swarm),
     setActiveTab,
@@ -317,8 +398,10 @@ function initPanel(): void {
     requestRefresh,
     requestSelectSwarm,
     fetchMemberTranscript: (swarmId, memberName, silent) =>
-      members.fetchMemberTranscript(swarmId, memberName, silent),
-    jumpToMember: (memberName) => members.jumpToMember(memberName),
+      transcript.fetchMemberTranscript(swarmId, memberName, silent),
+    toggleMemberTranscript: (memberName) => transcript.toggleMemberTranscript(memberName),
+    copyMemberTranscript: (memberName) => transcript.copyMemberTranscript(memberName),
+    jumpToMember,
     jumpToBoardSeq: (seq) => board.jumpToBoardSeq(seq),
     filterBoardByAgent: (agentName, highlightSeq) =>
       board.filterBoardByAgent(agentName, highlightSeq),
@@ -394,7 +477,9 @@ function initPanel(): void {
     unbindHeaderEmpty()
     overview.dispose()
     board.dispose()
-    members.dispose()
+    details.dispose()
+    history.dispose()
+    transcript.dispose()
     hive.dispose()
     room.dispose()
     document.removeEventListener('visibilitychange', onVisibilityChange)

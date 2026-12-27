@@ -51,10 +51,15 @@ export function buildShellDom(): PanelDomRefs {
         </div>
       </div>
       <div class="swarm-popover is-hidden" data-ref="popover" role="menu" aria-label="Switch run"></div>
+      <div class="history-mode-bar is-hidden" data-ref="historyModeBar" role="status">
+        <span class="history-mode-text" data-ref="historyModeText">Viewing history</span>
+        <button type="button" class="mini-btn history-return-btn" data-return-live="true">← Back to current</button>
+      </div>
       <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Panel tabs">
         <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Now</button>
         <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Board <span class="tab-count" data-ref="tabBoardCount"></span></button>
-        <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members">Agents <span class="tab-count" data-ref="tabMembersCount"></span></button>
+        <button type="button" class="tab-btn" id="tab-details" role="tab" aria-selected="false" aria-controls="panel-details" tabindex="-1" data-tab="details">Details <span class="tab-count" data-ref="tabDetailsCount"></span></button>
+        <button type="button" class="tab-btn" id="tab-history" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1" data-tab="history">History <span class="tab-count" data-ref="tabHistoryCount"></span></button>
       </nav>
     </header>
     <main class="panel-main" data-ref="main">
@@ -65,13 +70,9 @@ export function buildShellDom(): PanelDomRefs {
         <div class="skeleton-block" style="height: 80px;"></div>
       </section>
       <section class="is-hidden" data-ref="errorView"></section>
-      <section class="is-hidden view-stack" data-ref="emptyView">
+      <section class="is-hidden view-stack" id="panel-solo" role="tabpanel" aria-labelledby="tab-overview" data-ref="emptyView">
         <div data-ref="emptyHero"></div>
-        <div class="search-box is-hidden" data-ref="emptySearchWrap">
-          <span class="search-box-icon">${SVG_SEARCH}</span>
-          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Search history" aria-label="Search history" />
-        </div>
-        <div class="view-stack" data-ref="emptyList"></div>
+        <div data-ref="emptyFooter"></div>
       </section>
       <section class="is-hidden view-stack" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-ref="agoraPanel">
         <div class="agora-mode-bar" data-ref="agoraModeBar" role="group" aria-label="View mode">
@@ -150,12 +151,20 @@ export function buildShellDom(): PanelDomRefs {
         <div class="board-feed" data-ref="boardList"></div>
         <button type="button" class="new-msgs-btn is-hidden" data-ref="boardNewMsgBtn"></button>
       </section>
-      <section class="is-hidden view-stack" id="panel-members" role="tabpanel" aria-labelledby="tab-members" data-ref="membersView">
+      <section class="is-hidden view-stack" id="panel-details" role="tabpanel" aria-labelledby="tab-details" data-ref="detailsView">
         <div class="search-box">
           <span class="search-box-icon">${SVG_SEARCH}</span>
-          <input type="search" class="search-input" data-ref="membersSearchInput" placeholder="Search agents" aria-label="Search agents" />
+          <input type="search" class="search-input" data-ref="detailsSearchInput" placeholder="Search details" aria-label="Search details" />
         </div>
-        <div class="view-stack" data-ref="membersList"></div>
+        <div class="view-stack" data-ref="detailsList"></div>
+      </section>
+      <section class="is-hidden view-stack" id="panel-history" role="tabpanel" aria-labelledby="tab-history" data-ref="historyView">
+        <div class="search-box">
+          <span class="search-box-icon">${SVG_SEARCH}</span>
+          <input type="search" class="search-input" data-ref="historySearchInput" placeholder="Search history" aria-label="Search history" />
+        </div>
+        <div class="history-filter-pills" data-ref="historyFilterPills" role="group" aria-label="Filter history by type"></div>
+        <div class="view-stack" data-ref="historyList"></div>
       </section>
     </main>
     <div class="lightbox-backdrop is-hidden" data-ref="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview"></div>
@@ -181,21 +190,23 @@ export function buildShellDom(): PanelDomRefs {
     statusText: req('[data-ref="statusText"]'),
     refreshBtn: req('[data-ref="refreshBtn"]'),
     popover: req('[data-ref="popover"]'),
+    historyModeBar: req('[data-ref="historyModeBar"]'),
+    historyModeText: req('[data-ref="historyModeText"]'),
     tabsBar: req('[data-ref="tabsBar"]'),
     tabOverviewBtn: req('[data-tab="overview"]'),
     tabBoardBtn: req('[data-tab="board"]'),
-    tabMembersBtn: req('[data-tab="members"]'),
+    tabDetailsBtn: req('[data-tab="details"]'),
+    tabHistoryBtn: req('[data-tab="history"]'),
     tabBoardCount: req('[data-ref="tabBoardCount"]'),
-    tabMembersCount: req('[data-ref="tabMembersCount"]'),
+    tabDetailsCount: req('[data-ref="tabDetailsCount"]'),
+    tabHistoryCount: req('[data-ref="tabHistoryCount"]'),
     main: req('[data-ref="main"]'),
     bannerHost: req('[data-ref="bannerHost"]'),
     loadingView: req('[data-ref="loadingView"]'),
     errorView: req('[data-ref="errorView"]'),
     emptyView: req('[data-ref="emptyView"]'),
     emptyHero: req('[data-ref="emptyHero"]'),
-    emptySearchWrap: req('[data-ref="emptySearchWrap"]'),
-    emptySearchInput: req('[data-ref="emptySearchInput"]'),
-    emptyList: req('[data-ref="emptyList"]'),
+    emptyFooter: req('[data-ref="emptyFooter"]'),
     agoraPanel: req('[data-ref="agoraPanel"]'),
     agoraModeBar: req('[data-ref="agoraModeBar"]'),
     agoraModeFlowBtn: req('[data-ref="agoraModeFlowBtn"]'),
@@ -209,9 +220,13 @@ export function buildShellDom(): PanelDomRefs {
     boardFilterDrawer: req('[data-ref="boardFilterDrawer"]'),
     boardList: req('[data-ref="boardList"]'),
     boardNewMsgBtn: req('[data-ref="boardNewMsgBtn"]'),
-    membersView: req('[data-ref="membersView"]'),
-    membersSearchInput: req('[data-ref="membersSearchInput"]'),
-    membersList: req('[data-ref="membersList"]'),
+    detailsView: req('[data-ref="detailsView"]'),
+    detailsSearchInput: req('[data-ref="detailsSearchInput"]'),
+    detailsList: req('[data-ref="detailsList"]'),
+    historyView: req('[data-ref="historyView"]'),
+    historySearchInput: req('[data-ref="historySearchInput"]'),
+    historyFilterPills: req('[data-ref="historyFilterPills"]'),
+    historyList: req('[data-ref="historyList"]'),
     graphView: req('[data-ref="graphView"]'),
     graphControls: req('[data-ref="graphControls"]'),
     graphReplayRow: req('[data-ref="graphReplayRow"]'),

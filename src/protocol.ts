@@ -41,6 +41,7 @@ export interface SwarmMember {
   inCurrentTurn?: boolean
   activeSkills?: string[]
   currentActivity?: string
+  deliverySummary?: string
 }
 
 export interface BoardMessage {

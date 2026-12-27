@@ -1,18 +1,13 @@
 import type { SwarmPanelSnapshot, SwarmSummaryItem } from '../protocol'
-import {
-  classifyMemberPhase,
-  escapeHtml,
-  filterSwarmHistory,
-  formatRelativeTime
-} from '../panel-format'
+import { escapeHtml } from '../panel-format'
 import { renderSoloDiagramCompactHtml, renderSoloDiagramSvg } from '../flow-diagrams'
 import { SVG_KIND_PARALLEL, SVG_KIND_SOLO, SVG_KIND_SWARM } from './dom'
 import {
   TAB_ORDER,
   getTabButton,
   getVisibleTabs,
-  isOrchestratorOrCoordinator,
   isParallelRun,
+  partitionSwarmMembers,
   shouldShowOtherWorkspaces
 } from './state'
 import type { OverviewViewMode, PanelContext } from './types'
@@ -58,6 +53,7 @@ export function renderHeader(ctx: PanelContext): void {
     dom.runKindTag.classList.add('is-hidden')
     dom.statusIndicator.className = 'header-status'
     dom.statusText.textContent = 'Loading'
+    dom.historyModeBar.classList.add('is-hidden')
     dom.tabsBar.classList.add('is-hidden')
     return
   }
@@ -69,6 +65,7 @@ export function renderHeader(ctx: PanelContext): void {
     dom.runKindTag.classList.add('is-hidden')
     dom.statusIndicator.className = 'header-status'
     dom.statusText.textContent = 'Error'
+    dom.historyModeBar.classList.add('is-hidden')
     dom.tabsBar.classList.add('is-hidden')
     return
   }
@@ -79,6 +76,15 @@ export function renderHeader(ctx: PanelContext): void {
 
   dom.titleBtn.disabled = !canSwitch
   dom.titleChevron.classList.toggle('is-hidden', !canSwitch)
+
+  // Persistent global history-mode bar directly below header / above tabs
+  const isManual = snap.selectionMode === 'manual'
+  dom.historyModeBar.classList.toggle('is-hidden', !isManual)
+  if (isManual) {
+    dom.historyModeText.textContent = active?.isActive
+      ? 'Viewing selected run'
+      : 'Viewing history'
+  }
 
   if (active) {
     const isParallel = isParallelRun(active)
@@ -96,31 +102,6 @@ export function renderHeader(ctx: PanelContext): void {
     const isFinished = !active.isActive && snap.isRecentlyFinished
     dom.statusIndicator.className = `header-status ${active.isActive ? 'is-live' : isFinished ? 'is-finished' : ''}`
     dom.statusText.textContent = active.isActive ? 'Live' : isFinished ? 'Finished' : 'Past'
-
-    dom.tabsBar.classList.remove('is-hidden')
-    dom.tabBoardBtn.classList.toggle('is-hidden', isParallel)
-
-    const visibleTabs = getVisibleTabs(active)
-    for (const tab of TAB_ORDER) {
-      const btn = getTabButton(dom, tab)
-      const isCurrent = state.activeTab === tab && visibleTabs.includes(tab)
-      btn.classList.toggle('is-active', isCurrent)
-      btn.setAttribute('aria-selected', isCurrent ? 'true' : 'false')
-      btn.setAttribute('tabindex', isCurrent ? '0' : '-1')
-    }
-
-    const activeWaitingCount = active.members.filter((m) => {
-      const p = classifyMemberPhase(m)
-      return p === 'working' || p === 'waiting'
-    }).length
-    const parallelAgentCount = active.members.filter((m) => !isOrchestratorOrCoordinator(m)).length
-    const membersTabCount = isParallel ? parallelAgentCount : activeWaitingCount
-    const tabCountsSig = `${isParallel ? 'p' : 's'}:${active.totalMessageCount}:${membersTabCount}`
-    if (tabCountsSig !== state.lastTabCountsSignature) {
-      state.lastTabCountsSignature = tabCountsSig
-      dom.tabBoardCount.textContent = String(active.totalMessageCount)
-      dom.tabMembersCount.textContent = String(membersTabCount)
-    }
   } else {
     const wsName = snap.workspace.displayName
     const soloWorking = Boolean(snap.soloActivity?.isWorking)
@@ -131,7 +112,49 @@ export function renderHeader(ctx: PanelContext): void {
     dom.runKindTag.title = 'Solo chat (no active swarm or parallel subagents)'
     dom.statusIndicator.className = `header-status ${soloWorking ? 'is-live' : ''}`
     dom.statusText.textContent = soloWorking ? 'Working' : 'Ready'
-    dom.tabsBar.classList.add('is-hidden')
+  }
+
+  // Always show tabs bar once snapshot is loaded (including Solo: Now | History)
+  const visibleTabs = getVisibleTabs(active)
+  dom.tabsBar.classList.remove('is-hidden')
+  dom.tabOverviewBtn.setAttribute('aria-controls', active ? 'panel-overview' : 'panel-solo')
+  dom.tabBoardBtn.classList.toggle('is-hidden', !visibleTabs.includes('board'))
+  dom.tabDetailsBtn.classList.toggle('is-hidden', !visibleTabs.includes('details'))
+  dom.tabHistoryBtn.classList.toggle('is-hidden', !visibleTabs.includes('history'))
+
+  for (const tab of TAB_ORDER) {
+    const btn = getTabButton(dom, tab)
+    const isCurrent = state.activeTab === tab && visibleTabs.includes(tab)
+    btn.classList.toggle('is-active', isCurrent)
+    btn.setAttribute('aria-selected', isCurrent ? 'true' : 'false')
+    btn.setAttribute('tabindex', isCurrent ? '0' : '-1')
+  }
+
+  const partitioned = active ? partitionSwarmMembers(active) : null
+  const boardCount = active && !isParallelRun(active) ? active.totalMessageCount : 0
+  let detailsCount = 0
+  if (partitioned) {
+    if (partitioned.isParallel) {
+      detailsCount = partitioned.detailsParallelSubagents.length
+    } else {
+      const workerCount =
+        partitioned.detailsSwarmWorkers.length + partitioned.detailsParallelSubagents.length
+      detailsCount = workerCount > 0 ? workerCount : partitioned.coordinator ? 1 : 0
+    }
+  }
+  const showOthers = shouldShowOtherWorkspaces(snap, state)
+  const historyRunCount = showOthers ? wsSwarms.length + otherSwarms.length : wsSwarms.length
+  const earlierCount = partitioned
+    ? partitioned.earlierSwarmWorkers.length + partitioned.earlierParallelSubagents.length
+    : 0
+  const historyCount = historyRunCount > 0 ? historyRunCount : earlierCount
+
+  const tabCountsSig = `${active ? (isParallelRun(active) ? 'p' : 's') : 'solo'}:${boardCount}:${detailsCount}:${historyCount}`
+  if (tabCountsSig !== state.lastTabCountsSignature) {
+    state.lastTabCountsSignature = tabCountsSig
+    dom.tabBoardCount.textContent = active && !isParallelRun(active) ? String(boardCount) : ''
+    dom.tabDetailsCount.textContent = active ? String(detailsCount) : ''
+    dom.tabHistoryCount.textContent = historyCount > 0 ? String(historyCount) : ''
   }
 
   if (state.popoverOpen) {
@@ -163,9 +186,9 @@ export function renderPopover(ctx: PanelContext, snap: SwarmPanelSnapshot): void
 
   const parts: string[] = []
 
-  if (snap.selectionMode === 'manual' && snap.activeSwarmId && snap.activeSwarmId !== activeId) {
+  if (snap.selectionMode === 'manual') {
     parts.push(
-      `<button type="button" class="popover-item" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">Auto (active)</span></button><div class="popover-divider"></div>`
+      `<button type="button" class="popover-item is-return-live" data-popover-swarm="__auto__"><span class="popover-dot is-live"></span><span class="popover-item-title">← Back to current (Auto)</span></button><div class="popover-divider"></div>`
     )
   }
 
@@ -265,35 +288,18 @@ export function renderErrorState(ctx: PanelContext, message: string): void {
 
 export function renderEmpty(ctx: PanelContext, snap: SwarmPanelSnapshot): void {
   const { state, dom } = ctx
-  const showOthers = shouldShowOtherWorkspaces(snap, state)
   const wsSwarms = snap.recentSwarms.filter((item) => item.matchesWorkspace)
   const otherSwarms = snap.recentSwarms.filter((item) => !item.matchesWorkspace)
-  const visiblePoolCount = showOthers ? wsSwarms.length + otherSwarms.length : wsSwarms.length
-  const hasSearchQuery = state.historySearchQuery.trim().length > 0
-  const showSearch = visiblePoolCount >= 5 || hasSearchQuery
-
-  dom.emptySearchWrap.classList.toggle('is-hidden', !showSearch)
-  if (
-    dom.emptySearchInput.value !== state.historySearchQuery &&
-    document.activeElement !== dom.emptySearchInput
-  ) {
-    dom.emptySearchInput.value = state.historySearchQuery
-  }
-
   const solo = snap.soloActivity ?? null
+
   const sig = [
     snap.workspace.displayName ?? '',
-    snap.showOtherWorkspaces ? '1' : '0',
-    state.showOtherWorkspacesOverride ? '1' : '0',
     state.isCompactOverview ? '1' : '0',
-    state.historySearchQuery,
+    wsSwarms.length,
+    otherSwarms.length,
     solo
       ? `${solo.conversationId}:${solo.isWorking ? 1 : 0}:${solo.model}:${solo.title}:${solo.activeSkills.join(',')}:${solo.currentActivity ?? ''}`
-      : 'no-solo',
-    ...snap.recentSwarms.map(
-      (s) =>
-        `${s.swarmId}:${s.runKind ?? 'swarm'}:${s.title}:${s.isActive ? 1 : 0}:${s.matchesWorkspace ? 1 : 0}:${s.activeWorkerCount}:${s.totalWorkerCount}:${s.messageCount}:${s.updatedAtMs}`
-    )
+      : 'no-solo'
   ].join('|')
 
   if (sig === state.lastEmptySignature) return
@@ -326,64 +332,21 @@ export function renderEmpty(ctx: PanelContext, snap: SwarmPanelSnapshot): void {
     </div>
   `
 
-  const filteredWs = filterSwarmHistory(wsSwarms, state.historySearchQuery)
-  const filteredOther = showOthers ? filterSwarmHistory(otherSwarms, state.historySearchQuery) : []
-
-  const renderRow = (item: SwarmSummaryItem): string => {
-    const parallel = isParallelRun(item)
-    const kindPill = parallel
-      ? `<span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>`
-      : `<span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>`
-    const countText = parallel
-      ? item.isActive
-        ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
-        : `${item.totalWorkerCount} ${item.totalWorkerCount === 1 ? 'agent' : 'agents'}`
-      : `${item.messageCount} ${item.messageCount === 1 ? 'post' : 'posts'}`
-    return `
-      <button type="button" class="empty-swarm-row" data-select-swarm="${escapeHtml(item.swarmId)}">
-        <span class="empty-swarm-top">
-          <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
-          <span class="empty-swarm-title" title="${escapeHtml(item.title || item.swarmId)}">${escapeHtml(item.title || item.swarmId)}</span>
-        </span>
-        <span class="empty-swarm-bottom">
-          ${kindPill}
-          <span class="empty-swarm-meta">${escapeHtml(countText)} · ${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
-        </span>
-      </button>
-    `
+  if (wsSwarms.length > 0) {
+    const label =
+      wsSwarms.length === 1
+        ? 'View 1 past run in History →'
+        : `View ${wsSwarms.length} past runs in History →`
+    dom.emptyFooter.innerHTML = `<button type="button" class="overview-history-link-btn" data-open-history="true">${escapeHtml(label)}</button>`
+  } else if (otherSwarms.length > 0) {
+    const label =
+      otherSwarms.length === 1
+        ? 'View 1 run from other workspaces in History →'
+        : `View ${otherSwarms.length} runs from other workspaces in History →`
+    dom.emptyFooter.innerHTML = `<button type="button" class="overview-history-link-btn" data-open-history="true">${escapeHtml(label)}</button>`
+  } else {
+    dom.emptyFooter.innerHTML = ''
   }
-
-  const parts: string[] = []
-  if (filteredWs.length > 0) {
-    parts.push(`
-      <div>
-        <div class="section-label"><span>Recent history</span><span>${filteredWs.length}</span></div>
-        <div class="empty-swarm-list">${filteredWs.map(renderRow).join('')}</div>
-      </div>
-    `)
-  }
-  if (filteredOther.length > 0) {
-    parts.push(`
-      <div>
-        <div class="section-label"><span>Other workspaces (${filteredOther.length})</span></div>
-        <div class="empty-swarm-list">${filteredOther.map(renderRow).join('')}</div>
-      </div>
-    `)
-  }
-  if (hasSearchQuery && filteredWs.length === 0 && filteredOther.length === 0) {
-    parts.push(
-      `<div class="muted-note" style="text-align:center;">No runs found for "${escapeHtml(state.historySearchQuery.trim())}".</div>`
-    )
-  }
-  if (!snap.showOtherWorkspaces && otherSwarms.length > 0) {
-    parts.push(`
-      <button type="button" class="empty-footer-link" data-action="toggle-other-workspaces">
-        ${state.showOtherWorkspacesOverride ? 'Hide other workspaces' : `Other workspaces (${otherSwarms.length})`}
-      </button>
-    `)
-  }
-
-  dom.emptyList.innerHTML = parts.join('')
 }
 
 export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
@@ -420,7 +383,9 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
     const selectBtn = target.closest('[data-popover-swarm]')
     if (selectBtn instanceof HTMLElement && selectBtn.dataset.popoverSwarm !== undefined) {
       const swarmId = selectBtn.dataset.popoverSwarm
-      void actions.requestSelectSwarm(swarmId === '__auto__' ? null : swarmId)
+      void actions.requestSelectSwarm(swarmId === '__auto__' ? null : swarmId, {
+        switchToOverview: true
+      })
       return
     }
 
@@ -429,13 +394,18 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
       if (state.snapshot) {
         state.lastPopoverSignature = ''
         renderPopover(ctx, state.snapshot)
+        renderHeader(ctx)
+        if (state.activeTab === 'history') actions.renderHistory()
       }
     }
   }
 
-  const onEmptySearchInput = (): void => {
-    state.historySearchQuery = dom.emptySearchInput.value
-    if (state.snapshot) renderEmpty(ctx, state.snapshot)
+  const onHistoryModeBarClick = (event: MouseEvent): void => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (target.closest('[data-return-live]')) {
+      void actions.requestSelectSwarm(null, { switchToOverview: true })
+    }
   }
 
   const onEmptyViewClick = (event: MouseEvent): void => {
@@ -445,14 +415,8 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
       actions.openDiagramModal()
       return
     }
-    const item = target.closest('[data-select-swarm]')
-    if (item instanceof HTMLElement && item.dataset.selectSwarm) {
-      void actions.requestSelectSwarm(item.dataset.selectSwarm)
-      return
-    }
-    if (target.closest('[data-action="toggle-other-workspaces"]')) {
-      state.showOtherWorkspacesOverride = !state.showOtherWorkspacesOverride
-      if (state.snapshot) renderEmpty(ctx, state.snapshot)
+    if (target.closest('[data-open-history]')) {
+      actions.setActiveTab('history')
     }
   }
 
@@ -467,7 +431,8 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
   }
   const onTabOverview = (): void => actions.setActiveTab('overview')
   const onTabBoard = (): void => actions.setActiveTab('board')
-  const onTabMembers = (): void => actions.setActiveTab('members')
+  const onTabDetails = (): void => actions.setActiveTab('details')
+  const onTabHistory = (): void => actions.setActiveTab('history')
   const onModeFlow = (): void => actions.setOverviewViewMode('flow')
   const onModeRoom = (): void => actions.setOverviewViewMode('room')
   const onModeHive = (): void => actions.setOverviewViewMode('hive')
@@ -510,11 +475,6 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
       } else if (state.popoverOpen) {
         event.preventDefault()
         closePopover(ctx)
-      } else if (!state.snapshot?.activeSwarm && state.historySearchQuery) {
-        event.preventDefault()
-        state.historySearchQuery = ''
-        dom.emptySearchInput.value = ''
-        if (state.snapshot) renderEmpty(ctx, state.snapshot)
       } else if (state.activeTab === 'board') {
         const had =
           Boolean(state.searchQuery) || state.filterAgent !== 'all' || state.filterKind !== 'all'
@@ -527,11 +487,20 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
           dom.boardSearchInput.value = ''
           actions.render()
         }
-      } else if (state.activeTab === 'members' && state.membersSearchQuery) {
+      } else if (state.activeTab === 'details' && state.detailsSearchQuery) {
         event.preventDefault()
-        state.membersSearchQuery = ''
-        dom.membersSearchInput.value = ''
-        actions.renderMembers()
+        state.detailsSearchQuery = ''
+        dom.detailsSearchInput.value = ''
+        actions.renderDetails()
+      } else if (
+        state.activeTab === 'history' &&
+        (state.historySearchQuery || state.historyKindFilter !== 'all')
+      ) {
+        event.preventDefault()
+        state.historySearchQuery = ''
+        state.historyKindFilter = 'all'
+        dom.historySearchInput.value = ''
+        actions.renderHistory()
       }
       return
     }
@@ -540,9 +509,10 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
       if (event.key === 'Tab') actions.handleDiagramModalTab(event)
       return
     }
-    if (state.lightboxScreenshot || isEditable || !state.snapshot?.activeSwarm) return
+    if (state.lightboxScreenshot || isEditable || !state.snapshot) return
 
-    const visibleTabs = getVisibleTabs(state.snapshot.activeSwarm)
+    const activeSwarm = state.snapshot.activeSwarm
+    const visibleTabs = getVisibleTabs(activeSwarm)
     if (event.key === '1' && visibleTabs[0]) {
       event.preventDefault()
       actions.setActiveTab(visibleTabs[0])
@@ -552,13 +522,27 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
     } else if (event.key === '3' && visibleTabs[2]) {
       event.preventDefault()
       actions.setActiveTab(visibleTabs[2])
+    } else if (event.key === '4' && visibleTabs[3]) {
+      event.preventDefault()
+      actions.setActiveTab(visibleTabs[3])
     } else if (event.key === '/') {
       event.preventDefault()
-      const useMembers = isParallelRun(state.snapshot.activeSwarm) || state.activeTab === 'members'
-      if (state.activeTab !== (useMembers ? 'members' : 'board')) {
-        actions.setActiveTab(useMembers ? 'members' : 'board')
+      let searchTab = state.activeTab
+      if (searchTab === 'overview') {
+        searchTab = !activeSwarm ? 'history' : isParallelRun(activeSwarm) ? 'details' : 'board'
       }
-      const input = useMembers ? dom.membersSearchInput : dom.boardSearchInput
+      if (!visibleTabs.includes(searchTab)) {
+        searchTab = visibleTabs[visibleTabs.length - 1]
+      }
+      if (state.activeTab !== searchTab) {
+        actions.setActiveTab(searchTab)
+      }
+      const input =
+        searchTab === 'board'
+          ? dom.boardSearchInput
+          : searchTab === 'details'
+            ? dom.detailsSearchInput
+            : dom.historySearchInput
       input.focus()
       input.select()
     }
@@ -568,15 +552,16 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onDocumentKeydown)
   dom.popover.addEventListener('click', onPopoverClick)
+  dom.historyModeBar.addEventListener('click', onHistoryModeBarClick)
   dom.refreshBtn.addEventListener('click', onRefreshClick)
   dom.tabOverviewBtn.addEventListener('click', onTabOverview)
   dom.tabBoardBtn.addEventListener('click', onTabBoard)
-  dom.tabMembersBtn.addEventListener('click', onTabMembers)
+  dom.tabDetailsBtn.addEventListener('click', onTabDetails)
+  dom.tabHistoryBtn.addEventListener('click', onTabHistory)
   dom.agoraModeFlowBtn.addEventListener('click', onModeFlow)
   dom.agoraModeRoomBtn.addEventListener('click', onModeRoom)
   dom.agoraModeHiveBtn.addEventListener('click', onModeHive)
   dom.tabsBar.addEventListener('keydown', onTabsKeydown)
-  dom.emptySearchInput.addEventListener('input', onEmptySearchInput)
   dom.emptyView.addEventListener('click', onEmptyViewClick)
   dom.errorView.addEventListener('click', onRetryClick)
   dom.bannerHost.addEventListener('click', onRetryClick)
@@ -586,15 +571,16 @@ export function bindHeaderAndEmptyEvents(ctx: PanelContext): () => void {
     document.removeEventListener('click', onDocClick)
     document.removeEventListener('keydown', onDocumentKeydown)
     dom.popover.removeEventListener('click', onPopoverClick)
+    dom.historyModeBar.removeEventListener('click', onHistoryModeBarClick)
     dom.refreshBtn.removeEventListener('click', onRefreshClick)
     dom.tabOverviewBtn.removeEventListener('click', onTabOverview)
     dom.tabBoardBtn.removeEventListener('click', onTabBoard)
-    dom.tabMembersBtn.removeEventListener('click', onTabMembers)
+    dom.tabDetailsBtn.removeEventListener('click', onTabDetails)
+    dom.tabHistoryBtn.removeEventListener('click', onTabHistory)
     dom.agoraModeFlowBtn.removeEventListener('click', onModeFlow)
     dom.agoraModeRoomBtn.removeEventListener('click', onModeRoom)
     dom.agoraModeHiveBtn.removeEventListener('click', onModeHive)
     dom.tabsBar.removeEventListener('keydown', onTabsKeydown)
-    dom.emptySearchInput.removeEventListener('input', onEmptySearchInput)
     dom.emptyView.removeEventListener('click', onEmptyViewClick)
     dom.errorView.removeEventListener('click', onRetryClick)
     dom.bannerHost.removeEventListener('click', onRetryClick)
