@@ -32,7 +32,7 @@ import {
   safeJsonParse
 } from './parser'
 import { getMemberTranscript } from './transcript'
-import { invalidateSubagentDbCache } from './subagents'
+import { discoverFocusedSoloActivity, invalidateSubagentDbCache } from './subagents'
 
 export { RECENTLY_FINISHED_WINDOW_MS }
 
@@ -352,6 +352,7 @@ function createEmptySnapshot(nowMs: number, showOtherWorkspaces = false): SwarmP
     selectedSwarmId: null,
     activeSwarmId: null,
     activeSwarm: null,
+    soloActivity: null,
     isRecentlyFinished: false,
     showOtherWorkspaces,
     recentSwarms: [],
@@ -1031,6 +1032,21 @@ async function performRefresh(
     }
   }
 
+  const soloActivity =
+    selectedRecord === null
+      ? await discoverFocusedSoloActivity({
+          roots,
+          workspace,
+          correlation,
+          nowMs,
+          activeStaleMs: runtimeOverrides.activeStaleMs ?? DEFAULT_ACTIVE_STALE_MS,
+          platform: runtimeOverrides.platform
+        })
+      : null
+  if (rt.disposed) {
+    return rt.lastSnapshot
+  }
+
   const warnings = [...workspaceWarnings, ...discovery.warnings]
 
   const rawSnapshot: SwarmPanelSnapshot = {
@@ -1045,6 +1061,7 @@ async function performRefresh(
     selectedSwarmId: selectedRecord ? selectedRecord.summary.swarmId : null,
     activeSwarmId,
     activeSwarm: selectedRecord ? selectedRecord.detail : null,
+    soloActivity,
     isRecentlyFinished,
     showOtherWorkspaces: rt.settings.showOtherWorkspaces,
     recentSwarms,

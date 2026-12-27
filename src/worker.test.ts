@@ -3291,4 +3291,209 @@ describe('worker: integration with mountWorker & mockHost', () => {
 
     await wQuiet.deactivate()
   })
+
+  test('v0.12.0: populates soloActivity in Solo mode with activeSkills and currentActivity, and clears soloActivity when Swarm/Parallel becomes active', async () => {
+    clearSubagentCachesForTest()
+    const tmpRoot = await createTempDir('agy-v12-solo-activity-')
+    const sessionDir = path.join(tmpRoot, 'slot-v12')
+    const brainRoot = path.join(sessionDir, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'SoloRepo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const dbPath = path.join(sessionDir, 'conversation_summaries.db')
+    const wsUri = (() => {
+      const norm = workspaceDir.replace(/\\/g, '/')
+      return /^[A-Za-z]:\//.test(norm) ? `file:///${encodeURI(norm)}` : `file://${encodeURI(norm)}`
+    })()
+    const wsUris = JSON.stringify([wsUri])
+
+    const specifier = 'node:sqlite'
+    const { DatabaseSync } = (await import(specifier)) as {
+      DatabaseSync: new (location: string) => {
+        exec(sql: string): void
+        prepare(sql: string): { run(...params: unknown[]): unknown }
+        close(): void
+      }
+    }
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          preview TEXT NOT NULL DEFAULT '',
+          last_modified_time datetime NOT NULL,
+          last_user_input_time datetime NOT NULL DEFAULT '',
+          workspace_uris TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '',
+          agent_name TEXT NOT NULL DEFAULT '',
+          parent_conversation_id TEXT NOT NULL DEFAULT '',
+          spawner_conversation_id TEXT NOT NULL DEFAULT '',
+          not_fully_idle numeric NOT NULL DEFAULT 0,
+          killed numeric NOT NULL DEFAULT 0,
+          has_waiting_steps numeric NOT NULL DEFAULT 0
+        );
+      `)
+      db.prepare(`
+        INSERT INTO conversation_summaries (
+          conversation_id, title, preview, last_modified_time, workspace_uris,
+          status, agent_name, parent_conversation_id, spawner_conversation_id,
+          not_fully_idle, killed, has_waiting_steps
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        'solo-chat-1',
+        'Auditoria de skills no Solo',
+        '',
+        '2026-12-27 19:29:50+00:00',
+        wsUris,
+        'CASCADE_RUN_STATUS_RUNNING',
+        '',
+        '',
+        '',
+        1,
+        0,
+        0
+      )
+    } finally {
+      db.close()
+    }
+
+    const logsDir = path.join(brainRoot, 'solo-chat-1', '.system_generated', 'logs')
+    await mkdir(logsDir, { recursive: true })
+    await writeFile(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'Implementar badges' }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          model: 'MODEL_CLAUDE_SONNET',
+          tool_calls: [
+            {
+              name: 'read_file',
+              args: { Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\orca-cli\\SKILL.md') }
+            },
+            {
+              name: 'update_steps',
+              args: {
+                steps: JSON.stringify([
+                  { status: 'in_progress', title: 'Validando extração no worker' }
+                ])
+              }
+            }
+          ]
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    let currentNowMs = Date.UTC(2026, 11, 27, 19, 30, 0)
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => currentNowMs,
+      disableWatchers: true,
+      disablePolling: true
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: false,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-solo-v12',
+          branch: 'main',
+          displayName: 'SoloRepo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-solo-v12',
+              kind: 'folder',
+              name: 'SoloRepo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    const soloSnap = (await w.request('swarm.getState')) as SwarmPanelSnapshot
+    assert.equal(soloSnap.activeSwarm, null)
+    assert.ok(soloSnap.soloActivity)
+    assert.equal(soloSnap.soloActivity.conversationId, 'solo-chat-1')
+    assert.equal(soloSnap.soloActivity.title, 'Auditoria de skills no Solo')
+    assert.equal(soloSnap.soloActivity.model, 'MODEL_CLAUDE_SONNET')
+    assert.equal(soloSnap.soloActivity.isWorking, true)
+    assert.deepEqual(soloSnap.soloActivity.activeSkills, ['orca-cli'])
+    assert.equal(soloSnap.soloActivity.currentActivity, 'Validando extração no worker')
+
+    // Now start an active Swarm in the same workspace -> soloActivity becomes null
+    currentNowMs += 5000
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-v12-active',
+      title: 'Active Swarm v12',
+      mtimeMs: currentNowMs,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-v12-active',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        coder: {
+          conversation_id: 'swarm-v12-coder',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      },
+      boardLines: []
+    })
+    const coderLogsDir = path.join(brainRoot, 'swarm-v12-coder', '.system_generated', 'logs')
+    await mkdir(coderLogsDir, { recursive: true })
+    await writeFile(
+      path.join(coderLogsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_CODER_PRO',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/maestri/SKILL.md' } },
+          { name: 'edit_file', args: { Path: 'D:\\repos\\SoloRepo\\src\\index.ts' } }
+        ]
+      }) + '\n',
+      'utf8'
+    )
+
+    const swarmSnap = (await w.request('swarm.refresh')) as SwarmPanelSnapshot
+    assert.ok(swarmSnap.activeSwarm)
+    assert.equal(swarmSnap.soloActivity, null)
+    const coderMember = swarmSnap.activeSwarm.members.find((m) => m.name === 'coder')
+    assert.deepEqual(coderMember?.activeSkills, ['maestri'])
+    assert.equal(coderMember?.currentActivity, 'Editando index.ts')
+    assert.equal(coderMember?.model, 'MODEL_CODER_PRO')
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+  })
 })

@@ -1,5 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
-import type { BoardMessage, SwarmMember, SwarmPlan } from './protocol'
+import type { BoardMessage, SoloActivityInfo, SwarmMember, SwarmPlan } from './protocol'
 import {
   renderParallelDiagramCompactHtml,
   renderParallelDiagramSvg,
@@ -74,6 +74,51 @@ describe('renderSoloDiagramSvg', () => {
     assert.equal(svg.includes('id="evil"'), false)
     assert.ok(svg.includes('&lt;script&gt;'))
     assert.ok(svg.includes('id="badidevil-arr-gray"'))
+  })
+
+  test('renders active soloActivity skills, currentActivity, model, and escapes XSS', () => {
+    const soloActivity: SoloActivityInfo = {
+      conversationId: 'conv-solo-1',
+      title: 'Refinar painel Solo',
+      model: 'gemini-4-neon-high',
+      isWorking: true,
+      activeSkills: ['orca-cli', 'incor-paper-orchestra'],
+      currentActivity: 'Editando src/panel.ts',
+      updatedAtMs: 1_700_000_000_000
+    }
+    const svg = renderSoloDiagramSvg({
+      workspaceName: 'orca-agy-swarm-panel',
+      idPrefix: 'solo-live',
+      soloActivity
+    })
+    assert.ok(svg.includes('Trabalhando agora'))
+    assert.ok(svg.includes('Gemini 4 Neon'))
+    assert.ok(svg.includes('⚡ orca-cli'))
+    assert.ok(svg.includes('⚡ incor-paper-orchestra'))
+    assert.ok(svg.includes('▸ Editando src/panel.ts'))
+    assert.ok(svg.includes('class="anim-pulse"'))
+
+    const idleSvg = renderSoloDiagramSvg({
+      workspaceName: 'orca-agy-swarm-panel',
+      idPrefix: 'solo-idle',
+      soloActivity: { ...soloActivity, isWorking: false, activeSkills: [], currentActivity: 'Editando arquivo antigo' }
+    })
+    assert.ok(idleSvg.includes('Chat direto'))
+    assert.equal(idleSvg.includes('Trabalhando agora'), false)
+    assert.equal(idleSvg.includes('Editando arquivo antigo'), false)
+
+    const xssSvg = renderSoloDiagramSvg({
+      idPrefix: 'solo-xss',
+      soloActivity: {
+        ...soloActivity,
+        activeSkills: ['<script>alert(1)</script>'],
+        currentActivity: '<img src=x onerror=alert(2)>'
+      }
+    })
+    assert.equal(xssSvg.includes('<script>'), false)
+    assert.equal(xssSvg.includes('<img'), false)
+    assert.ok(xssSvg.includes('&lt;script&gt;'))
+    assert.ok(xssSvg.includes('&lt;img src=x onerror=alert(2)&gt;'))
   })
 })
 
@@ -313,6 +358,43 @@ describe('renderParallelDiagramSvg', () => {
     assert.equal(res.svgHtml.includes('function toString'), false)
     assert.ok(res.svgHtml.includes('&lt;script&gt;'))
   })
+
+  test('renders activeSkills and currentActivity on Orchestrator and active parallel agents with XSS escaping', () => {
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'orchestrator',
+        role: 'orchestrator',
+        phase: 'working',
+        activeSkills: ['orca-cli'],
+        currentActivity: 'Coordenando revisões paralelas'
+      }),
+      makeMember({
+        name: 'coder-1',
+        role: 'coder',
+        phase: 'working',
+        taskBrief: 'Implementar badges de skill',
+        activeSkills: ['incor-paper-orchestra'],
+        currentActivity: 'Editando src/flow-diagrams.ts'
+      }),
+      makeMember({
+        name: 'reviewer-xss',
+        role: 'reviewer',
+        phase: 'waiting',
+        activeSkills: ['<script>evil()</script>'],
+        currentActivity: '<img src=x onerror=alert(1)>'
+      })
+    ]
+
+    const res = renderParallelDiagramSvg(members, null, { isLive: true, idPrefix: 'par-skills' })
+    assert.ok(res.svgHtml.includes('⚡ orca-cli'))
+    assert.ok(res.svgHtml.includes('▸ Coordenando revisões paralelas'))
+    assert.ok(res.svgHtml.includes('⚡ incor-paper-or'))
+    assert.ok(res.svgHtml.includes('▸ Editando src/flow-diag'))
+    assert.equal(res.svgHtml.includes('<script>'), false)
+    assert.equal(res.svgHtml.includes('<img'), false)
+    assert.ok(res.svgHtml.includes('&lt;script&gt;'))
+    assert.ok(res.svgHtml.includes('&lt;img'))
+  })
 })
 
 describe('renderSwarmCycleDiagramSvg', () => {
@@ -475,6 +557,42 @@ describe('renderSwarmCycleDiagramSvg', () => {
     assert.ok(rxss.svgHtml.includes('&lt;script&gt;'))
     assert.ok(rxss.svgHtml.includes('&lt;svg/onload=alert(1)&gt;'))
   })
+
+  test('renders activeSkills and currentActivity on live Swarm coordinator and workers with XSS escaping', () => {
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'coordinator',
+        role: 'coordinator',
+        phase: 'working',
+        activeSkills: ['orca-cli'],
+        currentActivity: 'Sintetizando parecer'
+      }),
+      makeMember({
+        name: 'coder-swarm',
+        role: 'worker',
+        phase: 'working',
+        activeSkills: ['pubmed-database'],
+        currentActivity: 'Validando src/panel.ts'
+      }),
+      makeMember({
+        name: 'rev-xss',
+        role: 'worker',
+        phase: 'waiting',
+        activeSkills: ['<script>x</script>'],
+        currentActivity: '<img src=x onerror=alert(1)>'
+      })
+    ]
+
+    const res = renderSwarmCycleDiagramSvg(members, [], null, { isLive: true, idPrefix: 'swm-sk' })
+    assert.ok(res.svgHtml.includes('⚡ orca-cli'))
+    assert.ok(res.svgHtml.includes('▸ Sintetizando parecer'))
+    assert.ok(res.svgHtml.includes('⚡ pubmed-database'))
+    assert.ok(res.svgHtml.includes('▸ Validando src/panel'))
+    assert.equal(res.svgHtml.includes('<script>'), false)
+    assert.equal(res.svgHtml.includes('<img'), false)
+    assert.ok(res.svgHtml.includes('&lt;script&gt;'))
+    assert.ok(res.svgHtml.includes('&lt;img'))
+  })
 })
 
 describe('renderSoloDiagramCompactHtml', () => {
@@ -498,6 +616,42 @@ describe('renderSoloDiagramCompactHtml', () => {
     assert.equal(html.includes('<script>'), false)
     assert.equal(html.includes('<img'), false)
     assert.ok(html.includes('&lt;script&gt;'))
+  })
+
+  test('renders soloActivity badges, currentActivity, model, and escapes XSS in compact HTML', () => {
+    const soloActivity: SoloActivityInfo = {
+      conversationId: 'conv-solo-compact',
+      title: 'Ajuste de UI',
+      model: 'gemini-4-neon-high',
+      isWorking: true,
+      activeSkills: ['orca-cli', 'incor-paper-orchestra'],
+      currentActivity: 'Editando src/panel.ts',
+      updatedAtMs: 1_700_000_000_000
+    }
+    const html = renderSoloDiagramCompactHtml({
+      workspaceName: 'orca-agy-swarm-panel',
+      soloActivity
+    })
+    assert.ok(html.includes('is-solo-agent is-working'))
+    assert.ok(html.includes('Trabalhando agora'))
+    assert.ok(html.includes('Gemini 4 Neon · High'))
+    assert.ok(html.includes('class="skill-badge"'))
+    assert.ok(html.includes('⚡ orca-cli'))
+    assert.ok(html.includes('⚡ incor-paper-orchestra'))
+    assert.ok(html.includes('class="compact-node-activity"'))
+    assert.ok(html.includes('▸ Editando src/panel.ts'))
+
+    const xssHtml = renderSoloDiagramCompactHtml({
+      soloActivity: {
+        ...soloActivity,
+        activeSkills: ['<script>alert("s")</script>'],
+        currentActivity: '<img src=x onerror=alert("a")>'
+      }
+    })
+    assert.equal(xssHtml.includes('<script>'), false)
+    assert.equal(xssHtml.includes('<img'), false)
+    assert.ok(xssHtml.includes('&lt;script&gt;'))
+    assert.ok(xssHtml.includes('&lt;img src=x onerror=alert(&quot;a&quot;)&gt;'))
   })
 })
 
@@ -651,6 +805,44 @@ describe('renderParallelDiagramCompactHtml', () => {
     assert.ok(html.includes('&lt;script&gt;'))
     assert.ok(html.includes('&lt;svg onload=alert(1)&gt;'))
   })
+
+  test('renders activeSkills and currentActivity in compact Parallel HTML with XSS escaping', () => {
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'orchestrator',
+        role: 'orchestrator',
+        phase: 'working',
+        activeSkills: ['orca-cli'],
+        currentActivity: 'Aguardando subagentes'
+      }),
+      makeMember({
+        name: 'coder-live',
+        role: 'coder',
+        phase: 'working',
+        taskBrief: 'Atualizar estilos do painel',
+        activeSkills: ['orca-cli', 'incor-paper-orchestra'],
+        currentActivity: 'Editando src/panel.ts'
+      }),
+      makeMember({
+        name: 'xss-sub',
+        role: 'reviewer',
+        phase: 'waiting',
+        activeSkills: ['<script>bad()</script>'],
+        currentActivity: '<img src=x onerror=alert(1)>'
+      })
+    ]
+
+    const html = renderParallelDiagramCompactHtml(members, null, { isLive: true })
+    assert.ok(html.includes('⚡ orca-cli'))
+    assert.ok(html.includes('⚡ incor-paper-orchestra'))
+    assert.ok(html.includes('▸ Aguardando subagentes'))
+    assert.ok(html.includes('▸ Editando src/panel.ts'))
+    assert.ok(html.includes('class="compact-node-activity"'))
+    assert.equal(html.includes('<script>'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.ok(html.includes('&lt;script&gt;'))
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'))
+  })
 })
 
 describe('renderSwarmCycleDiagramCompactHtml', () => {
@@ -792,5 +984,41 @@ describe('renderSwarmCycleDiagramCompactHtml', () => {
       showRetired: false
     })
     assert.equal(compactHtml.includes('data-toggle-swarm-retired'), false)
+  })
+
+  test('renders activeSkills and currentActivity in compact Swarm HTML with XSS escaping', () => {
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'coordinator',
+        role: 'coordinator',
+        phase: 'working',
+        activeSkills: ['orca-cli'],
+        currentActivity: 'Consolidando revisão'
+      }),
+      makeMember({
+        name: 'worker-live',
+        role: 'worker',
+        phase: 'working',
+        activeSkills: ['incor-paper-orchestra'],
+        currentActivity: 'Rodando testes unitários'
+      }),
+      makeMember({
+        name: 'worker-xss',
+        role: 'worker',
+        phase: 'waiting',
+        activeSkills: ['<script>x</script>'],
+        currentActivity: '<img src=x onerror=alert(1)>'
+      })
+    ]
+
+    const html = renderSwarmCycleDiagramCompactHtml(members, [], null, { isLive: true })
+    assert.ok(html.includes('⚡ orca-cli'))
+    assert.ok(html.includes('⚡ incor-paper-orchestra'))
+    assert.ok(html.includes('▸ Consolidando revisão'))
+    assert.ok(html.includes('▸ Rodando testes unitários'))
+    assert.equal(html.includes('<script>'), false)
+    assert.equal(html.includes('<img'), false)
+    assert.ok(html.includes('&lt;script&gt;'))
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'))
   })
 })

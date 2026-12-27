@@ -619,7 +619,9 @@ export function enforceSnapshotBudget(
             ...(m.taskBrief !== undefined ? { taskBrief: m.taskBrief } : {}),
             ...(m.memberOrigin !== undefined ? { memberOrigin: m.memberOrigin } : {}),
             ...(m.updatedAtMs !== undefined ? { updatedAtMs: m.updatedAtMs } : {}),
-            ...(m.inCurrentTurn !== undefined ? { inCurrentTurn: m.inCurrentTurn } : {})
+            ...(m.inCurrentTurn !== undefined ? { inCurrentTurn: m.inCurrentTurn } : {}),
+            ...(m.activeSkills !== undefined ? { activeSkills: [...m.activeSkills] } : {}),
+            ...(m.currentActivity !== undefined ? { currentActivity: m.currentActivity } : {})
           })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,
@@ -630,6 +632,16 @@ export function enforceSnapshotBudget(
           screenshots: snapshot.activeSwarm.screenshots.map((s) => ({ ...s }))
         }
       : null,
+    ...(snapshot.soloActivity !== undefined
+      ? {
+          soloActivity: snapshot.soloActivity
+            ? {
+                ...snapshot.soloActivity,
+                activeSkills: [...snapshot.soloActivity.activeSkills]
+              }
+            : null
+        }
+      : {}),
     isRecentlyFinished: snapshot.isRecentlyFinished,
     showOtherWorkspaces: snapshot.showOtherWorkspaces,
     recentSwarms: snapshot.recentSwarms.map((item) => ({

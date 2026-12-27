@@ -2,6 +2,7 @@ import { open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   MemberPhase,
+  SoloActivityInfo,
   SwarmDetail,
   SwarmMember,
   SwarmPlan,
@@ -16,7 +17,11 @@ import type {
 } from './discovery'
 import { doesPathMatchWorkspace } from './discovery'
 import { isRecord, readNonEmptyString, readString, safeDecodePath, safeJsonParse } from './parser'
-import { resolveMemberTranscriptPath } from './transcript'
+import {
+  clearTurnActivityCacheForTest,
+  extractTurnActivityFromTail,
+  resolveMemberTranscriptPath
+} from './transcript'
 
 export const TRANSCRIPT_HEAD_MAX_BYTES = 24 * 1024
 export const TRANSCRIPT_HEAD_CACHE_MAX_SIZE = 256
@@ -24,6 +29,9 @@ export const DB_CACHE_ACTIVE_TTL_MS = 2_000
 export const DB_CACHE_IDLE_TTL_MS = 4_000
 export const MAX_TASK_BRIEF_CHARS = 140
 const MAX_SUBAGENT_ROWS = 200
+const MAX_TOP_LEVEL_ROWS = 40
+const SOLO_RECENCY_WINDOW_MS = 24 * 60 * 60 * 1000
+const DEFAULT_SOLO_ACTIVE_STALE_MS = 30 * 60 * 1000
 const DB_CACHE_MAX_SIZE = 64
 const MAX_CLEAN_TITLE_NAME_CHARS = 36
 const TURN_TIMESTAMP_TOLERANCE_MS = 2_000
@@ -71,6 +79,7 @@ interface DbCacheEntry {
   hasActiveRows: boolean
   childRows: ConversationSummaryRow[]
   parentRowsById: Map<string, ConversationSummaryRow>
+  topLevelRows: ConversationSummaryRow[]
 }
 
 export interface TranscriptHeadInfo {
@@ -95,6 +104,7 @@ export function invalidateSubagentDbCache(): void {
 export function clearSubagentCachesForTest(): void {
   dbCache.clear()
   transcriptHeadCache.clear()
+  clearTurnActivityCacheForTest()
 }
 
 async function loadDatabaseSync(): Promise<DatabaseSyncCtor | null> {
@@ -745,6 +755,7 @@ async function queryConversationSummariesDb(
 ): Promise<{
   childRows: ConversationSummaryRow[]
   parentRowsById: Map<string, ConversationSummaryRow>
+  topLevelRows: ConversationSummaryRow[]
 } | null> {
   const [dbStat, walStat, shmStat] = await Promise.all([
     statFileMeta(dbPath),
@@ -767,7 +778,8 @@ async function queryConversationSummariesDb(
   if (cacheStillFresh) {
     return {
       childRows: cached.childRows,
-      parentRowsById: cached.parentRowsById
+      parentRowsById: cached.parentRowsById,
+      topLevelRows: cached.topLevelRows
     }
   }
 
@@ -790,13 +802,16 @@ async function queryConversationSummariesDb(
       }
     }
     if (!colSet.has('conversation_id')) {
-      return cached ? { childRows: cached.childRows, parentRowsById: cached.parentRowsById } : null
+      return cached
+        ? {
+            childRows: cached.childRows,
+            parentRowsById: cached.parentRowsById,
+            topLevelRows: cached.topLevelRows
+          }
+        : null
     }
     const hasSpawner = colSet.has('spawner_conversation_id')
     const hasParent = colSet.has('parent_conversation_id')
-    if (!hasSpawner && !hasParent) {
-      return { childRows: [], parentRowsById: new Map() }
-    }
 
     const colExpr = (name: string, fallbackSql: string): string =>
       colSet.has(name) ? name : `${fallbackSql} AS ${name}`
@@ -817,42 +832,44 @@ async function queryConversationSummariesDb(
       colExpr('has_waiting_steps', '0')
     ].join(',\n          ')
 
-    const whereClause =
-      hasSpawner && hasParent
-        ? "(COALESCE(spawner_conversation_id, '') != '' OR COALESCE(parent_conversation_id, '') != '')"
-        : hasSpawner
-          ? "COALESCE(spawner_conversation_id, '') != ''"
-          : "COALESCE(parent_conversation_id, '') != ''"
-
-    const rawChildRows = db
-      .prepare(
-        `SELECT
-          ${selectCols}
-        FROM conversation_summaries
-        WHERE ${whereClause}
-        ORDER BY last_modified_time DESC
-        LIMIT ${MAX_SUBAGENT_ROWS}`
-      )
-      .all()
-
     const childRows: ConversationSummaryRow[] = []
     const parentIdSet = new Set<string>()
     let hasActiveRows = false
 
-    for (const raw of rawChildRows) {
-      const parsed = parseSummaryRow(raw)
-      if (!parsed) {
-        continue
-      }
-      const parentId = parsed.spawnerConversationId || parsed.parentConversationId
-      if (!parentId || parentId === parsed.conversationId) {
-        continue
-      }
-      childRows.push(parsed)
-      parentIdSet.add(parentId)
-      const mapped = mapSubagentPhase(parsed)
-      if (!mapped.killed && (mapped.phase === 'working' || mapped.phase === 'waiting')) {
-        hasActiveRows = true
+    if (hasSpawner || hasParent) {
+      const whereClause =
+        hasSpawner && hasParent
+          ? "(COALESCE(spawner_conversation_id, '') != '' OR COALESCE(parent_conversation_id, '') != '')"
+          : hasSpawner
+            ? "COALESCE(spawner_conversation_id, '') != ''"
+            : "COALESCE(parent_conversation_id, '') != ''"
+
+      const rawChildRows = db
+        .prepare(
+          `SELECT
+            ${selectCols}
+          FROM conversation_summaries
+          WHERE ${whereClause}
+          ORDER BY last_modified_time DESC
+          LIMIT ${MAX_SUBAGENT_ROWS}`
+        )
+        .all()
+
+      for (const raw of rawChildRows) {
+        const parsed = parseSummaryRow(raw)
+        if (!parsed) {
+          continue
+        }
+        const parentId = parsed.spawnerConversationId || parsed.parentConversationId
+        if (!parentId || parentId === parsed.conversationId) {
+          continue
+        }
+        childRows.push(parsed)
+        parentIdSet.add(parentId)
+        const mapped = mapSubagentPhase(parsed)
+        if (!mapped.killed && (mapped.phase === 'working' || mapped.phase === 'waiting')) {
+          hasActiveRows = true
+        }
       }
     }
 
@@ -881,20 +898,58 @@ async function queryConversationSummariesDb(
       }
     }
 
+    const topLevelWhereClause =
+      hasSpawner && hasParent
+        ? "COALESCE(spawner_conversation_id, '') = '' AND COALESCE(parent_conversation_id, '') = ''"
+        : hasSpawner
+          ? "COALESCE(spawner_conversation_id, '') = ''"
+          : hasParent
+            ? "COALESCE(parent_conversation_id, '') = ''"
+            : '1 = 1'
+
+    const rawTopLevelRows = db
+      .prepare(
+        `SELECT
+          ${selectCols}
+        FROM conversation_summaries
+        WHERE ${topLevelWhereClause}
+        ORDER BY last_modified_time DESC
+        LIMIT ${MAX_TOP_LEVEL_ROWS}`
+      )
+      .all()
+
+    const topLevelRows: ConversationSummaryRow[] = []
+    for (const raw of rawTopLevelRows) {
+      const parsed = parseSummaryRow(raw)
+      if (!parsed) {
+        continue
+      }
+      topLevelRows.push(parsed)
+      const mapped = mapSubagentPhase(parsed)
+      if (!mapped.killed && (mapped.phase === 'working' || mapped.phase === 'waiting')) {
+        hasActiveRows = true
+      }
+    }
+
     writeDbCache(dbPath, {
       signature,
       cachedAtMs: nowMs,
       hasActiveRows,
       childRows,
-      parentRowsById
+      parentRowsById,
+      topLevelRows
     })
 
-    return { childRows, parentRowsById }
+    return { childRows, parentRowsById, topLevelRows }
   } catch {
     // Preserve previous cached snapshot on transient SQLITE_BUSY / lock errors
     // so parallel runs do not flicker or disappear mid-session.
     if (cached) {
-      return { childRows: cached.childRows, parentRowsById: cached.parentRowsById }
+      return {
+        childRows: cached.childRows,
+        parentRowsById: cached.parentRowsById,
+        topLevelRows: cached.topLevelRows
+      }
     }
     return null
   } finally {
@@ -1572,5 +1627,209 @@ export async function discoverParallelRuns(params: {
         }
       }
     }
+  }
+
+  // Enrich active runs (Pure Swarm, Hybrid Swarm, and Pure Parallel) with live activeSkills
+  // and currentActivity from transcript tails — strictly for coordinator/orchestrator and
+  // currently active members so dead/historical transcripts are never read.
+  const activeEntries = Array.from(bySwarmId.entries()).filter(
+    ([, record]) => record.detail.isActive
+  )
+  await Promise.all(
+    activeEntries.map(async ([swarmId, record]) => {
+      const targetIndices: number[] = []
+      for (let i = 0; i < record.detail.members.length; i += 1) {
+        const m = record.detail.members[i]
+        if (
+          !m.killed &&
+          m.conversationId.length > 0 &&
+          (m.role === 'coordinator' ||
+            m.phase === 'working' ||
+            m.phase === 'waiting' ||
+            m.phase === 'running')
+        ) {
+          targetIndices.push(i)
+        }
+      }
+      if (targetIndices.length === 0) {
+        return
+      }
+
+      const tailInfos = await Promise.all(
+        targetIndices.map((idx) =>
+          extractTurnActivityFromTail(
+            record.detail.brainRoot,
+            record.detail.members[idx].conversationId
+          )
+        )
+      )
+
+      let changed = false
+      const nextMembers = [...record.detail.members]
+      for (let i = 0; i < targetIndices.length; i += 1) {
+        const memberIdx = targetIndices[i]
+        const member = nextMembers[memberIdx]
+        const tailInfo = tailInfos[i]
+        const hasSkills = tailInfo.activeSkills.length > 0
+        const hasActivity = tailInfo.currentActivity !== null
+        const fillModel = !member.model && tailInfo.model.length > 0
+        if (!hasSkills && !hasActivity && !fillModel) {
+          continue
+        }
+        changed = true
+        nextMembers[memberIdx] = {
+          ...member,
+          ...(fillModel ? { model: tailInfo.model } : {}),
+          ...(hasSkills ? { activeSkills: tailInfo.activeSkills } : {}),
+          ...(hasActivity ? { currentActivity: tailInfo.currentActivity ?? undefined } : {})
+        }
+      }
+
+      if (changed) {
+        bySwarmId.set(swarmId, {
+          ...record,
+          detail: {
+            ...record.detail,
+            members: nextMembers
+          }
+        })
+      }
+    })
+  )
+}
+
+function pickSoloTitle(row: ConversationSummaryRow): string {
+  const titleTrimmed = row.title.trim()
+  if (titleTrimmed.length > 0) {
+    return truncateBrief(titleTrimmed, 120)
+  }
+  const previewBrief = extractTaskBrief(row.preview)
+  if (previewBrief.length > 0) {
+    return truncateBrief(previewBrief, 100)
+  }
+  return row.conversationId.slice(0, 8)
+}
+
+export async function discoverFocusedSoloActivity(params: {
+  roots: readonly BrainRootConfig[]
+  workspace: FocusedWorkspaceInfo
+  correlation: SessionCorrelation
+  nowMs: number
+  activeStaleMs?: number
+  platform?: NodeJS.Platform
+}): Promise<SoloActivityInfo | null> {
+  const {
+    roots,
+    workspace,
+    correlation,
+    nowMs,
+    activeStaleMs = DEFAULT_SOLO_ACTIVE_STALE_MS,
+    platform = process.platform
+  } = params
+
+  interface SoloCandidate {
+    brainRoot: string
+    row: ConversationSummaryRow
+    isWorking: boolean
+    lastEventAtMs: number
+  }
+
+  const seenDbPaths = new Set<string>()
+  const candidatesById = new Map<string, SoloCandidate>()
+
+  for (const root of roots) {
+    const resolvedBrainPath = path.resolve(root.path)
+    if (path.basename(resolvedBrainPath).toLowerCase() !== 'brain') {
+      continue
+    }
+    const dbPath = path.join(path.dirname(resolvedBrainPath), 'conversation_summaries.db')
+    const dbKey = platform === 'win32' || platform === 'darwin' ? dbPath.toLowerCase() : dbPath
+    if (seenDbPaths.has(dbKey)) {
+      continue
+    }
+    seenDbPaths.add(dbKey)
+
+    const queryResult = await queryConversationSummariesDb(dbPath, nowMs)
+    if (!queryResult || queryResult.topLevelRows.length === 0) {
+      continue
+    }
+
+    for (const row of queryResult.topLevelRows) {
+      if (row.killed === 1) {
+        continue
+      }
+
+      const matchedBySession = correlation.focusedSessionIds.has(row.conversationId)
+      const rowWorkspacePath = extractPrimaryWorkspacePath(row.workspaceUris)
+      const matchedByPath = Boolean(
+        !matchedBySession &&
+          workspace.canonicalPath &&
+          doesPathMatchWorkspace(rowWorkspacePath, workspace.canonicalPath, platform)
+      )
+      if (!matchedBySession && !matchedByPath) {
+        continue
+      }
+
+      const isWorking = isParentLiveRunning(
+        row,
+        row.conversationId,
+        correlation,
+        nowMs,
+        activeStaleMs
+      )
+      const hasOpenSession =
+        correlation.liveRunningSessionIds.has(row.conversationId) ||
+        Boolean(correlation.openAgentSessionIds?.has(row.conversationId))
+      const within24h =
+        row.lastModifiedMs > 0 && nowMs - row.lastModifiedMs <= SOLO_RECENCY_WINDOW_MS
+
+      if (!isWorking && !hasOpenSession && !within24h) {
+        continue
+      }
+
+      const lastEventAtMs = correlation.lastEventAtBySession.get(row.conversationId) ?? 0
+      const candidate: SoloCandidate = {
+        brainRoot: root.path,
+        row,
+        isWorking,
+        lastEventAtMs
+      }
+
+      const existing = candidatesById.get(row.conversationId)
+      if (!existing || row.lastModifiedMs > existing.row.lastModifiedMs) {
+        candidatesById.set(row.conversationId, candidate)
+      }
+    }
+  }
+
+  if (candidatesById.size === 0) {
+    return null
+  }
+
+  const candidates = Array.from(candidatesById.values())
+  candidates.sort((a, b) => {
+    if (a.isWorking !== b.isWorking) {
+      return a.isWorking ? -1 : 1
+    }
+    if (a.lastEventAtMs !== b.lastEventAtMs) {
+      return b.lastEventAtMs - a.lastEventAtMs
+    }
+    if (a.row.lastModifiedMs !== b.row.lastModifiedMs) {
+      return b.row.lastModifiedMs - a.row.lastModifiedMs
+    }
+    return a.row.conversationId.localeCompare(b.row.conversationId)
+  })
+
+  const best = candidates[0]
+  const tailInfo = await extractTurnActivityFromTail(best.brainRoot, best.row.conversationId)
+
+  return {
+    conversationId: best.row.conversationId,
+    title: pickSoloTitle(best.row),
+    model: tailInfo.model,
+    isWorking: best.isWorking,
+    activeSkills: tailInfo.activeSkills,
+    currentActivity: best.isWorking ? tailInfo.currentActivity : null,
+    updatedAtMs: Math.max(best.row.lastModifiedMs, best.lastEventAtMs)
   }
 }

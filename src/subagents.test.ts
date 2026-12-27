@@ -12,12 +12,18 @@ import {
 import { enforceSnapshotBudget } from './parser'
 import {
   clearSubagentCachesForTest,
+  discoverFocusedSoloActivity,
   extractPrimaryWorkspacePath,
   extractTaskBrief,
   mapSubagentPhase,
   MAX_TASK_BRIEF_CHARS,
   readTranscriptHeadInfo
 } from './subagents'
+import {
+  clearTurnActivityCacheForTest,
+  extractTurnActivityFromTail,
+  parseTurnActivityFromLines
+} from './transcript'
 
 interface SqliteStatement {
   run(...params: unknown[]): unknown
@@ -1501,5 +1507,683 @@ describe('subagents: parallel run discovery & hybrid swarm merging', () => {
     assert.ok(idleLag)
     assert.equal(idleLag.summary.isActive, false)
     assert.equal(idleLag.detail.orchestratorState, 'idle')
+  })
+})
+
+describe('transcript & subagents: v0.12.0 turn activity, skills & solo discovery', () => {
+  test('parseTurnActivityFromLines extracts JSON-escaped skills, respects USER_INPUT boundary, prioritizes update_steps, and redacts secrets/CommandLine', () => {
+    const lines = [
+      // Previous turn (must NOT leak skill or step into current turn)
+      JSON.stringify({
+        step_index: 1,
+        type: 'USER_INPUT',
+        content: 'Turno anterior'
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_OLD',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: {
+              Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\old-skill\\SKILL.md')
+            }
+          },
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([{ status: 'in_progress', title: 'Etapa antiga vazada' }])
+            }
+          }
+        ]
+      }),
+      // Current turn boundary
+      JSON.stringify({
+        step_index: 3,
+        type: 'USER_INPUT',
+        content: 'Turno atual'
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_CLAUDE_OPUS_4_5',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: {
+              Path: JSON.stringify('C:\\Users\\user\\.gemini\\config\\skills\\orca-cli\\SKILL.md')
+            }
+          },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('orca skills get citation-checker --secret-token=XYZ'),
+              toolSummary: JSON.stringify('Fetch citation skill')
+            }
+          },
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { status: 'completed', title: 'Ler arquivos' },
+                { status: 'in_progress', title: 'Implementar extração de skills e atividade' }
+              ])
+            }
+          }
+        ]
+      })
+    ]
+
+    const info = parseTurnActivityFromLines(lines)
+    assert.equal(info.model, 'MODEL_CLAUDE_OPUS_4_5')
+    assert.deepEqual(info.activeSkills, ['citation-checker', 'orca-cli'])
+    assert.equal(info.currentActivity, 'Implementar extração de skills e atividade')
+
+    // When latest update_steps clears in_progress, fall back to last meaningful tool (never CommandLine)
+    const fallbackLines = [
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'Novo turno' }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_GEMINI_PRO',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: { steps: JSON.stringify([{ status: 'in_progress', title: 'Passo 1' }]) }
+          },
+          {
+            name: 'edit_file',
+            args: { Path: JSON.stringify('D:\\repos\\orca-agy-swarm-panel\\src\\worker.ts') }
+          },
+          {
+            name: 'update_steps',
+            args: { steps: JSON.stringify([{ status: 'completed', title: 'Passo 1' }]) }
+          }
+        ]
+      })
+    ]
+    const fallbackInfo = parseTurnActivityFromLines(fallbackLines)
+    assert.equal(fallbackInfo.currentActivity, 'Editando worker.ts')
+
+    // run_command uses toolSummary when present and generic fallback when absent; NEVER exposes CommandLine
+    const cmdWithSummary = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('cat D:\\INCOR\\segredos\\keys.env && echo TOP_SECRET'),
+              toolSummary: JSON.stringify('Unit test execution')
+            }
+          }
+        ]
+      })
+    ])
+    assert.equal(cmdWithSummary.currentActivity, 'Unit test execution')
+
+    const cmdNoSummary = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('curl -H "Authorization: Bearer supersecret" https://api.local')
+            }
+          }
+        ]
+      })
+    ])
+    assert.equal(cmdNoSummary.currentActivity, 'Executando comando')
+
+    // Sensitive paths (.env and segredo) must be redacted on read_file / edit_file / write_file
+    const envRead = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: JSON.stringify('D:\\repos\\app\\.env.production') }
+          }
+        ]
+      })
+    ])
+    assert.equal(envRead.currentActivity, 'Lendo arquivo')
+
+    const segredoEdit = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'edit_file',
+            args: { Path: JSON.stringify('D:\\INCOR\\segredos\\tokens.json') }
+          }
+        ]
+      })
+    ])
+    assert.equal(segredoEdit.currentActivity, 'Editando arquivo')
+
+    const segredoWrite = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'write_file',
+            args: { Path: JSON.stringify('/app/.env') }
+          }
+        ]
+      })
+    ])
+    assert.equal(segredoWrite.currentActivity, 'Criando arquivo')
+
+    // Cap activeSkills at 3 most recent, deduplicated
+    const manySkills = parseTurnActivityFromLines([
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/skill-a/SKILL.md' } },
+          { name: 'read_file', args: { Path: '/skills/skill-b/SKILL.md' } },
+          { name: 'read_file', args: { Path: '/skills/skill-c/SKILL.md' } },
+          { name: 'read_file', args: { Path: '/skills/skill-d/SKILL.md' } },
+          { name: 'read_file', args: { Path: '/skills/skill-b/SKILL.md' } }
+        ]
+      })
+    ])
+    assert.deepEqual(manySkills.activeSkills, ['skill-b', 'skill-d', 'skill-c'])
+    assert.equal(manySkills.currentActivity, 'Lendo skill skill-b')
+  })
+
+  test('extractTurnActivityFromTail reads <= 64 KiB tail, caches by (mtimeMs, size), and rejects traversal/ADS', async () => {
+    clearTurnActivityCacheForTest()
+    const tmpRoot = await createTempDir('agy-tail-activity-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    await mkdir(brainRoot, { recursive: true })
+
+    // Reject path traversal and Windows ADS conversation IDs
+    const traversal = await extractTurnActivityFromTail(brainRoot, '../escape')
+    assert.deepEqual(traversal, { model: '', activeSkills: [], currentActivity: null })
+    const ads = await extractTurnActivityFromTail(brainRoot, 'conv:stream')
+    assert.deepEqual(ads, { model: '', activeSkills: [], currentActivity: null })
+
+    // Create a > 80 KiB transcript where earlier skill is outside the 64 KiB tail
+    const convId = 'conv-tail-1'
+    const fillerLine = {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      response: 'x'.repeat(10_000)
+    }
+    const transcriptPath = await writeTranscript(brainRoot, convId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '/skills/ancient-skill/SKILL.md' } }]
+      },
+      fillerLine,
+      fillerLine,
+      fillerLine,
+      fillerLine,
+      fillerLine,
+      fillerLine,
+      fillerLine,
+      {
+        step_index: 10,
+        type: 'USER_INPUT',
+        content: 'Atualizar painel'
+      },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_TAIL_V1',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\orca-cli\\SKILL.md') }
+          },
+          {
+            name: 'invoke_subagent',
+            args: { Role: JSON.stringify('coder') }
+          }
+        ]
+      }
+    ])
+
+    const first = await extractTurnActivityFromTail(brainRoot, convId)
+    assert.equal(first.model, 'MODEL_TAIL_V1')
+    assert.deepEqual(first.activeSkills, ['orca-cli'])
+    assert.equal(first.currentActivity, 'Delegando: coder')
+
+    // Second call hits cache (returns defensive copy)
+    const cached = await extractTurnActivityFromTail(brainRoot, convId)
+    assert.deepEqual(cached, first)
+
+    // Append a new line -> size changes -> cache invalidates and picks up new activity
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 12,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_TAIL_V2',
+        tool_calls: [{ name: 'call_mcp_tool', args: { ToolName: JSON.stringify('app_dgx_status') } }]
+      }) + '\n',
+      { encoding: 'utf8', flag: 'a' }
+    )
+
+    const updated = await extractTurnActivityFromTail(brainRoot, convId)
+    assert.equal(updated.model, 'MODEL_TAIL_V2')
+    assert.deepEqual(updated.activeSkills, ['orca-cli'])
+    assert.equal(updated.currentActivity, 'MCP: app_dgx_status')
+  })
+
+  test('enriches active coordinator and active workers in Parallel and Pure Swarm without reading killed/stopped workers', async () => {
+    const tmpRoot = await createTempDir('agy-enrich-active-')
+    const slotDir = path.join(tmpRoot, 'slot-enrich')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'repo-enrich')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    const wsUris = JSON.stringify([toFileUri(projectDir)])
+    const dbPath = path.join(slotDir, 'conversation_summaries.db')
+    const nowMs = Date.UTC(2026, 11, 27, 19, 30, 0)
+
+    await createConversationSummariesDb(dbPath, [
+      {
+        conversation_id: 'par-orch',
+        title: 'Parallel Enrich Test',
+        last_modified_time: '2026-12-27 19:29:55+00:00',
+        last_user_input_time: '2026-12-27 19:28:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0
+      },
+      {
+        conversation_id: 'par-active',
+        title: 'Active Coder',
+        last_modified_time: '2026-12-27 19:29:58+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        agent_name: 'coder',
+        spawner_conversation_id: 'par-orch',
+        not_fully_idle: 1
+      },
+      {
+        conversation_id: 'par-killed',
+        title: 'Killed Worker',
+        last_modified_time: '2026-12-27 19:29:10+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'reviewer',
+        spawner_conversation_id: 'par-orch',
+        killed: 1
+      },
+      {
+        conversation_id: 'par-old-done',
+        title: 'Old Done Worker',
+        last_modified_time: '2026-12-27 19:20:00+00:00',
+        workspace_uris: wsUris,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agent_name: 'research',
+        spawner_conversation_id: 'par-orch',
+        not_fully_idle: 0
+      }
+    ])
+
+    await writeTranscript(brainRoot, 'par-orch', [
+      { step_index: 1, type: 'USER_INPUT', content: 'Orquestrar' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_ORCH',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/orchestration/SKILL.md' } },
+          { name: 'invoke_subagent', args: { Role: 'coder' } }
+        ]
+      }
+    ])
+    await writeTranscript(brainRoot, 'par-active', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_WORKER_ACTIVE',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/orca-cli/SKILL.md' } },
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([{ status: 'in_progress', title: 'Escrevendo parser de atividade' }])
+            }
+          }
+        ]
+      }
+    ])
+    // Killed and stopped workers also have transcripts on disk — they must NOT be enriched!
+    await writeTranscript(brainRoot, 'par-killed', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_KILLED',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/should-not-read/SKILL.md' } },
+          { name: 'edit_file', args: { Path: 'src/dead.ts' } }
+        ]
+      }
+    ])
+    await writeTranscript(brainRoot, 'par-old-done', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_OLD',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/old-done-skill/SKILL.md' } },
+          { name: 'edit_file', args: { Path: 'src/old.ts' } }
+        ]
+      }
+    ])
+
+    // Also create a Pure Swarm in the same brainRoot to verify pure swarm enrichment
+    const swarmMetaDir = path.join(brainRoot, 'swarm-pure-1', '.system_generated', 'swarm')
+    await mkdir(swarmMetaDir, { recursive: true })
+    await writeFile(
+      path.join(swarmMetaDir, 'swarm.json'),
+      JSON.stringify({ version: 1, backend: 'local', swarm_id: 'swarm-pure-1' }),
+      'utf8'
+    )
+    await writeFile(
+      path.join(swarmMetaDir, 'members.json'),
+      JSON.stringify({
+        title: 'Pure Swarm Active',
+        members: {
+          coordinator: {
+            conversation_id: 'swarm-pure-1',
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            workspace: projectDir,
+            killed: false
+          },
+          coder: {
+            conversation_id: 'swarm-w-active',
+            role: 'worker',
+            phase: 'RUNNING',
+            wake_mode: 'working',
+            workspace: projectDir,
+            killed: false
+          },
+          retired: {
+            conversation_id: 'swarm-w-killed',
+            role: 'worker',
+            phase: 'KILLED',
+            workspace: projectDir,
+            killed: true
+          }
+        }
+      }),
+      'utf8'
+    )
+    await writeTranscript(brainRoot, 'swarm-w-active', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_SWARM_FALLBACK',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/skills/pubmed-database/SKILL.md' } },
+          { name: 'search_web', args: { query: 'anything' } }
+        ]
+      }
+    ])
+    await writeTranscript(brainRoot, 'swarm-w-killed', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '/skills/dead-swarm-skill/SKILL.md' } }]
+      }
+    ])
+
+    const workspace: FocusedWorkspaceInfo = {
+      workspaceId: 'ws-enrich',
+      displayName: 'EnrichRepo',
+      branch: 'main',
+      path: projectDir,
+      canonicalPath: canonicalizeFsPath(projectDir)
+    }
+
+    const res = await discoverSwarms({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace,
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+
+    const parallelRun = res.swarms.find((s) => s.summary.swarmId === 'par-orch')
+    assert.ok(parallelRun)
+    const orch = parallelRun.detail.members.find((m) => m.name === 'orchestrator')
+    const activeW = parallelRun.detail.members.find((m) => m.conversationId === 'par-active')
+    const killedW = parallelRun.detail.members.find((m) => m.conversationId === 'par-killed')
+    const oldDoneW = parallelRun.detail.members.find((m) => m.conversationId === 'par-old-done')
+
+    assert.deepEqual(orch?.activeSkills, ['orchestration'])
+    assert.equal(orch?.currentActivity, 'Delegando: coder')
+    assert.deepEqual(activeW?.activeSkills, ['orca-cli'])
+    assert.equal(activeW?.currentActivity, 'Escrevendo parser de atividade')
+    assert.equal(killedW?.activeSkills, undefined)
+    assert.equal(killedW?.currentActivity, undefined)
+    assert.equal(oldDoneW?.activeSkills, undefined)
+    assert.equal(oldDoneW?.currentActivity, undefined)
+
+    const pureSwarm = res.swarms.find((s) => s.summary.swarmId === 'swarm-pure-1')
+    assert.ok(pureSwarm)
+    const swarmActive = pureSwarm.detail.members.find((m) => m.name === 'coder')
+    const swarmKilled = pureSwarm.detail.members.find((m) => m.name === 'retired')
+    assert.equal(swarmActive?.model, 'MODEL_SWARM_FALLBACK')
+    assert.deepEqual(swarmActive?.activeSkills, ['pubmed-database'])
+    assert.equal(swarmActive?.currentActivity, 'Pesquisando na web')
+    assert.equal(swarmKilled?.activeSkills, undefined)
+    assert.equal(swarmKilled?.currentActivity, undefined)
+
+    // Verify enforceSnapshotBudget preserves activeSkills, currentActivity, and soloActivity
+    const hugeSnapshot: SwarmPanelSnapshot = {
+      generatedAt: nowMs,
+      workspace: { workspaceId: 'ws-enrich', displayName: 'EnrichRepo', branch: 'main', path: projectDir },
+      selectionMode: 'auto',
+      selectedSwarmId: parallelRun.summary.swarmId,
+      activeSwarmId: parallelRun.summary.swarmId,
+      activeSwarm: {
+        ...parallelRun.detail,
+        narrator: { summary: 'A'.repeat(20_000), raw: { huge: 'B'.repeat(20_000) } }
+      },
+      soloActivity: {
+        conversationId: 'solo-keep',
+        title: 'Solo Keep',
+        model: 'MODEL_SOLO',
+        isWorking: true,
+        activeSkills: ['orca-cli'],
+        currentActivity: 'Editando panel.ts',
+        updatedAtMs: nowMs
+      },
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
+      recentSwarms: [],
+      warnings: []
+    }
+    const budgeted = enforceSnapshotBudget(hugeSnapshot, 12_000)
+    const budgetedActive = budgeted.activeSwarm?.members.find((m) => m.conversationId === 'par-active')
+    assert.deepEqual(budgetedActive?.activeSkills, ['orca-cli'])
+    assert.equal(budgetedActive?.currentActivity, 'Escrevendo parser de atividade')
+    assert.deepEqual(budgeted.soloActivity?.activeSkills, ['orca-cli'])
+    assert.equal(budgeted.soloActivity?.currentActivity, 'Editando panel.ts')
+  })
+
+  test('discoverFocusedSoloActivity selects focused top-level conversation by priority (running > lastEvent > recent 24h) and ignores other workspaces', async () => {
+    const tmpRoot = await createTempDir('agy-solo-discovery-')
+    const slotDir = path.join(tmpRoot, 'slot-solo')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectA = path.join(tmpRoot, 'repo-a')
+    const projectB = path.join(tmpRoot, 'repo-b')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectA, { recursive: true })
+    await mkdir(projectB, { recursive: true })
+
+    const wsA = JSON.stringify([toFileUri(projectA)])
+    const wsB = JSON.stringify([toFileUri(projectB)])
+    const dbPath = path.join(slotDir, 'conversation_summaries.db')
+    const nowMs = Date.UTC(2026, 11, 27, 19, 30, 0)
+
+    await createConversationSummariesDb(dbPath, [
+      // Other workspace running — must be ignored
+      {
+        conversation_id: 'solo-other-ws',
+        title: 'Other Workspace Chat',
+        last_modified_time: '2026-12-27 19:29:59+00:00',
+        workspace_uris: wsB,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        not_fully_idle: 1
+      },
+      // Subagent in workspace A — must be excluded (not top-level)
+      {
+        conversation_id: 'subagent-not-solo',
+        title: 'Subagent',
+        last_modified_time: '2026-12-27 19:29:58+00:00',
+        workspace_uris: wsA,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        spawner_conversation_id: 'solo-idle-recent',
+        not_fully_idle: 1
+      },
+      // Idle top-level chat in workspace A (newer mtime, not running)
+      {
+        conversation_id: 'solo-idle-recent',
+        title: 'Idle Recent Chat',
+        last_modified_time: '2026-12-27 19:29:50+00:00',
+        workspace_uris: wsA,
+        status: 'CASCADE_RUN_STATUS_IDLE'
+      },
+      // Running top-level chat in workspace A (slightly older mtime, but live running -> priority 1!)
+      {
+        conversation_id: 'solo-running-a',
+        title: 'Sessão Solo Ativa',
+        last_modified_time: '2026-12-27 19:29:00+00:00',
+        workspace_uris: wsA,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        not_fully_idle: 1
+      }
+    ])
+
+    await writeTranscript(brainRoot, 'solo-running-a', [
+      { step_index: 1, type: 'USER_INPUT', content: 'Verificar painel' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_SOLO_PRO',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\orca-cli\\SKILL.md') }
+          },
+          {
+            name: 'edit_file',
+            args: { Path: JSON.stringify('D:\\repos\\repo-a\\src\\app.ts') }
+          }
+        ]
+      }
+    ])
+
+    const workspaceA: FocusedWorkspaceInfo = {
+      workspaceId: 'ws-a',
+      displayName: 'Repo A',
+      branch: 'main',
+      path: projectA,
+      canonicalPath: canonicalizeFsPath(projectA)
+    }
+
+    const solo = await discoverFocusedSoloActivity({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: workspaceA,
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+
+    assert.ok(solo)
+    assert.equal(solo.conversationId, 'solo-running-a')
+    assert.equal(solo.title, 'Sessão Solo Ativa')
+    assert.equal(solo.model, 'MODEL_SOLO_PRO')
+    assert.equal(solo.isWorking, true)
+    assert.deepEqual(solo.activeSkills, ['orca-cli'])
+    assert.equal(solo.currentActivity, 'Editando app.ts')
+  })
+
+  test('v0.12.0 regressions: idle Solo clears stale currentActivity and tail expands adaptively past >64 KiB trailing line', async () => {
+    const tmpRoot = await createTempDir('agy-v012-reg-')
+    const slotDir = path.join(tmpRoot, 'slot-reg')
+    const brainRoot = path.join(slotDir, 'brain')
+    const projectDir = path.join(tmpRoot, 'repo-reg')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(projectDir, { recursive: true })
+
+    // 1. Adaptive tail > 64 KiB trailing TOOL_RESULT line still recovers model, skills, and activity
+    await writeTranscript(brainRoot, 'conv-huge-tail', [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Audit big file' },
+      {
+        type: 'PLANNER_RESPONSE',
+        model: 'MODEL_ADAPTIVE_PRO',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: JSON.stringify('C:\\Users\\user\\.gemini\\skills\\orca-cli\\SKILL.md') }
+          },
+          {
+            name: 'edit_file',
+            args: { Path: JSON.stringify('D:\\repos\\repo-reg\\src\\big.ts') }
+          }
+        ]
+      },
+      {
+        type: 'GENERIC',
+        source: 'TOOL_RESULT',
+        output: 'Z'.repeat(80 * 1024)
+      }
+    ])
+
+    const adaptiveInfo = await extractTurnActivityFromTail(brainRoot, 'conv-huge-tail')
+    assert.equal(adaptiveInfo.model, 'MODEL_ADAPTIVE_PRO')
+    assert.deepEqual(adaptiveInfo.activeSkills, ['orca-cli'])
+    assert.equal(adaptiveInfo.currentActivity, 'Editando big.ts')
+
+    // 2. Idle top-level Solo conversation must return currentActivity: null (never stale gerund)
+    const wsUri = JSON.stringify([toFileUri(projectDir)])
+    const dbPath = path.join(slotDir, 'conversation_summaries.db')
+    const nowMs = Date.UTC(2026, 11, 27, 19, 45, 0)
+    await createConversationSummariesDb(dbPath, [
+      {
+        conversation_id: 'conv-huge-tail',
+        title: 'Solo Concluído',
+        last_modified_time: '2026-12-27 19:44:00+00:00',
+        workspace_uris: wsUri,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        not_fully_idle: 0
+      }
+    ])
+    const soloIdle = await discoverFocusedSoloActivity({
+      roots: [{ source: 'acp', path: brainRoot }],
+      workspace: {
+        workspaceId: 'ws-reg',
+        displayName: 'RegRepo',
+        branch: 'main',
+        path: projectDir,
+        canonicalPath: canonicalizeFsPath(projectDir)
+      },
+      correlation: emptyCorrelation(),
+      nowMs
+    })
+    assert.ok(soloIdle)
+    assert.equal(soloIdle.isWorking, false)
+    assert.equal(soloIdle.currentActivity, null)
+    assert.deepEqual(soloIdle.activeSkills, ['orca-cli'])
   })
 })

@@ -1,7 +1,7 @@
 // Pure, XSS-safe SVG architecture diagram renderers for Solo, Parallel (Fan-out),
 // and Swarm (Collaborative Cycle) views on Overview, Fan-out, and Solo empty state.
 // Zero DOM dependencies and zero network requests so every helper is unit-testable.
-import type { BoardMessage, SwarmMember, SwarmPlan } from './protocol'
+import type { BoardMessage, SoloActivityInfo, SwarmMember, SwarmPlan } from './protocol'
 import { classifyMemberPhase, escapeHtml, formatModelLabel } from './panel-format'
 import { isCoordinatorBee, pickBeePalette, renderBeeAvatarSvg, renderBeeSvgGroup } from './bee-sprites'
 import { summarizeBubbleText } from './stage-sim'
@@ -9,10 +9,12 @@ import { summarizeBubbleText } from './stage-sim'
 export interface SoloDiagramOptions {
   workspaceName?: string
   idPrefix?: string
+  soloActivity?: SoloActivityInfo | null
 }
 
 export interface SoloCompactDiagramOptions {
   workspaceName?: string
+  soloActivity?: SoloActivityInfo | null
 }
 
 export interface ParallelDiagramOptions {
@@ -130,6 +132,89 @@ function compactModelLabel(modelId: string, maxChars = 22): string {
   return truncateLine(formatted, maxChars)
 }
 
+function normalizeSkills(skills: readonly string[] | undefined | null, maxCount: number): string[] {
+  if (!Array.isArray(skills) || skills.length === 0 || maxCount <= 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of skills) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.replace(/\s+/g, ' ').trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(trimmed)
+    if (out.length >= maxCount) break
+  }
+  return out
+}
+
+function formatActivitySnippet(activity: string | null | undefined, maxChars = 72): string {
+  if (typeof activity !== 'string') return ''
+  const trimmed = activity.trim()
+  if (!trimmed) return ''
+  return summarizeBubbleText(trimmed, maxChars)
+}
+
+function renderSkillBadgesHtml(
+  skills: readonly string[] | undefined | null,
+  maxCount: number
+): string {
+  const list = normalizeSkills(skills, maxCount)
+  if (list.length === 0) return ''
+  return `<div class="skill-badges-row">${list
+    .map(
+      (skill) =>
+        `<span class="skill-badge" title="${escapeHtml(skill)}">⚡ ${escapeHtml(skill)}</span>`
+    )
+    .join('')}</div>`
+}
+
+function renderActivityLineHtml(activity: string | null | undefined, maxChars = 72): string {
+  const clean = formatActivitySnippet(activity, maxChars)
+  if (!clean) return ''
+  return `<div class="compact-node-activity" title="${escapeHtml(clean)}">▸ ${escapeHtml(clean)}</div>`
+}
+
+function renderSvgSkillPills(
+  skills: readonly string[],
+  anchorX: number,
+  y: number,
+  maxTotalWidth: number,
+  options?: { centered?: boolean; maxCharsPerPill?: number; fontSize?: number }
+): string {
+  if (skills.length === 0 || maxTotalWidth <= 0) return ''
+  const centered = Boolean(options?.centered)
+  const maxCharsPerPill = options?.maxCharsPerPill ?? 22
+  const fontSize = options?.fontSize ?? 9
+  const charWidth = fontSize * 0.58
+  const pillH = fontSize <= 8.5 ? 15 : 17
+  const gap = 4
+
+  const items: Array<{ label: string; width: number }> = []
+  let totalW = 0
+  for (const rawSkill of skills) {
+    const label = `⚡ ${truncateLine(rawSkill, maxCharsPerPill)}`
+    const pillW = Math.max(40, Math.min(maxTotalWidth, Math.round(label.length * charWidth + 12)))
+    const nextW = totalW + (items.length > 0 ? gap : 0) + pillW
+    if (items.length > 0 && nextW > maxTotalWidth) break
+    items.push({ label, width: pillW })
+    totalW = nextW
+  }
+
+  let curX = centered ? Math.round(anchorX - totalW / 2) : anchorX
+  const textBaselineY = (y + pillH * 0.72).toFixed(1)
+  const parts: string[] = []
+  for (const item of items) {
+    parts.push(
+      `<rect x="${curX}" y="${y}" width="${item.width}" height="${pillH}" rx="${Math.round(pillH / 2)}" fill="rgba(99,102,241,0.16)" stroke="rgba(129,140,248,0.48)" stroke-width="0.9"/>`,
+      `<text x="${curX + Math.round(item.width / 2)}" y="${textBaselineY}" text-anchor="middle" fill="#c7d2fe" font-size="${fontSize}" font-weight="600">${escapeHtml(item.label)}</text>`
+    )
+    curX += item.width + gap
+  }
+  return parts.join('')
+}
+
 function phasePriority(phase: 'working' | 'waiting' | 'done' | 'unknown'): number {
   if (phase === 'working') return 0
   if (phase === 'waiting') return 1
@@ -199,11 +284,54 @@ export function renderSoloDiagramSvg(options?: SoloDiagramOptions): string {
   const p = sanitizeIdPrefix(options?.idPrefix, 'solo')
   const wsName = options?.workspaceName?.trim() || ''
   const wsLine = wsName ? truncateLine(wsName, 36) : ''
-  const height = wsLine ? 174 : 158
+  const solo = options?.soloActivity ?? null
+  const isWorking = Boolean(solo?.isWorking)
+  const modelLabel = solo ? compactModelLabel(solo.model || '', 20) : ''
+  const skills = solo ? normalizeSkills(solo.activeSkills, 3) : []
+  const activityLine =
+    solo && isWorking ? formatActivitySnippet(solo.currentActivity, 72) : ''
 
-  const wsCaptionHtml = wsLine
-    ? `<text x="320" y="158" text-anchor="middle" fill="#64748b" font-size="10.5">${escapeHtml(wsLine)}</text>`
+  const boxH = modelLabel ? 90 : 80
+  const boxTop = 38
+  const boxBottom = boxTop + boxH
+  const agentFill = isWorking ? 'rgba(56,189,248,0.10)' : 'rgba(148,163,184,0.10)'
+  const agentStroke = isWorking ? 'rgba(56,189,248,0.65)' : 'rgba(148,163,184,0.45)'
+  const agentSubText = solo ? (isWorking ? 'Trabalhando agora' : 'Chat direto') : 'Single-agent chat'
+  const agentSubColor = isWorking ? '#38bdf8' : '#94a3b8'
+  const workingDotHtml = isWorking
+    ? `<circle cx="570" cy="${boxTop + 14}" r="4.2" fill="#38bdf8" class="anim-pulse"/>`
     : ''
+  const modelTextHtml = modelLabel
+    ? `<text x="456" y="${boxTop + 72}" fill="#94a3b8" font-size="9.5">${escapeHtml(modelLabel)}</text>`
+    : ''
+
+  let nextY = boxBottom + 14
+  let skillsSvgHtml = ''
+  if (skills.length > 0) {
+    skillsSvgHtml = renderSvgSkillPills(skills, 320, nextY, 560, {
+      centered: true,
+      maxCharsPerPill: 28,
+      fontSize: 9.5
+    })
+    nextY += 25
+  }
+
+  let activitySvgHtml = ''
+  if (activityLine) {
+    activitySvgHtml = `<text x="320" y="${nextY + 11}" text-anchor="middle" fill="#7dd3fc" font-size="11" font-weight="500">▸ ${escapeHtml(activityLine)}</text>`
+    nextY += 22
+  }
+
+  let wsCaptionHtml = ''
+  if (wsLine) {
+    const captionY = skills.length > 0 || activityLine || modelLabel ? nextY + 12 : 158
+    wsCaptionHtml = `<text x="320" y="${captionY}" text-anchor="middle" fill="#64748b" font-size="10.5">${escapeHtml(wsLine)}</text>`
+    nextY = Math.max(nextY + 22, captionY + 16)
+  }
+
+  const height = Math.max(wsLine ? 174 : 158, nextY + 8)
+  const lineY1 = boxTop + 31
+  const lineY2 = boxTop + 51
 
   return [
     `<svg class="flow-stage-svg" viewBox="0 0 640 ${height}" role="img" aria-label="Modo Solo: chat direto entre Você e Agente único">`,
@@ -212,17 +340,23 @@ export function renderSoloDiagramSvg(options?: SoloDiagramOptions): string {
     '<path d="M 1 2 L 9 5 L 1 8 z" fill="#94a3b8"/>',
     '</marker>',
     '</defs>',
-    '<rect x="56" y="38" width="174" height="80" rx="12" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.35)" stroke-width="1.5"/>',
-    '<text x="143" y="72" text-anchor="middle" fill="currentColor" font-size="14" font-weight="700">Você</text>',
-    '<text x="143" y="94" text-anchor="middle" fill="#94a3b8" font-size="11">Chat direto</text>',
-    `<line x1="238" y1="69" x2="394" y2="69" stroke="#94a3b8" stroke-width="2" marker-end="url(#${p}-arr-gray)"/>`,
-    `<line x1="394" y1="89" x2="238" y2="89" stroke="#94a3b8" stroke-width="2" marker-end="url(#${p}-arr-gray)"/>`,
-    '<text x="316" y="60" text-anchor="middle" fill="#94a3b8" font-size="10.5">prompt</text>',
-    '<text x="316" y="106" text-anchor="middle" fill="#94a3b8" font-size="10.5">resposta</text>',
-    '<rect x="402" y="38" width="182" height="80" rx="12" fill="rgba(148,163,184,0.10)" stroke="rgba(148,163,184,0.45)" stroke-width="1.5"/>',
-    renderBeeSvgGroup('solo-agent', 'worker', 432, 78, 26),
-    '<text x="456" y="72" fill="currentColor" font-size="13.5" font-weight="700">Agente único</text>',
-    '<text x="456" y="93" fill="#94a3b8" font-size="11">Single-agent chat</text>',
+    `<rect x="56" y="${boxTop}" width="174" height="${boxH}" rx="12" fill="rgba(148,163,184,0.08)" stroke="rgba(148,163,184,0.35)" stroke-width="1.5"/>`,
+    `<text x="143" y="${boxTop + 34}" text-anchor="middle" fill="currentColor" font-size="14" font-weight="700">Você</text>`,
+    `<text x="143" y="${boxTop + 56}" text-anchor="middle" fill="#94a3b8" font-size="11">Chat direto</text>`,
+    `<line x1="238" y1="${lineY1}" x2="394" y2="${lineY1}" stroke="#94a3b8" stroke-width="2" marker-end="url(#${p}-arr-gray)"/>`,
+    `<line x1="394" y1="${lineY2}" x2="238" y2="${lineY2}" stroke="#94a3b8" stroke-width="2" marker-end="url(#${p}-arr-gray)"/>`,
+    `<text x="316" y="${lineY1 - 9}" text-anchor="middle" fill="#94a3b8" font-size="10.5">prompt</text>`,
+    `<text x="316" y="${lineY2 + 17}" text-anchor="middle" fill="#94a3b8" font-size="10.5">resposta</text>`,
+    `<rect x="402" y="${boxTop}" width="182" height="${boxH}" rx="12" fill="${agentFill}" stroke="${agentStroke}" stroke-width="1.5"/>`,
+    workingDotHtml,
+    renderBeeSvgGroup('solo-agent', 'worker', 432, boxTop + Math.round(boxH / 2), 26, {
+      activeDot: isWorking
+    }),
+    `<text x="456" y="${boxTop + 34}" fill="currentColor" font-size="13.5" font-weight="700">Agente único</text>`,
+    `<text x="456" y="${boxTop + 55}" fill="${agentSubColor}" font-size="11" font-weight="${isWorking ? '600' : '400'}">${escapeHtml(agentSubText)}</text>`,
+    modelTextHtml,
+    skillsSvgHtml,
+    activitySvgHtml,
     wsCaptionHtml,
     '</svg>'
   ].join('')
@@ -327,22 +461,32 @@ export function renderParallelDiagramSvg(
     orchSubLine = orchCountParts.join(' · ') || '0 agentes'
   }
 
+  const orchSkills = isLive ? normalizeSkills(orchestrator?.activeSkills, 2) : []
+  const orchActivity = isLive ? formatActivitySnippet(orchestrator?.currentActivity, 54) : ''
+  const orchExtraH = (orchSkills.length > 0 ? 22 : 0) + (orchActivity ? 18 : 0)
+
+  const anyCardHasSkills = visible.some(
+    ({ member, phase }) =>
+      (phase === 'working' || phase === 'waiting') &&
+      normalizeSkills(member.activeSkills, 2).length > 0
+  )
+
   const rowCount = visible.length > 0 ? Math.ceil(visible.length / 3) : 0
   const multiRow = rowCount > 1
   const cardW = multiRow ? 176 : 184
-  const cardH = 92
-  const firstRowY = 186
-  const rowStride = multiRow ? 152 : 148
+  const cardH = anyCardHasSkills ? 112 : 92
+  const firstRowY = 186 + orchExtraH
+  const rowStride = (multiRow ? 152 : 148) + (anyCardHasSkills ? 20 : 0)
   const baseHeight = isSynthesizingCollapsed
-    ? 206
+    ? 206 + orchExtraH
     : rowCount === 0
-      ? 182
+      ? 182 + orchExtraH
       : firstRowY + (rowCount - 1) * rowStride + cardH + (hiddenCount > 0 ? 44 : 26)
 
   const orchX = 136
   const orchY = 14
   const orchW = 368
-  const orchH = 62
+  const orchH = 62 + orchExtraH
   const orchBottomY = orchY + orchH
   const isOrchPulsing =
     isLive && (workingCount > 0 || (activeCount === 0 && doneInWaveCount > 0 && orchestratorState === 'running'))
@@ -375,6 +519,21 @@ export function renderParallelDiagramSvg(
 
   const orchModelRightX = orchPulseRingHtml ? orchX + orchW - 28 : orchX + orchW - 12
 
+  let orchExtraY = orchY + 54
+  const orchSkillsSvgHtml =
+    orchSkills.length > 0
+      ? renderSvgSkillPills(orchSkills, orchX + 54, orchExtraY, orchW - 66, {
+          maxCharsPerPill: 22,
+          fontSize: 9
+        })
+      : ''
+  if (orchSkills.length > 0) {
+    orchExtraY += 22
+  }
+  const orchActivitySvgHtml = orchActivity
+    ? `<text x="${orchX + 54}" y="${orchExtraY + 11}" fill="#7dd3fc" font-size="10" font-weight="500">▸ ${escapeHtml(truncateLine(orchActivity, 52))}</text>`
+    : ''
+
   const orchestratorHtml = [
     `<g${orchAttrs}>`,
     `<title>Orchestrator (${escapeHtml(orchName)})</title>`,
@@ -388,6 +547,8 @@ export function renderParallelDiagramSvg(
       : '',
     orchPulseRingHtml,
     `<text x="${orchX + 54}" y="${orchY + 45}" fill="#cbd5e1" font-size="10.5">${escapeHtml(truncateLine(orchSubLine, 54))}</text>`,
+    orchSkillsSvgHtml,
+    orchActivitySvgHtml,
     '</g>'
   ].join('')
 
@@ -401,13 +562,13 @@ export function renderParallelDiagramSvg(
     const pillW = Math.max(82, pillLabel.length * 6.5 + 16)
     const summaryText = `✓ ${doneInWaveCount} ${entregaWord} · Orquestrador montando resposta`
     arrowsParts.push(
-      `<path d="M 320 132 L 320 ${orchBottomY + 6}" fill="none" stroke="#4ade80" stroke-width="2.4"${orchestratorState === 'running' ? ' class="anim-flow"' : ''} marker-end="url(#${p}-arr-green)"/>`,
-      `<rect x="${Math.round(320 - pillW / 2)}" y="96" width="${Math.round(pillW)}" height="20" rx="10" fill="var(--orca-card, #052e16)" stroke="rgba(74,222,128,0.55)"/>`,
-      `<text x="320" y="109.5" text-anchor="middle" fill="#4ade80" font-size="10" font-weight="700">${escapeHtml(pillLabel)}</text>`
+      `<path d="M 320 ${132 + orchExtraH} L 320 ${orchBottomY + 6}" fill="none" stroke="#4ade80" stroke-width="2.4"${orchestratorState === 'running' ? ' class="anim-flow"' : ''} marker-end="url(#${p}-arr-green)"/>`,
+      `<rect x="${Math.round(320 - pillW / 2)}" y="${96 + orchExtraH}" width="${Math.round(pillW)}" height="20" rx="10" fill="var(--orca-card, #052e16)" stroke="rgba(74,222,128,0.55)"/>`,
+      `<text x="320" y="${109.5 + orchExtraH}" text-anchor="middle" fill="#4ade80" font-size="10" font-weight="700">${escapeHtml(pillLabel)}</text>`
     )
     cardsParts.push(
-      '<rect x="64" y="134" width="512" height="52" rx="11" fill="rgba(74,222,128,0.09)" stroke="rgba(74,222,128,0.5)" stroke-width="1.5"/>',
-      `<text x="320" y="164" text-anchor="middle" fill="#bbf7d0" font-size="12" font-weight="600">${escapeHtml(summaryText)}</text>`
+      `<rect x="64" y="${134 + orchExtraH}" width="512" height="52" rx="11" fill="rgba(74,222,128,0.09)" stroke="rgba(74,222,128,0.5)" stroke-width="1.5"/>`,
+      `<text x="320" y="${164 + orchExtraH}" text-anchor="middle" fill="#bbf7d0" font-size="12" font-weight="600">${escapeHtml(summaryText)}</text>`
     )
   } else if (visible.length === 0) {
     const emptyText =
@@ -415,8 +576,8 @@ export function renderParallelDiagramSvg(
         ? 'Nenhum subagente ativo nesta rodada'
         : 'Nenhum subagente paralelo registrado ainda'
     cardsParts.push(
-      '<rect x="140" y="108" width="360" height="52" rx="10" fill="rgba(148,163,184,0.06)" stroke="rgba(148,163,184,0.24)" stroke-dasharray="4 4"/>',
-      `<text x="320" y="138" text-anchor="middle" fill="#94a3b8" font-size="11.5">${escapeHtml(emptyText)}</text>`
+      `<rect x="140" y="${108 + orchExtraH}" width="360" height="52" rx="10" fill="rgba(148,163,184,0.06)" stroke="rgba(148,163,184,0.24)" stroke-dasharray="4 4"/>`,
+      `<text x="320" y="${138 + orchExtraH}" text-anchor="middle" fill="#94a3b8" font-size="11.5">${escapeHtml(emptyText)}</text>`
     )
   } else {
     for (let row = 0; row < rowCount; row += 1) {
@@ -490,16 +651,17 @@ export function renderParallelDiagramSvg(
           let orchAnchorX: number
           if (multiRow) {
             orchAnchorX = cardCx < 260 ? 224 : cardCx > 380 ? 416 : 320
+            const midBendY = 112 + orchExtraH
             if (isDone) {
               pathD =
                 Math.abs(cardCx - orchAnchorX) < 4
                   ? `M ${cardCx} ${rowY - 2} L ${orchAnchorX} ${orchBottomY + 6}`
-                  : `M ${cardCx} ${rowY - 2} C ${cardCx} 112, ${orchAnchorX} 112, ${orchAnchorX} ${orchBottomY + 6}`
+                  : `M ${cardCx} ${rowY - 2} C ${cardCx} ${midBendY}, ${orchAnchorX} ${midBendY}, ${orchAnchorX} ${orchBottomY + 6}`
             } else {
               pathD =
                 Math.abs(cardCx - orchAnchorX) < 4
                   ? `M ${orchAnchorX} ${orchBottomY} L ${cardCx} ${rowY - 8}`
-                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} 112, ${cardCx} 112, ${cardCx} ${rowY - 8}`
+                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} ${midBendY}, ${cardCx} ${midBendY}, ${cardCx} ${rowY - 8}`
             }
             pillCx =
               Math.abs(cardCx - orchAnchorX) < 4
@@ -507,7 +669,7 @@ export function renderParallelDiagramSvg(
                 : cardCx < 320
                   ? Math.min(cardCx + 16, 150)
                   : Math.max(cardCx - 16, 490)
-            pillCy = 132
+            pillCy = 132 + orchExtraH
           } else {
             const anchorOffsets =
               countInRow === 1 ? [0] : countInRow === 2 ? [-40, 40] : [-45, 0, 45]
@@ -516,15 +678,15 @@ export function renderParallelDiagramSvg(
               pathD =
                 Math.abs(cardCx - orchAnchorX) < 4
                   ? `M ${cardCx} ${rowY - 2} L ${orchAnchorX} ${orchBottomY + 6}`
-                  : `M ${cardCx} ${rowY - 2} C ${cardCx} 122, ${orchAnchorX} 126, ${orchAnchorX} ${orchBottomY + 6}`
+                  : `M ${cardCx} ${rowY - 2} C ${cardCx} ${122 + orchExtraH}, ${orchAnchorX} ${126 + orchExtraH}, ${orchAnchorX} ${orchBottomY + 6}`
             } else {
               pathD =
                 Math.abs(cardCx - orchAnchorX) < 4
                   ? `M ${orchAnchorX} ${orchBottomY} L ${cardCx} ${rowY - 8}`
-                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} 125, ${cardCx} 118, ${cardCx} ${rowY - 8}`
+                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} ${125 + orchExtraH}, ${cardCx} ${118 + orchExtraH}, ${cardCx} ${rowY - 8}`
             }
             pillCx = Math.round((orchAnchorX + cardCx * 2) / 3)
-            pillCy = 123
+            pillCy = 123 + orchExtraH
           }
         } else {
           // Dedicated vertical routing gutters strictly between columns ([200..232] and [408..440]),
@@ -611,9 +773,25 @@ export function renderParallelDiagramSvg(
             ? ['Tarefa concluída', 'entregue ao Orquestrador']
             : ['Executando tarefa', 'isolado dos pares']
 
+        const isActiveCard = isWorking || isWaiting
+        const memberSkills = isActiveCard ? normalizeSkills(member.activeSkills, 2) : []
+        const memberActivity =
+          isLive && isActiveCard
+            ? formatActivitySnippet(member.currentActivity, multiRow ? 23 : 25)
+            : ''
+        const secondLineText = memberActivity ? `▸ ${memberActivity}` : briefLine2
+        const secondLineColor = memberActivity ? '#7dd3fc' : '#94a3b8'
+        const cardSkillsSvgHtml =
+          memberSkills.length > 0
+            ? renderSvgSkillPills(memberSkills, cardX + 12, rowY + 87, cardW - 24, {
+                maxCharsPerPill: 15,
+                fontSize: 8.5
+              })
+            : ''
+
         cardsParts.push(
           `<g class="flow-node-hit" data-jump-member="${escapeHtml(member.name)}" role="button" tabindex="0">`,
-          `<title>${escapeHtml(member.name)}${rawBrief ? ` — ${escapeHtml(rawBrief)}` : ''}</title>`,
+          `<title>${escapeHtml(member.name)}${rawBrief ? ` — ${escapeHtml(rawBrief)}` : ''}${memberActivity ? ` · ${escapeHtml(memberActivity)}` : ''}</title>`,
           `<rect x="${cardX}" y="${rowY}" width="${cardW}" height="${cardH}" rx="11" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.6"/>`,
           statusIndicatorHtml,
           renderBeeSvgGroup(member.name, member.role || 'worker', cardX + 25, rowY + 28, 24, {
@@ -622,9 +800,10 @@ export function renderParallelDiagramSvg(
           `<text x="${cardX + 44}" y="${rowY + 24}" fill="currentColor" font-size="12" font-weight="700">${escapeHtml(displayName)}</text>`,
           `<text x="${cardX + 44}" y="${rowY + 38}" fill="${subColor}" font-size="10" font-weight="${isWorking ? '600' : '500'}">${escapeHtml(subText)}</text>`,
           `<text x="${cardX + 12}" y="${rowY + 62}" fill="#cbd5e1" font-size="10.5">${escapeHtml(briefLine1)}</text>`,
-          briefLine2
-            ? `<text x="${cardX + 12}" y="${rowY + 77}" fill="#94a3b8" font-size="10">${escapeHtml(briefLine2)}</text>`
+          secondLineText
+            ? `<text x="${cardX + 12}" y="${rowY + 77}" fill="${secondLineColor}" font-size="10">${escapeHtml(secondLineText)}</text>`
             : '',
+          cardSkillsSvgHtml,
           '</g>'
         )
       }
@@ -853,14 +1032,19 @@ export function renderSwarmCycleDiagramSvg(
     killed: false
   }
 
+  const coordHasLiveExtras =
+    isLive &&
+    (normalizeSkills(coordMemberResolved.activeSkills, 2).length > 0 ||
+      Boolean(formatActivitySnippet(coordMemberResolved.currentActivity, 24)))
+
   const coordBox: SwarmNodeBox = {
     id: coordMemberResolved.name,
     member: coordMemberResolved,
     isCoordinator: true,
     cx: 320,
-    cy: 44,
-    w: 176,
-    h: 60,
+    cy: coordHasLiveExtras ? 48 : 44,
+    w: coordHasLiveExtras ? 204 : 176,
+    h: coordHasLiveExtras ? 72 : 60,
     phase: classifyMemberPhase(coordMemberResolved)
   }
 
@@ -1359,15 +1543,32 @@ export function renderSwarmCycleDiagramSvg(
       const clickableAttr = coordinatorMember
         ? ` class="flow-node-hit" data-jump-member="${escapeHtml(node.id)}" role="button" tabindex="0"`
         : ''
+      const coordSkills = isLive && !isDone ? normalizeSkills(node.member.activeSkills, 2) : []
+      const coordActivity =
+        isLive && !isDone ? formatActivitySnippet(node.member.currentActivity, 26) : ''
+      const coordSkillLine =
+        coordSkills.length > 0 ? `⚡ ${truncateLine(coordSkills.join(' · '), 20)}` : ''
+      const coordSubLine = coordSkillLine || shortModel || 'Coordinator'
+      const coordSubColor = coordSkillLine ? '#c7d2fe' : '#cbd5e1'
+      const coordBottomLine = coordActivity
+        ? `▸ ${truncateLine(coordActivity, 25)}`
+        : coordSkillLine
+          ? shortModel || 'Coordinator'
+          : ''
+      const coordBottomColor = coordActivity ? '#7dd3fc' : '#94a3b8'
+
       cardSvgParts.push(
         `<g${clickableAttr}>`,
-        `<title>${escapeHtml(handleText)}</title>`,
+        `<title>${escapeHtml(handleText)}${coordActivity ? ` — ${escapeHtml(coordActivity)}` : ''}</title>`,
         `<rect x="${x}" y="${y}" width="${node.w}" height="${node.h}" rx="12" fill="${fillBg}" stroke="${strokeCol}" stroke-width="1.8"/>`,
-        renderBeeSvgGroup(node.id, 'coordinator', x + 28, y + 31, 26, {
+        renderBeeSvgGroup(node.id, 'coordinator', x + 28, y + (coordHasLiveExtras ? 28 : 31), 26, {
           activeDot: isLive && isWorking
         }),
-        `<text x="${x + 50}" y="${y + 26}" fill="currentColor" font-size="13" font-weight="700">${escapeHtml(handleText)}</text>`,
-        `<text x="${x + 50}" y="${y + 42}" fill="#cbd5e1" font-size="10">${escapeHtml(shortModel || 'Coordinator')}</text>`,
+        `<text x="${x + 50}" y="${y + (coordHasLiveExtras ? 23 : 26)}" fill="currentColor" font-size="13" font-weight="700">${escapeHtml(handleText)}</text>`,
+        `<text x="${x + 50}" y="${y + (coordHasLiveExtras ? 38 : 42)}" fill="${coordSubColor}" font-size="10" font-weight="${coordSkillLine ? '600' : '400'}">${escapeHtml(coordSubLine)}</text>`,
+        coordBottomLine
+          ? `<text x="${x + 12}" y="${y + node.h - 11}" fill="${coordBottomColor}" font-size="9.5" font-weight="${coordActivity ? '500' : '400'}">${escapeHtml(coordBottomLine)}</text>`
+          : '',
         '</g>'
       )
     } else {
@@ -1375,6 +1576,13 @@ export function renderSwarmCycleDiagramSvg(
       const topRightHtml = isDone
         ? `<text x="${x + node.w - 11}" y="${y + 16}" text-anchor="end" fill="#4ade80" font-size="10" font-weight="700">✓</text>`
         : `<circle cx="${x + node.w - 14}" cy="${y + 14}" r="4.2" fill="${dotColor}"${isLive && isWorking ? ' class="anim-pulse"' : ''}/>`
+
+      const isActiveWorker = isWorking || isWaiting
+      const workerSkills = isLive && isActiveWorker ? normalizeSkills(node.member.activeSkills, 2) : []
+      const workerActivity =
+        isLive && isActiveWorker
+          ? formatActivitySnippet(node.member.currentActivity, n <= 3 ? 21 : 19)
+          : ''
 
       const statusText = isDone
         ? shortModel || 'Done'
@@ -1388,25 +1596,34 @@ export function renderSwarmCycleDiagramSvg(
               : 'Waiting'
             : shortModel || 'Idle'
 
+      const subLineText =
+        workerSkills.length > 0
+          ? `⚡ ${truncateLine(workerSkills.join(', '), n <= 3 ? 17 : 15)}`
+          : statusText
+      const subLineColor = workerSkills.length > 0 ? '#c7d2fe' : accentColor
+
       const lastMsg = latestMsgByAgent.get(node.id.toLowerCase())
       const rawLine =
         (lastMsg ? summarizeBubbleText(lastMsg.text, 34) : '') ||
         node.member.taskBrief?.trim() ||
         getSafePlanTask(plan, node.id) ||
         (isDone ? 'Concluído' : 'No mural do enxame')
-      const summaryLine = truncateLine(rawLine, n <= 3 ? 23 : 21)
+      const summaryLine = workerActivity
+        ? `▸ ${truncateLine(workerActivity, n <= 3 ? 21 : 19)}`
+        : truncateLine(rawLine, n <= 3 ? 23 : 21)
+      const summaryColor = workerActivity ? '#7dd3fc' : '#cbd5e1'
 
       cardSvgParts.push(
         `<g class="flow-node-hit" data-jump-member="${escapeHtml(node.id)}" role="button" tabindex="0">`,
-        `<title>${escapeHtml(handleText)} — ${escapeHtml(rawLine)}</title>`,
+        `<title>${escapeHtml(handleText)} — ${escapeHtml(workerActivity || rawLine)}</title>`,
         `<rect x="${x}" y="${y}" width="${node.w}" height="${node.h}" rx="12" fill="${fillBg}" stroke="${strokeCol}" stroke-width="1.6"/>`,
         topRightHtml,
         renderBeeSvgGroup(node.id, node.member.role || 'worker', x + 24, y + 27, 23, {
           retired: isDone
         }),
         `<text x="${x + 43}" y="${y + 24}" fill="currentColor" font-size="11.5" font-weight="700">${escapeHtml(handleText)}</text>`,
-        `<text x="${x + 43}" y="${y + 38}" fill="${accentColor}" font-size="9.5" font-weight="600">${escapeHtml(statusText)}</text>`,
-        `<text x="${x + 12}" y="${y + node.h - 13}" fill="#cbd5e1" font-size="10">${escapeHtml(summaryLine)}</text>`,
+        `<text x="${x + 43}" y="${y + 38}" fill="${subLineColor}" font-size="9.5" font-weight="600">${escapeHtml(subLineText)}</text>`,
+        `<text x="${x + 12}" y="${y + node.h - 13}" fill="${summaryColor}" font-size="10">${escapeHtml(summaryLine)}</text>`,
         '</g>'
       )
     }
@@ -1507,6 +1724,13 @@ function renderVerticalDualArrowSvg(leftColor: string, rightColor: string): stri
  */
 export function renderSoloDiagramCompactHtml(options?: SoloCompactDiagramOptions): string {
   const wsName = options?.workspaceName?.trim() || ''
+  const solo = options?.soloActivity ?? null
+  const isWorking = Boolean(solo?.isWorking)
+  const modelLabel = solo ? formatModelLabel(solo.model || '') : ''
+  const skillsHtml = solo ? renderSkillBadgesHtml(solo.activeSkills, 3) : ''
+  const activityHtml =
+    solo && isWorking ? renderActivityLineHtml(solo.currentActivity, 72) : ''
+  const agentSub = solo ? (isWorking ? 'Trabalhando agora' : 'Chat direto') : 'Single-agent chat'
   const wsCaption = wsName
     ? `<div class="compact-flow-caption" title="${escapeHtml(wsName)}">${escapeHtml(truncateLine(wsName, 44))}</div>`
     : ''
@@ -1525,14 +1749,22 @@ export function renderSoloDiagramCompactHtml(options?: SoloCompactDiagramOptions
     '<span class="compact-connector-pills"><span class="compact-dir-badge is-neutral">↓ prompt</span><span class="compact-dir-badge is-neutral">↑ resposta</span></span>',
     '</div>',
     '</div>',
-    '<div class="compact-flow-node is-solo-agent">',
+    `<div class="compact-flow-node is-solo-agent${isWorking ? ' is-working' : ''}">`,
     '<div class="compact-node-top">',
-    `<span class="compact-node-avatar">${renderBeeAvatarSvg('solo-agent', 'worker', { size: 22 })}</span>`,
+    `<span class="compact-node-avatar">${renderBeeAvatarSvg('solo-agent', 'worker', {
+      size: 22,
+      activeDot: isWorking
+    })}</span>`,
     '<div class="compact-node-heading">',
     '<span class="compact-node-title">Agente único</span>',
-    '<span class="compact-node-sub">Single-agent chat</span>',
+    `<span class="compact-node-sub">${escapeHtml(agentSub)}</span>`,
     '</div>',
     '</div>',
+    modelLabel
+      ? `<div class="compact-node-meta"><span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span></div>`
+      : '',
+    skillsHtml,
+    activityHtml,
     '</div>',
     wsCaption,
     '</div>'
@@ -1642,6 +1874,9 @@ export function renderParallelDiagramCompactHtml(
   const isOrchPulsing =
     isLive && (workingCount > 0 || (activeCount === 0 && doneInWaveCount > 0 && orchestratorState === 'running'))
 
+  const orchSkillsHtml = isLive ? renderSkillBadgesHtml(orchestrator?.activeSkills, 2) : ''
+  const orchActivityHtml = isLive ? renderActivityLineHtml(orchestrator?.currentActivity, 72) : ''
+
   const orchInner = [
     '<div class="compact-node-top">',
     `<span class="compact-node-avatar">${renderBeeAvatarSvg(orchName, 'coordinator', {
@@ -1653,6 +1888,8 @@ export function renderParallelDiagramCompactHtml(
     `<span class="compact-node-sub">${escapeHtml(orchCountsText)}</span>`,
     '</div>',
     '</div>',
+    orchSkillsHtml,
+    orchActivityHtml,
     orchModel
       ? `<div class="compact-node-meta"><span class="model-badge" title="${escapeHtml(orchModel)}">${escapeHtml(orchModel)}</span></div>`
       : ''
@@ -1714,6 +1951,10 @@ export function renderParallelDiagramCompactHtml(
         const handleLabel = hasSpecificRole ? `${roleTrim} · @${member.name}` : `@${member.name}`
 
         const titleText = rawBrief ? `${member.name} — ${rawBrief}` : member.name
+        const isActiveCard = isWorking || isWaiting
+        const skillsHtml = isActiveCard ? renderSkillBadgesHtml(member.activeSkills, 2) : ''
+        const activityHtml =
+          isLive && isActiveCard ? renderActivityLineHtml(member.currentActivity, 72) : ''
 
         return [
           `<button type="button" class="compact-flow-node is-parallel is-${phase}" data-jump-member="${escapeHtml(member.name)}" title="${escapeHtml(titleText)}">`,
@@ -1727,6 +1968,8 @@ export function renderParallelDiagramCompactHtml(
           `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
           '</div>',
           `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
+          activityHtml,
+          skillsHtml,
           '<div class="compact-node-meta">',
           `<span class="compact-node-handle" title="${escapeHtml(handleLabel)}">${escapeHtml(handleLabel)}</span>`,
           modelLabel
@@ -1994,6 +2237,11 @@ export function renderSwarmCycleDiagramCompactHtml(
         ? '⇄ mural em ciclo'
         : 'aguardando posts'
 
+  const coordSkillsHtml =
+    isLive && coordPhase !== 'done' ? renderSkillBadgesHtml(coordResolved.activeSkills, 2) : ''
+  const coordActivityHtml =
+    isLive && coordPhase !== 'done' ? renderActivityLineHtml(coordResolved.currentActivity, 72) : ''
+
   const coordInner = [
     '<div class="compact-node-top">',
     `<span class="compact-node-avatar">${renderBeeAvatarSvg(coordId, 'coordinator', {
@@ -2004,7 +2252,9 @@ export function renderSwarmCycleDiagramCompactHtml(
     `<span class="compact-node-title">@${escapeHtml(coordId)}</span>`,
     `<span class="compact-node-sub">${escapeHtml(coordModel || 'Coordinator')}</span>`,
     '</div>',
-    '</div>'
+    '</div>',
+    coordActivityHtml,
+    coordSkillsHtml
   ].join('')
 
   const coordCardHtml = coordinatorMember
@@ -2061,6 +2311,11 @@ export function renderSwarmCycleDiagramCompactHtml(
               (lastMsg ? summarizeBubbleText(lastMsg.text, 120) : '')
             const briefText = rawBrief || (isDone ? 'Concluído' : 'No mural do enxame')
             const seqLabel = lastMsg ? `#${lastMsg.seq}` : ''
+            const isActiveWorker = phase === 'working' || phase === 'waiting'
+            const skillsHtml =
+              isLive && isActiveWorker ? renderSkillBadgesHtml(member.activeSkills, 2) : ''
+            const activityHtml =
+              isLive && isActiveWorker ? renderActivityLineHtml(member.currentActivity, 72) : ''
 
             return [
               '<div class="compact-rail-item">',
@@ -2076,6 +2331,8 @@ export function renderSwarmCycleDiagramCompactHtml(
               `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
               '</div>',
               `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
+              activityHtml,
+              skillsHtml,
               modelLabel || seqLabel
                 ? [
                     '<div class="compact-node-meta">',

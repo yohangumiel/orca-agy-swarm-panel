@@ -1,4 +1,4 @@
-# AgY Swarm Panel (`v0.11.0`)
+# AgY Swarm Panel (`v0.12.0`)
 
 Live Google Antigravity (**AgY**) monitor for **`Swarm`** discussions (`/swarm`), independent **`Parallel`** subagents (`invoke_subagent`), and **`Solo`** chat state inside [Orca](https://www.onorca.dev)'s right sidebar — unified in a single clean, minimalist panel modeled on the native Antigravity Swarm Board.
 
@@ -6,6 +6,10 @@ Live Google Antigravity (**AgY**) monitor for **`Swarm`** discussions (`/swarm`)
 
 ## Features
 
+- **Active Skill Badges (`⚡ <skill>`) & Live Current Step (`▸ ...`) Across Solo, Parallel, Swarm & Agentes (`v0.12.0`)**: Makes it immediately obvious *which skill is active* and *what step each agent is executing right now*:
+  - **Live Solo Activity**: Detects when the main single-agent chat is working, updating the header status (`Trabalhando`), Solo card heading (`Trabalhando agora`), active bee indicator, formatted model, up to 3 `⚡ <skill>` pills, and a live `▸ <etapa atual>` line in both compact HTML and panoramic SVG/modal views.
+  - **Skills & Current Step in `Parallel`, `Swarm`, and `Agentes`**: Displays `⚡ <skill>` badges and `▸ <currentActivity>` lines on active Orchestrator, `@coordinator`, parallel subagents, and Swarm workers in both compact HTML and panoramic SVG diagrams, plus inside active cards in the `Agentes` tab (all strictly XSS-escaped).
+  - **Readable 2-Line Recent History in Narrow Sidebars (`< 340px`)**: Stacks `Histórico recente` rows cleanly onto 2 lines in narrow sidebars (e.g. `240px`) so titles wrap legibly up to 2 lines instead of being squeezed next to the mode badge and metadata.
 - **Simplified Navigation & Full Portuguese UI (`v0.11.0`)**: Cuts top-level tab clutter so the sidebar stays clean, intuitive, and fits without scrolling even at `220px`:
   - **3 Tabs in `Swarm`, 2 in `Parallel`**: Top navigation now shows only **`Agora` · `Mural N` · `Agentes N`** in `Swarm` mode and **`Agora` · `Agentes N`** in `Parallel` mode (hiding `Mural` since parallel subagents do not exchange peer messages), with keyboard shortcuts `1`–`3` (Swarm) / `1`–`2` (Parallel), `ArrowLeft`/`ArrowRight`, and `/`.
   - **Unified Visual Mode Selector Inside `Agora`**: Consolidates the visual views into a single segmented control at the top of `Agora` — **`[ Fluxo | Sala | Colmeia ]`** in `Swarm` and **`[ Fluxo | Sala ]`** in `Parallel` — removing redundant `Hive` / `Room ▶` buttons from diagram headers while keeping `⤢` panoramic zoom in `Fluxo` and automatically pausing replay timers / `requestAnimationFrame` loops whenever leaving `Sala` or `Colmeia`.

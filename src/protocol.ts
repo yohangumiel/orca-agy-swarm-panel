@@ -39,6 +39,8 @@ export interface SwarmMember {
   memberOrigin?: OrchestrationRunKind
   updatedAtMs?: number
   inCurrentTurn?: boolean
+  activeSkills?: string[]
+  currentActivity?: string
 }
 
 export interface BoardMessage {
@@ -103,6 +105,16 @@ export interface SwarmDetail {
   orchestratorState?: 'running' | 'waiting' | 'idle'
 }
 
+export interface SoloActivityInfo {
+  conversationId: string
+  title: string
+  model: string
+  isWorking: boolean
+  activeSkills: string[]
+  currentActivity: string | null
+  updatedAtMs: number
+}
+
 export interface SwarmPanelSnapshot {
   generatedAt: number
   workspace: {
@@ -115,6 +127,7 @@ export interface SwarmPanelSnapshot {
   selectedSwarmId: string | null
   activeSwarmId: string | null
   activeSwarm: SwarmDetail | null
+  soloActivity?: SoloActivityInfo | null
   isRecentlyFinished: boolean
   showOtherWorkspaces: boolean
   recentSwarms: SwarmSummaryItem[]

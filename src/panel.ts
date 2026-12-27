@@ -1071,6 +1071,63 @@ button.compact-flow-node.is-orchestrator:hover {
   overflow-wrap: anywhere;
 }
 
+.compact-node-activity {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #7dd3fc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 1px;
+}
+
+html.light .compact-node-activity,
+html[data-theme="light"] .compact-node-activity {
+  color: #0369a1;
+}
+
+.skill-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.skill-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #818cf8 38%, var(--agy-border));
+  background: color-mix(in srgb, #6366f1 14%, transparent);
+  color: #a5b4fc;
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html.light .skill-badge,
+html[data-theme="light"] .skill-badge {
+  border-color: color-mix(in srgb, #4f46e5 32%, var(--agy-border));
+  background: color-mix(in srgb, #4f46e5 10%, transparent);
+  color: #4338ca;
+}
+
+.compact-flow-node.is-solo-agent.is-working {
+  border-color: color-mix(in srgb, var(--agy-blue) 58%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-blue) 8%, var(--agy-surface));
+}
+
 .compact-node-meta {
   display: flex;
   align-items: center;
@@ -3296,6 +3353,7 @@ html[data-theme="light"] .agent-status-dot.is-done {
 .empty-swarm-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   width: 100%;
   padding: 8px 10px;
@@ -3303,11 +3361,20 @@ html[data-theme="light"] .agent-status-dot.is-done {
   border: 1px solid var(--agy-border);
   background: var(--agy-surface);
   text-align: left;
+  min-width: 0;
   transition: border-color 120ms ease;
 }
 
 .empty-swarm-row:hover {
   border-color: var(--agy-blue);
+}
+
+.empty-swarm-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
 }
 
 .empty-swarm-title {
@@ -3320,11 +3387,54 @@ html[data-theme="light"] .agent-status-dot.is-done {
   white-space: nowrap;
 }
 
+.empty-swarm-bottom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
 .empty-swarm-meta {
   font-size: 10.5px;
   color: var(--agy-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+@media (max-width: 340px) {
+  .empty-swarm-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 8px 9px;
+  }
+
+  .empty-swarm-top {
+    align-items: flex-start;
+    width: 100%;
+  }
+
+  .empty-swarm-top .popover-dot {
+    margin-top: 5px;
+  }
+
+  .empty-swarm-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
+  .empty-swarm-bottom {
+    width: 100%;
+    padding-left: 13px;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: 5px 6px;
+  }
 }
 
 .empty-footer-link {
@@ -3520,6 +3630,38 @@ function resolveMemberBrief(
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text
   return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`
+}
+
+function renderMemberSkillsHtml(skills: readonly string[] | undefined, maxCount = 3): string {
+  if (!Array.isArray(skills) || skills.length === 0) return ''
+  const seen = new Set<string>()
+  const list: string[] = []
+  for (const raw of skills) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.replace(/\s+/g, ' ').trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    list.push(trimmed)
+    if (list.length >= maxCount) break
+  }
+  if (list.length === 0) return ''
+  return `<div class="skill-badges-row">${list
+    .map(
+      (skill) =>
+        `<span class="skill-badge" title="${escapeHtml(skill)}">⚡ ${escapeHtml(skill)}</span>`
+    )
+    .join('')}</div>`
+}
+
+function renderMemberActivityHtml(activity: string | null | undefined, maxChars = 72): string {
+  if (typeof activity !== 'string') return ''
+  const trimmed = activity.trim()
+  if (!trimmed) return ''
+  const clean = summarizeBubbleText(trimmed, maxChars)
+  if (!clean) return ''
+  return `<div class="compact-node-activity" title="${escapeHtml(clean)}">▸ ${escapeHtml(clean)}</div>`
 }
 
 function renderProgressRingSvg(percent: number, size = 14, color = 'var(--agy-green)'): string {
@@ -6189,13 +6331,14 @@ function initPanel(): void {
       }
     } else {
       const wsName = snap.workspace.displayName
+      const soloWorking = Boolean(snap.soloActivity?.isWorking)
       dom.titleText.textContent = 'AgY Swarm'
       dom.titleBtn.title = wsName ? `AgY Swarm · ${wsName}` : 'AgY Swarm'
       dom.runKindTag.className = 'run-kind-tag is-solo'
       dom.runKindTag.innerHTML = `${SVG_KIND_SOLO}<span>Solo</span>`
       dom.runKindTag.title = 'Chat solo (sem enxame nem subagentes paralelos ativos)'
-      dom.statusIndicator.className = 'header-status'
-      dom.statusText.textContent = 'Pronto'
+      dom.statusIndicator.className = `header-status ${soloWorking ? 'is-live' : ''}`
+      dom.statusText.textContent = soloWorking ? 'Trabalhando' : 'Pronto'
       dom.tabsBar.classList.add('is-hidden')
     }
 
@@ -6342,12 +6485,16 @@ function initPanel(): void {
       dom.emptySearchInput.value = state.historySearchQuery
     }
 
+    const solo = snap.soloActivity ?? null
     const sig = [
       snap.workspace.displayName ?? '',
       snap.showOtherWorkspaces ? '1' : '0',
       state.showOtherWorkspacesOverride ? '1' : '0',
       state.isCompactOverview ? '1' : '0',
       state.historySearchQuery,
+      solo
+        ? `${solo.conversationId}:${solo.isWorking ? 1 : 0}:${solo.model}:${solo.title}:${solo.activeSkills.join(',')}:${solo.currentActivity ?? ''}`
+        : 'no-solo',
       ...snap.recentSwarms.map(
         (s) =>
           `${s.swarmId}:${s.runKind ?? 'swarm'}:${s.title}:${s.isActive ? 1 : 0}:${s.matchesWorkspace ? 1 : 0}:${s.activeWorkerCount}:${s.totalWorkerCount}:${s.messageCount}:${s.updatedAtMs}`
@@ -6358,23 +6505,28 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName?.trim() || ''
+    const soloWorking = Boolean(solo?.isWorking)
+    const soloHeading = soloWorking ? 'Trabalhando agora' : 'Turno com você'
+    const soloSub = soloWorking
+      ? solo?.title?.trim() || (wsName ? `${wsName} · Chat direto` : 'Chat direto')
+      : `${wsName ? `${wsName} · ` : ''}Chat direto`
 
     const soloDiagramHtml = state.isCompactOverview
-      ? `<div class="flow-diagram-box is-compact">${renderSoloDiagramCompactHtml({ workspaceName: wsName })}</div>`
-      : `<div class="flow-diagram-box">${renderSoloDiagramSvg({ workspaceName: wsName, idPrefix: 'empty-solo' })}</div>`
+      ? `<div class="flow-diagram-box is-compact">${renderSoloDiagramCompactHtml({ workspaceName: wsName, soloActivity: solo })}</div>`
+      : `<div class="flow-diagram-box">${renderSoloDiagramSvg({ workspaceName: wsName, idPrefix: 'empty-solo', soloActivity: solo })}</div>`
 
     dom.emptyHero.innerHTML = `
       <div class="surface-card solo-diagram-card">
         <div class="solo-diagram-head">
           <div class="solo-diagram-title-row">
             <span class="run-kind-tag is-solo">${SVG_KIND_SOLO}<span>Solo</span></span>
-            <h2 class="empty-title">Turno com você</h2>
+            <h2 class="empty-title">${escapeHtml(soloHeading)}</h2>
           </div>
           <span class="overview-graph-actions">
             <button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>
           </span>
         </div>
-        <p class="empty-sub">${wsName ? `${escapeHtml(wsName)} · ` : ''}Chat direto</p>
+        <p class="empty-sub">${escapeHtml(soloSub)}</p>
         ${soloDiagramHtml}
       </div>
     `
@@ -6394,10 +6546,14 @@ function initPanel(): void {
         : `${item.messageCount} ${item.messageCount === 1 ? 'post' : 'posts'}`
       return `
         <button type="button" class="empty-swarm-row" data-select-swarm="${escapeHtml(item.swarmId)}">
-          <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
-          <span class="empty-swarm-title" title="${escapeHtml(item.title || item.swarmId)}">${escapeHtml(item.title || item.swarmId)}</span>
-          ${kindPill}
-          <span class="empty-swarm-meta">${escapeHtml(countText)} · ${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
+          <span class="empty-swarm-top">
+            <span class="popover-dot ${item.isActive ? 'is-live' : ''}"></span>
+            <span class="empty-swarm-title" title="${escapeHtml(item.title || item.swarmId)}">${escapeHtml(item.title || item.swarmId)}</span>
+          </span>
+          <span class="empty-swarm-bottom">
+            ${kindPill}
+            <span class="empty-swarm-meta">${escapeHtml(countText)} · ${escapeHtml(formatRelativeTime(item.updatedAtMs))}</span>
+          </span>
         </button>
       `
     }
@@ -6656,7 +6812,7 @@ function initPanel(): void {
       swarm.members
         .map(
           (m) =>
-            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.memberOrigin ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
+            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.memberOrigin ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}:${(m.activeSkills ?? []).join(',')}:${m.currentActivity ?? ''}`
         )
         .join(';'),
       escalateMsgs.length,
@@ -7303,12 +7459,20 @@ function initPanel(): void {
 
     if (!swarm) {
       const wsName = snap?.workspace.displayName ?? ''
-      modalSig = `solo|${wsName}`
+      const solo = snap?.soloActivity ?? null
+      modalSig = [
+        'solo',
+        wsName,
+        solo
+          ? `${solo.conversationId}:${solo.isWorking ? 1 : 0}:${solo.model}:${solo.activeSkills.join(',')}:${solo.currentActivity ?? ''}`
+          : 'no-solo'
+      ].join('|')
       if (modalSig === state.lastDiagramModalSignature) return
-      modalTitle = 'Solo · Chat direto'
+      modalTitle = solo?.isWorking ? 'Solo · Trabalhando agora' : 'Solo · Chat direto'
       svgHtml = renderSoloDiagramSvg({
         workspaceName: wsName,
-        idPrefix: 'modal-solo'
+        idPrefix: 'modal-solo',
+        soloActivity: solo
       })
       legendHtml =
         '<div class="flow-legend-bar"><span>Sem delegação nem enxame — apenas você e o agente principal.</span></div>'
@@ -7323,7 +7487,7 @@ function initPanel(): void {
         swarm.members
           .map(
             (m) =>
-              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
+              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}:${(m.activeSkills ?? []).join(',')}:${m.currentActivity ?? ''}`
           )
           .join(';')
       ].join('|')
@@ -7371,7 +7535,7 @@ function initPanel(): void {
           parallelLayerMembers
             .map(
               (m) =>
-                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
+                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}:${(m.activeSkills ?? []).join(',')}:${m.currentActivity ?? ''}`
             )
             .join(';')
         ].join('|')
@@ -7405,7 +7569,7 @@ function initPanel(): void {
           swarm.members
             .map(
               (m) =>
-                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}:${m.model}:${m.taskBrief ?? ''}`
+                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}:${m.model}:${m.taskBrief ?? ''}:${(m.activeSkills ?? []).join(',')}:${m.currentActivity ?? ''}`
             )
             .join(';')
         ].join('|')
@@ -7727,13 +7891,17 @@ function initPanel(): void {
       const modelLabel = formatModelLabel(m.model).toLowerCase()
       const task = (swarm.plan?.tasks[m.name] ?? '').toLowerCase()
       const brief = (m.taskBrief ?? '').toLowerCase()
+      const skillsText = (m.activeSkills ?? []).join(' ').toLowerCase()
+      const activityText = (m.currentActivity ?? '').toLowerCase()
       return (
         m.name.toLowerCase().includes(query) ||
         m.role.toLowerCase().includes(query) ||
         m.model.toLowerCase().includes(query) ||
         modelLabel.includes(query) ||
         task.includes(query) ||
-        brief.includes(query)
+        brief.includes(query) ||
+        skillsText.includes(query) ||
+        activityText.includes(query)
       )
     }
 
@@ -7771,7 +7939,10 @@ function initPanel(): void {
         ? `${expandedEntry.loading ? 1 : 0}:${expandedEntry.error ?? ''}:${expandedSteps.length}:${lastStep?.stepIndex ?? 0}:${lastStep?.summary.length ?? 0}`
         : 'none',
       filtered
-        .map((m) => `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.lastReadSeq}:${m.taskBrief ?? ''}`)
+        .map(
+          (m) =>
+            `${m.name}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.lastReadSeq}:${m.taskBrief ?? ''}:${(m.activeSkills ?? []).join(',')}:${m.currentActivity ?? ''}`
+        )
         .join(';')
     ].join('|')
 
@@ -7881,6 +8052,9 @@ function initPanel(): void {
     const snippet =
       resolveMemberBrief(swarm, member, latestByAgent, 140) ||
       (bucket === 'coordinator' ? swarm.plan?.goalLine ?? '' : '')
+    const showLiveMeta = !isRetired && (isWorking || isWaiting || (bucket === 'coordinator' && swarm.isActive))
+    const skillsHtml = showLiveMeta ? renderMemberSkillsHtml(member.activeSkills, 3) : ''
+    const activityHtml = showLiveMeta ? renderMemberActivityHtml(member.currentActivity, 72) : ''
 
     const drawerHtml = isExpanded ? renderTranscriptDrawer(swarm.swarmId, member.name, isParallel) : ''
     const beeRole = bucket === 'coordinator' ? 'coordinator' : member.role
@@ -7904,6 +8078,8 @@ function initPanel(): void {
               ${rightMeta ? `<span class="member-right-meta">${escapeHtml(rightMeta)}</span>` : ''}
             </div>
             ${snippet ? `<div class="member-snippet">${escapeHtml(snippet)}</div>` : ''}
+            ${activityHtml}
+            ${skillsHtml}
           </div>
         </button>
         ${drawerHtml}

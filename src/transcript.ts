@@ -1,15 +1,39 @@
-import { open } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { MemberTranscriptResponse, TranscriptStep } from './protocol'
-import { isRecord, readNumber, readString, safeJsonParse } from './parser'
+import { isRecord, readNonEmptyString, readNumber, readString, safeJsonParse } from './parser'
 
 export const TRANSCRIPT_TAIL_MAX_BYTES = 65536
 export const TRANSCRIPT_TAIL_HARD_CAP_BYTES = 512 * 1024
 export const DEFAULT_TRANSCRIPT_STEP_LIMIT = 20
 export const MAX_TRANSCRIPT_STEP_LIMIT = 100
+export const TURN_ACTIVITY_CACHE_MAX_SIZE = 128
+export const MAX_ACTIVE_SKILLS = 3
+const MAX_SKILL_NAME_CHARS = 40
+const MAX_CURRENT_ACTIVITY_CHARS = 100
 const MAX_SUMMARY_CHARS = 320
 const MAX_THINKING_PREVIEW_CHARS = 240
 const VALID_CONVERSATION_ID_RE = /^[a-zA-Z0-9._-]+$/
+const SKILL_PATH_RE = /skills[\\/]+([A-Za-z0-9_.-]+)[\\/]+SKILL\.md/i
+const SKILLS_GET_CMD_RE = /\bskills\s+get\s+([A-Za-z0-9_.-]{2,40})\b/gi
+
+export interface TurnActivityInfo {
+  model: string
+  activeSkills: string[]
+  currentActivity: string | null
+}
+
+interface TurnActivityCacheEntry {
+  mtimeMs: number
+  size: number
+  info: TurnActivityInfo
+}
+
+const turnActivityCache = new Map<string, TurnActivityCacheEntry>()
+
+export function clearTurnActivityCacheForTest(): void {
+  turnActivityCache.clear()
+}
 
 function clampLimit(limit: number | undefined): number {
   if (typeof limit !== 'number' || !Number.isFinite(limit)) {
@@ -318,6 +342,404 @@ export async function getMemberTranscript(params: {
       steps: [],
       truncatedFromTail: false,
       error: message
+    }
+  }
+}
+
+export function unwrapToolArgString(val: unknown): string {
+  if (typeof val !== 'string') {
+    return ''
+  }
+  const trimmed = val.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') {
+        return parsed.trim()
+      }
+    } catch {
+      // Fall back to trimmed raw string if not valid JSON string literal.
+    }
+  }
+  return trimmed
+}
+
+export function parseToolArgArray(val: unknown): unknown[] {
+  if (Array.isArray(val)) {
+    return val
+  }
+  if (typeof val !== 'string') {
+    return []
+  }
+  const trimmed = val.trim()
+  if (trimmed.length === 0) {
+    return []
+  }
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (Array.isArray(parsed)) {
+      return parsed
+    }
+    if (typeof parsed === 'string') {
+      const inner = JSON.parse(parsed)
+      if (Array.isArray(inner)) {
+        return inner
+      }
+    }
+  } catch {
+    return []
+  }
+  return []
+}
+
+function sanitizeSkillName(raw: string): string | null {
+  const cleaned = raw.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, MAX_SKILL_NAME_CHARS)
+  if (cleaned.length === 0 || cleaned === '.' || cleaned === '..') {
+    return null
+  }
+  return cleaned
+}
+
+function extractSkillFromPath(rawPath: string): string | null {
+  if (rawPath.length === 0) {
+    return null
+  }
+  const match = SKILL_PATH_RE.exec(rawPath)
+  if (!match || !match[1]) {
+    return null
+  }
+  return sanitizeSkillName(match[1])
+}
+
+function isSensitivePathOrText(raw: string): boolean {
+  const lower = raw.toLowerCase()
+  return lower.includes('.env') || lower.includes('segredo')
+}
+
+function safeBasenameFromPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '')
+  if (trimmed.length === 0 || isSensitivePathOrText(trimmed)) {
+    return null
+  }
+  const normalized = trimmed.replace(/\\/g, '/')
+  const idx = normalized.lastIndexOf('/')
+  const base = (idx >= 0 ? normalized.slice(idx + 1) : normalized).trim()
+  if (base.length === 0 || base === '.' || base === '..') {
+    return null
+  }
+  return base
+}
+
+function recordRecentSkill(skills: string[], skill: string): void {
+  const existingIdx = skills.indexOf(skill)
+  if (existingIdx >= 0) {
+    skills.splice(existingIdx, 1)
+  }
+  skills.unshift(skill)
+  if (skills.length > MAX_ACTIVE_SKILLS) {
+    skills.length = MAX_ACTIVE_SKILLS
+  }
+}
+
+function parseToolCallArgs(rawArgs: unknown): Record<string, unknown> {
+  if (isRecord(rawArgs)) {
+    return rawArgs
+  }
+  if (typeof rawArgs === 'string') {
+    const parsed = safeJsonParse(rawArgs)
+    if (isRecord(parsed)) {
+      return parsed
+    }
+  }
+  return {}
+}
+
+function formatToolActivity(toolLower: string, args: Record<string, unknown>): string | null {
+  if (toolLower === 'edit_file') {
+    const rawPath = unwrapToolArgString(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath ?? args.TargetFile ?? args.targetFile
+    )
+    const base = safeBasenameFromPath(rawPath)
+    return base ? `Editando ${base}` : 'Editando arquivo'
+  }
+  if (toolLower === 'write_file') {
+    const rawPath = unwrapToolArgString(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath ?? args.TargetFile ?? args.targetFile
+    )
+    const base = safeBasenameFromPath(rawPath)
+    return base ? `Criando ${base}` : 'Criando arquivo'
+  }
+  if (toolLower === 'read_file' || toolLower === 'view_file') {
+    const rawPath = unwrapToolArgString(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath
+    )
+    const skill = extractSkillFromPath(rawPath)
+    if (skill) {
+      return `Lendo skill ${skill}`
+    }
+    const base = safeBasenameFromPath(rawPath)
+    return base ? `Lendo ${base}` : 'Lendo arquivo'
+  }
+  if (toolLower === 'run_command') {
+    const summary = unwrapToolArgString(args.toolSummary ?? args.ToolSummary)
+    if (summary.length > 0 && !isSensitivePathOrText(summary)) {
+      return summary
+    }
+    return 'Executando comando'
+  }
+  if (toolLower === 'search_web') {
+    return 'Pesquisando na web'
+  }
+  if (toolLower === 'invoke_subagent') {
+    const role = unwrapToolArgString(args.Role ?? args.role)
+    return role.length > 0 ? `Delegando: ${role}` : 'Delegando subagente'
+  }
+  if (toolLower === 'swarm') {
+    return 'Coordenando enxame'
+  }
+  if (toolLower === 'call_mcp_tool') {
+    const mcpTool = unwrapToolArgString(args.ToolName ?? args.toolName)
+    return mcpTool.length > 0 ? `MCP: ${mcpTool}` : null
+  }
+  return null
+}
+
+export function parseTurnActivityFromLines(lines: readonly string[]): TurnActivityInfo {
+  const records: Record<string, unknown>[] = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0) {
+      continue
+    }
+    const parsed = safeJsonParse(trimmed)
+    if (isRecord(parsed)) {
+      records.push(parsed)
+    }
+  }
+
+  let model = ''
+  let lastUserInputIdx = -1
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i]
+    const recType = (readString(rec, 'type') ?? '').trim().toUpperCase()
+    if (recType === 'USER_INPUT') {
+      lastUserInputIdx = i
+    } else if (recType === 'PLANNER_RESPONSE') {
+      const lineModel = readNonEmptyString(rec, 'model')
+      if (lineModel) {
+        model = lineModel
+      }
+    }
+  }
+
+  const turnRecords = lastUserInputIdx >= 0 ? records.slice(lastUserInputIdx) : records
+  const activeSkills: string[] = []
+  let lastInProgressStepTitle: string | null = null
+  let lastToolActivity: string | null = null
+
+  for (const rec of turnRecords) {
+    const recType = (readString(rec, 'type') ?? '').trim().toUpperCase()
+    if (recType === 'USER_INPUT') {
+      continue
+    }
+    const rawCalls = rec.tool_calls ?? rec.toolCalls
+    if (!Array.isArray(rawCalls)) {
+      continue
+    }
+    for (const call of rawCalls) {
+      if (!isRecord(call)) {
+        continue
+      }
+      const toolName = (readString(call, 'name', 'tool') ?? '').trim()
+      if (toolName.length === 0) {
+        continue
+      }
+      const toolLower = toolName.toLowerCase()
+      const args = parseToolCallArgs(call.args ?? call.arguments)
+
+      if (toolLower === 'read_file' || toolLower === 'view_file') {
+        const rawPath = unwrapToolArgString(
+          args.Path ?? args.path ?? args.AbsolutePath ?? args.absolutePath
+        )
+        const skill = extractSkillFromPath(rawPath)
+        if (skill) {
+          recordRecentSkill(activeSkills, skill)
+        }
+      } else if (toolLower === 'run_command') {
+        const cmd = unwrapToolArgString(args.CommandLine ?? args.commandLine ?? args.command)
+        if (cmd.length > 0) {
+          SKILLS_GET_CMD_RE.lastIndex = 0
+          let match: RegExpExecArray | null = SKILLS_GET_CMD_RE.exec(cmd)
+          while (match !== null) {
+            const skill = match[1] ? sanitizeSkillName(match[1]) : null
+            if (skill) {
+              recordRecentSkill(activeSkills, skill)
+            }
+            match = SKILLS_GET_CMD_RE.exec(cmd)
+          }
+        }
+      }
+
+      if (toolLower === 'update_steps') {
+        const steps = parseToolArgArray(args.steps ?? args.Steps)
+        let inProgressTitle: string | null = null
+        for (const step of steps) {
+          if (!isRecord(step)) {
+            continue
+          }
+          const status = (readString(step, 'status') ?? '').trim().toLowerCase()
+          if (status === 'in_progress') {
+            const title = readNonEmptyString(step, 'title')
+            if (title) {
+              inProgressTitle = truncateText(title, MAX_CURRENT_ACTIVITY_CHARS)
+              break
+            }
+          }
+        }
+        lastInProgressStepTitle = inProgressTitle
+      } else {
+        const activity = formatToolActivity(toolLower, args)
+        if (activity !== null) {
+          lastToolActivity = truncateText(activity, MAX_CURRENT_ACTIVITY_CHARS)
+        }
+      }
+    }
+  }
+
+  return {
+    model,
+    activeSkills,
+    currentActivity: lastInProgressStepTitle ?? lastToolActivity ?? null
+  }
+}
+
+function cloneTurnActivityInfo(info: TurnActivityInfo): TurnActivityInfo {
+  return {
+    model: info.model,
+    activeSkills: [...info.activeSkills],
+    currentActivity: info.currentActivity
+  }
+}
+
+function readTurnActivityCache(
+  transcriptPath: string,
+  mtimeMs: number,
+  size: number
+): TurnActivityInfo | null {
+  const cached = turnActivityCache.get(transcriptPath)
+  if (!cached) {
+    return null
+  }
+  if (cached.mtimeMs !== mtimeMs || cached.size !== size) {
+    turnActivityCache.delete(transcriptPath)
+    return null
+  }
+  turnActivityCache.delete(transcriptPath)
+  turnActivityCache.set(transcriptPath, cached)
+  return cloneTurnActivityInfo(cached.info)
+}
+
+function writeTurnActivityCache(
+  transcriptPath: string,
+  mtimeMs: number,
+  size: number,
+  info: TurnActivityInfo
+): void {
+  if (turnActivityCache.has(transcriptPath)) {
+    turnActivityCache.delete(transcriptPath)
+  } else if (turnActivityCache.size >= TURN_ACTIVITY_CACHE_MAX_SIZE) {
+    const oldestKey = turnActivityCache.keys().next().value
+    if (oldestKey !== undefined) {
+      turnActivityCache.delete(oldestKey)
+    }
+  }
+  turnActivityCache.set(transcriptPath, { mtimeMs, size, info })
+}
+
+export async function extractTurnActivityFromTail(
+  brainRoot: string,
+  conversationId: string
+): Promise<TurnActivityInfo> {
+  const empty: TurnActivityInfo = { model: '', activeSkills: [], currentActivity: null }
+  const transcriptPath = resolveMemberTranscriptPath(brainRoot, conversationId)
+  if (!transcriptPath) {
+    return empty
+  }
+
+  let fileSize = 0
+  let mtimeMs = 0
+  try {
+    const fileStat = await stat(transcriptPath)
+    fileSize = fileStat.size
+    mtimeMs = fileStat.mtimeMs
+  } catch {
+    turnActivityCache.delete(transcriptPath)
+    return empty
+  }
+
+  if (fileSize <= 0) {
+    turnActivityCache.delete(transcriptPath)
+    return empty
+  }
+
+  const cached = readTurnActivityCache(transcriptPath, mtimeMs, fileSize)
+  if (cached) {
+    return cached
+  }
+
+  let fileHandle: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fileHandle = await open(transcriptPath, 'r')
+    let windowBytes = TRANSCRIPT_TAIL_MAX_BYTES
+    let info: TurnActivityInfo = empty
+
+    while (true) {
+      const startOffset = Math.max(0, fileSize - windowBytes)
+      const lengthToRead = fileSize - startOffset
+      const buffer = Buffer.allocUnsafe(lengthToRead)
+      let totalBytesRead = 0
+
+      while (totalBytesRead < lengthToRead) {
+        const { bytesRead } = await fileHandle.read(
+          buffer,
+          totalBytesRead,
+          lengthToRead - totalBytesRead,
+          startOffset + totalBytesRead
+        )
+        if (bytesRead <= 0) {
+          break
+        }
+        totalBytesRead += bytesRead
+      }
+
+      let chunk = buffer.subarray(0, totalBytesRead).toString('utf8')
+      if (startOffset > 0) {
+        const firstNewline = chunk.indexOf('\n')
+        chunk = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : ''
+      }
+
+      const lines = chunk.split(/\r?\n/).filter((l) => l.trim().length > 0)
+      info = parseTurnActivityFromLines(lines)
+      const hasUsefulData =
+        Boolean(info.model) || info.activeSkills.length > 0 || Boolean(info.currentActivity)
+
+      if (hasUsefulData || startOffset === 0 || windowBytes >= TRANSCRIPT_TAIL_HARD_CAP_BYTES) {
+        break
+      }
+      windowBytes = Math.min(windowBytes * 2, TRANSCRIPT_TAIL_HARD_CAP_BYTES)
+    }
+
+    writeTurnActivityCache(transcriptPath, mtimeMs, fileSize, info)
+    return cloneTurnActivityInfo(info)
+  } catch {
+    return empty
+  } finally {
+    if (fileHandle) {
+      try {
+        await fileHandle.close()
+      } catch {
+        // Ignore close errors.
+      }
     }
   }
 }
