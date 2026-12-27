@@ -11,8 +11,10 @@ import type {
   TranscriptStep
 } from './protocol'
 import {
+  buildFanoutLayout,
   buildHandoffGraph,
   buildHiveLayout,
+  buildParallelReplayEvents,
   classifyMemberPhase,
   computePhaseProgress,
   escapeHtml,
@@ -29,7 +31,13 @@ import {
   isMemberWorking,
   renderBoardMarkdownHtml
 } from './panel-format'
-import type { HandoffGraph, HandoffGraphNode, HiveHexCell, HiveLayout } from './panel-format'
+import type {
+  FanoutLayout,
+  HandoffGraph,
+  HandoffGraphNode,
+  HiveHexCell,
+  HiveLayout
+} from './panel-format'
 import {
   drawBeeOnCanvas,
   isCoordinatorBee,
@@ -40,8 +48,8 @@ import {
 import { StageSimulation, summarizeBubbleText } from './stage-sim'
 import type { StageActor } from './stage-sim'
 
-type PanelTab = 'overview' | 'board' | 'members' | 'graph'
-type GraphMode = 'hive' | 'mentions' | 'room'
+type PanelTab = 'overview' | 'board' | 'members' | 'graph' | 'room'
+type GraphMode = 'hive' | 'mentions'
 type ReplaySpeed = 1 | 2 | 4
 type BoardKindFilter = BoardMessageKind | 'all'
 
@@ -95,11 +103,15 @@ interface PanelUiState {
   showTranscriptThinking: boolean
   transcriptExpanded: boolean
   transcriptCopiedFeedback: boolean
-  // Graph state (shared across Hive | Mentions | Room)
+  // Graph state (Swarm: Hive | Mentions; Parallel: Fan-out)
   graphMode: GraphMode
   replayStepIndex: number | null
   replayPlaying: boolean
   replaySpeed: ReplaySpeed
+  // Room tab state (top-level interactive 2D stage for Swarm & Parallel)
+  roomReplayStepIndex: number | null
+  roomReplayPlaying: boolean
+  roomReplaySpeed: ReplaySpeed
   roomSelectedAgent: string | null
   // Lightbox
   lightboxScreenshot: LightboxScreenshotState | null
@@ -136,9 +148,11 @@ interface PanelDomRefs {
   tabBoardBtn: HTMLButtonElement
   tabMembersBtn: HTMLButtonElement
   tabGraphBtn: HTMLButtonElement
+  tabRoomBtn: HTMLButtonElement
   tabBoardCount: HTMLElement
   tabMembersLabel: HTMLElement
   tabMembersCount: HTMLElement
+  tabGraphLabel: HTMLElement
   main: HTMLElement
   bannerHost: HTMLElement
   loadingView: HTMLElement
@@ -160,6 +174,7 @@ interface PanelDomRefs {
   membersSearchInput: HTMLInputElement
   membersList: HTMLElement
   graphView: HTMLElement
+  graphControls: HTMLElement
   graphReplayRow: HTMLElement
   graphReplayStartBtn: HTMLButtonElement
   graphReplayPrevBtn: HTMLButtonElement
@@ -170,17 +185,27 @@ interface PanelDomRefs {
   graphPostsLabel: HTMLElement
   graphModeHiveBtn: HTMLButtonElement
   graphModeMentionsBtn: HTMLButtonElement
-  graphModeRoomBtn: HTMLButtonElement
   graphSpeedSelect: HTMLSelectElement
   graphCaption: HTMLElement
   graphSvgHost: HTMLElement
-  graphRoomWrap: HTMLElement
-  graphRoomCanvas: HTMLCanvasElement
-  graphRoomFooter: HTMLElement
+  roomView: HTMLElement
+  roomReplayRow: HTMLElement
+  roomReplayStartBtn: HTMLButtonElement
+  roomReplayPrevBtn: HTMLButtonElement
+  roomReplayPlayBtn: HTMLButtonElement
+  roomReplayNextBtn: HTMLButtonElement
+  roomReplaySlider: HTMLInputElement
+  roomSpeedSelect: HTMLSelectElement
+  roomReplayLiveBtn: HTMLButtonElement
+  roomStepLabel: HTMLElement
+  roomModeSubtitle: HTMLElement
+  roomCaption: HTMLElement
+  roomCanvas: HTMLCanvasElement
+  roomFooter: HTMLElement
   lightbox: HTMLElement
 }
 
-const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members', 'graph']
+const TAB_ORDER: readonly PanelTab[] = ['overview', 'board', 'members', 'graph', 'room']
 const BOARD_KIND_OPTIONS: readonly BoardKindFilter[] = ['all', 'brief', 'done', 'stall', 'escalate']
 const REPLAY_INTERVAL_MS: Readonly<Record<ReplaySpeed, number>> = {
   1: 1200,
@@ -203,6 +228,15 @@ const SVG_COPY =
 
 const SVG_ALL_HIVE =
   '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12,3 16,5.3 16,9.7 12,12 8,9.7 8,5.3"/><polygon points="7.5,11.5 11.5,13.8 11.5,18.2 7.5,20.5 3.5,18.2 3.5,13.8"/><polygon points="16.5,11.5 20.5,13.8 20.5,18.2 16.5,20.5 12.5,18.2 12.5,13.8"/></svg>'
+
+const SVG_KIND_SWARM =
+  '<svg viewBox="0 0 10 10" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><polygon points="5,1 8.5,3 8.5,7 5,9 1.5,7 1.5,3"/></svg>'
+
+const SVG_KIND_PARALLEL =
+  '<svg viewBox="0 0 10 10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="2" r="1.1" fill="currentColor" stroke="none"/><path d="M5 3.2V8.2M5 3.4L2 8.2M5 3.4L8 8.2"/></svg>'
+
+const SVG_KIND_SOLO =
+  '<svg viewBox="0 0 8 8" width="8" height="8" fill="currentColor" aria-hidden="true"><circle cx="4" cy="4" r="2.2"/></svg>'
 
 const PANEL_STYLES = `
 :root {
@@ -380,6 +414,7 @@ select:focus-visible,
 .run-kind-tag {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--agy-blue) 32%, transparent);
@@ -390,6 +425,12 @@ select:focus-visible,
   letter-spacing: 0.02em;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.run-kind-tag svg,
+.run-kind-pill svg {
+  flex-shrink: 0;
+  display: block;
 }
 
 .run-kind-tag.is-swarm,
@@ -406,15 +447,16 @@ select:focus-visible,
   color: var(--agy-blue);
 }
 
-.run-kind-tag.is-normal {
+.run-kind-tag.is-solo {
   border-color: var(--agy-border);
-  background: var(--agy-surface-2);
+  background: color-mix(in srgb, var(--orca-foreground) 6%, transparent);
   color: var(--agy-muted);
 }
 
 .run-kind-pill {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   padding: 0 5px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--agy-blue) 28%, transparent);
@@ -558,11 +600,11 @@ select:focus-visible,
   background: color-mix(in srgb, var(--orca-foreground) 6%, transparent);
 }
 
-/* Underline 4-tab bar */
+/* Underline top-level tab bar (compact for 240-320px sidebars) */
 .tabs-bar {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   padding: 0 12px;
   border-bottom: 1px solid var(--agy-border);
   overflow-x: auto;
@@ -576,14 +618,14 @@ select:focus-visible,
 .tab-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   padding: 7px 1px 8px;
   border: none;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
   background: transparent;
   color: var(--agy-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
@@ -2069,7 +2111,247 @@ select:focus-visible,
   text-anchor: middle;
 }
 
-/* Graph -> Room 2D canvas */
+/* Parallel Fan-out Diagram (1 -> N independent lanes, zero peer links) */
+.graph-svg-stage.is-fanout {
+  background: transparent;
+  border: none;
+  padding: 0;
+  align-items: stretch;
+  gap: 0;
+}
+
+.fanout-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.fanout-orch-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--agy-amber) 36%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-amber) 6%, var(--agy-surface));
+  text-align: left;
+  min-width: 0;
+  transition: border-color 120ms ease;
+}
+
+.fanout-orch-card:hover {
+  border-color: var(--agy-amber);
+}
+
+.fanout-orch-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fanout-orch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fanout-orch-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fanout-orch-meta {
+  font-size: 11px;
+  color: var(--agy-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fanout-orch-meta .is-working-num {
+  color: var(--agy-blue);
+  font-weight: 600;
+}
+
+.fanout-connectors {
+  width: 100%;
+  height: 34px;
+  display: block;
+  overflow: visible;
+}
+
+.fanout-branch {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.fanout-branch.is-working {
+  stroke: var(--agy-blue);
+}
+
+.fanout-branch.is-done {
+  stroke: var(--agy-green);
+}
+
+.fanout-branch.is-waiting {
+  stroke: var(--agy-amber);
+  stroke-dasharray: 3 3;
+}
+
+.fanout-branch.is-unknown {
+  stroke: color-mix(in srgb, var(--agy-muted) 60%, transparent);
+}
+
+.fanout-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.fanout-lane-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--agy-border);
+  border-left: 3px solid var(--agy-border);
+  background: var(--agy-surface);
+  text-align: left;
+  min-width: 0;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.fanout-lane-card:hover {
+  border-color: color-mix(in srgb, var(--agy-blue) 55%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-foreground) 4%, var(--agy-surface));
+}
+
+.fanout-lane-card.is-working {
+  border-left-color: var(--agy-blue);
+}
+
+.fanout-lane-card.is-done {
+  border-left-color: var(--agy-green);
+}
+
+.fanout-lane-card.is-waiting {
+  border-left-color: var(--agy-amber);
+}
+
+.fanout-lane-card.is-unknown {
+  border-left-color: var(--agy-muted);
+}
+
+.fanout-lane-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.fanout-lane-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fanout-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.fanout-status-badge.is-working {
+  background: var(--agy-blue-soft);
+  color: var(--agy-blue);
+}
+
+.fanout-status-badge.is-waiting {
+  background: var(--agy-amber-soft);
+  color: var(--agy-amber);
+}
+
+.fanout-status-badge.is-done {
+  background: var(--agy-green-soft);
+  color: var(--agy-green);
+}
+
+.fanout-status-badge.is-unknown {
+  background: color-mix(in srgb, var(--orca-foreground) 8%, transparent);
+  color: var(--agy-muted);
+}
+
+.fanout-lane-subrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fanout-lane-brief {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--agy-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.fanout-legend {
+  margin-top: 9px;
+  font-size: 10.5px;
+  color: var(--agy-muted);
+  text-align: center;
+  line-height: 1.35;
+}
+
+/* Room Top-Level Tab (2D canvas + replay controls) */
+.room-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.room-subbar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.room-mode-subtitle {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--agy-muted);
+  min-width: 0;
+  word-break: break-word;
+}
+
 .room-stage-wrap {
   border-radius: 10px;
   border: 1px solid var(--agy-border);
@@ -2330,7 +2612,7 @@ function isOrchestratorOrCoordinator(member: { name: string; role?: string }): b
 
 function getVisibleTabs(swarm: SwarmDetail | null): readonly PanelTab[] {
   return isParallelRun(swarm)
-    ? (['overview', 'members', 'graph'] as const)
+    ? (['overview', 'members', 'graph', 'room'] as const)
     : TAB_ORDER
 }
 
@@ -2460,7 +2742,7 @@ function buildShellDom(): PanelDomRefs {
           <span class="header-chevron is-hidden" data-ref="titleChevron">▾</span>
         </button>
         <div class="header-right">
-          <span class="run-kind-tag is-hidden" data-ref="runKindTag">Parallel</span>
+          <span class="run-kind-tag is-hidden" data-ref="runKindTag"></span>
           <span class="header-status" data-ref="statusIndicator"><span class="status-dot"></span><span data-ref="statusText">Loading</span></span>
           <button type="button" class="icon-ghost-btn" data-ref="refreshBtn" title="Refresh" aria-label="Refresh">${SVG_REFRESH}</button>
         </div>
@@ -2470,7 +2752,8 @@ function buildShellDom(): PanelDomRefs {
         <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Overview</button>
         <button type="button" class="tab-btn" id="tab-board" role="tab" aria-selected="false" aria-controls="panel-board" tabindex="-1" data-tab="board">Board <span class="tab-count" data-ref="tabBoardCount"></span></button>
         <button type="button" class="tab-btn" id="tab-members" role="tab" aria-selected="false" aria-controls="panel-members" tabindex="-1" data-tab="members"><span data-ref="tabMembersLabel">Members</span> <span class="tab-count" data-ref="tabMembersCount"></span></button>
-        <button type="button" class="tab-btn" id="tab-graph" role="tab" aria-selected="false" aria-controls="panel-graph" tabindex="-1" data-tab="graph">Graph</button>
+        <button type="button" class="tab-btn" id="tab-graph" role="tab" aria-selected="false" aria-controls="panel-graph" tabindex="-1" data-tab="graph"><span data-ref="tabGraphLabel">Graph</span></button>
+        <button type="button" class="tab-btn" id="tab-room" role="tab" aria-selected="false" aria-controls="panel-room" tabindex="-1" data-tab="room">Room</button>
       </nav>
     </header>
     <main class="panel-main" data-ref="main">
@@ -2511,7 +2794,7 @@ function buildShellDom(): PanelDomRefs {
         <div class="view-stack" data-ref="membersList"></div>
       </section>
       <section class="is-hidden view-stack" id="panel-graph" role="tabpanel" aria-labelledby="tab-graph" data-ref="graphView">
-        <div class="graph-controls">
+        <div class="graph-controls" data-ref="graphControls">
           <div class="replay-row" data-ref="graphReplayRow">
             <button type="button" class="replay-btn" data-ref="graphReplayStartBtn" title="Jump to start" aria-label="Jump to start">|&lt;</button>
             <button type="button" class="replay-btn" data-ref="graphReplayPrevBtn" title="Previous post" aria-label="Previous post">&lt;</button>
@@ -2526,7 +2809,6 @@ function buildShellDom(): PanelDomRefs {
               <div class="segmented-control" role="group" aria-label="Graph view mode">
                 <button type="button" class="seg-btn is-active" data-ref="graphModeHiveBtn" data-graph-mode="hive">Hive</button>
                 <button type="button" class="seg-btn" data-ref="graphModeMentionsBtn" data-graph-mode="mentions">Mentions</button>
-                <button type="button" class="seg-btn" data-ref="graphModeRoomBtn" data-graph-mode="room">Room</button>
               </div>
               <select class="speed-select" data-ref="graphSpeedSelect" aria-label="Replay speed" title="Replay speed">
                 <option value="1">1x</option>
@@ -2538,9 +2820,31 @@ function buildShellDom(): PanelDomRefs {
           <div class="graph-caption is-hidden" data-ref="graphCaption" title="Click to jump to this post on Board"></div>
         </div>
         <div class="graph-svg-stage" data-ref="graphSvgHost"></div>
-        <div class="room-stage-wrap is-hidden" data-ref="graphRoomWrap">
-          <canvas class="room-canvas" data-ref="graphRoomCanvas"></canvas>
-          <div class="room-footer" data-ref="graphRoomFooter"></div>
+      </section>
+      <section class="is-hidden view-stack" id="panel-room" role="tabpanel" aria-labelledby="tab-room" data-ref="roomView">
+        <div class="room-controls">
+          <div class="replay-row" data-ref="roomReplayRow">
+            <button type="button" class="replay-btn" data-ref="roomReplayStartBtn" title="Jump to start" aria-label="Jump to start">|&lt;</button>
+            <button type="button" class="replay-btn" data-ref="roomReplayPrevBtn" title="Previous step" aria-label="Previous step">&lt;</button>
+            <button type="button" class="replay-btn" data-ref="roomReplayPlayBtn" title="Play or pause replay" aria-label="Play replay">▶</button>
+            <button type="button" class="replay-btn" data-ref="roomReplayNextBtn" title="Next step" aria-label="Next step">&gt;</button>
+            <input type="range" class="replay-slider" data-ref="roomReplaySlider" min="0" max="0" step="1" value="0" aria-label="Room replay timeline" />
+            <select class="speed-select" data-ref="roomSpeedSelect" aria-label="Room replay speed" title="Replay speed">
+              <option value="1">1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+            </select>
+            <button type="button" class="replay-live-btn" data-ref="roomReplayLiveBtn" aria-pressed="true" title="Jump to live"><span class="replay-live-dot"></span><span>Live</span></button>
+          </div>
+          <div class="room-subbar">
+            <span class="room-mode-subtitle" data-ref="roomModeSubtitle"></span>
+            <span class="graph-posts-label" data-ref="roomStepLabel"></span>
+          </div>
+          <div class="graph-caption is-hidden" data-ref="roomCaption"></div>
+        </div>
+        <div class="room-stage-wrap">
+          <canvas class="room-canvas" data-ref="roomCanvas"></canvas>
+          <div class="room-footer" data-ref="roomFooter"></div>
         </div>
       </section>
     </main>
@@ -2571,9 +2875,11 @@ function buildShellDom(): PanelDomRefs {
     tabBoardBtn: req('[data-tab="board"]'),
     tabMembersBtn: req('[data-tab="members"]'),
     tabGraphBtn: req('[data-tab="graph"]'),
+    tabRoomBtn: req('[data-tab="room"]'),
     tabBoardCount: req('[data-ref="tabBoardCount"]'),
     tabMembersLabel: req('[data-ref="tabMembersLabel"]'),
     tabMembersCount: req('[data-ref="tabMembersCount"]'),
+    tabGraphLabel: req('[data-ref="tabGraphLabel"]'),
     main: req('[data-ref="main"]'),
     bannerHost: req('[data-ref="bannerHost"]'),
     loadingView: req('[data-ref="loadingView"]'),
@@ -2595,6 +2901,7 @@ function buildShellDom(): PanelDomRefs {
     membersSearchInput: req('[data-ref="membersSearchInput"]'),
     membersList: req('[data-ref="membersList"]'),
     graphView: req('[data-ref="graphView"]'),
+    graphControls: req('[data-ref="graphControls"]'),
     graphReplayRow: req('[data-ref="graphReplayRow"]'),
     graphReplayStartBtn: req('[data-ref="graphReplayStartBtn"]'),
     graphReplayPrevBtn: req('[data-ref="graphReplayPrevBtn"]'),
@@ -2605,13 +2912,23 @@ function buildShellDom(): PanelDomRefs {
     graphPostsLabel: req('[data-ref="graphPostsLabel"]'),
     graphModeHiveBtn: req('[data-ref="graphModeHiveBtn"]'),
     graphModeMentionsBtn: req('[data-ref="graphModeMentionsBtn"]'),
-    graphModeRoomBtn: req('[data-ref="graphModeRoomBtn"]'),
     graphSpeedSelect: req('[data-ref="graphSpeedSelect"]'),
     graphCaption: req('[data-ref="graphCaption"]'),
     graphSvgHost: req('[data-ref="graphSvgHost"]'),
-    graphRoomWrap: req('[data-ref="graphRoomWrap"]'),
-    graphRoomCanvas: req('[data-ref="graphRoomCanvas"]'),
-    graphRoomFooter: req('[data-ref="graphRoomFooter"]'),
+    roomView: req('[data-ref="roomView"]'),
+    roomReplayRow: req('[data-ref="roomReplayRow"]'),
+    roomReplayStartBtn: req('[data-ref="roomReplayStartBtn"]'),
+    roomReplayPrevBtn: req('[data-ref="roomReplayPrevBtn"]'),
+    roomReplayPlayBtn: req('[data-ref="roomReplayPlayBtn"]'),
+    roomReplayNextBtn: req('[data-ref="roomReplayNextBtn"]'),
+    roomReplaySlider: req('[data-ref="roomReplaySlider"]'),
+    roomSpeedSelect: req('[data-ref="roomSpeedSelect"]'),
+    roomReplayLiveBtn: req('[data-ref="roomReplayLiveBtn"]'),
+    roomStepLabel: req('[data-ref="roomStepLabel"]'),
+    roomModeSubtitle: req('[data-ref="roomModeSubtitle"]'),
+    roomCaption: req('[data-ref="roomCaption"]'),
+    roomCanvas: req('[data-ref="roomCanvas"]'),
+    roomFooter: req('[data-ref="roomFooter"]'),
     lightbox: req('[data-ref="lightbox"]')
   }
 }
@@ -2648,6 +2965,9 @@ function initPanel(): void {
     replayStepIndex: null,
     replayPlaying: false,
     replaySpeed: 1,
+    roomReplayStepIndex: null,
+    roomReplayPlaying: false,
+    roomReplaySpeed: 1,
     roomSelectedAgent: null,
     lightboxScreenshot: null,
     lastWorkspaceKey: '',
@@ -2666,12 +2986,13 @@ function initPanel(): void {
     screenshots: new Map()
   }
 
-  // Room 2D simulation (lives strictly inside Graph -> Room)
+  // Room 2D simulation (top-level Room tab)
   const roomSim = new StageSimulation(360, 290)
   let roomRafId: number | null = null
   let roomLastFrameMs = 0
   let roomLastSyncedSwarmId: string | null = null
   let roomLastLiveSeq = 0
+  const roomSeenParallelKeys = new Set<string>()
   let roomCanvasCssW = 360
   let roomCanvasCssH = 290
 
@@ -2681,6 +3002,7 @@ function initPanel(): void {
   let transcriptCopyTimer: ReturnType<typeof setTimeout> | null = null
   let flashTimer: ReturnType<typeof setTimeout> | null = null
   let replayTimer: ReturnType<typeof setInterval> | null = null
+  let roomReplayTimer: ReturnType<typeof setInterval> | null = null
 
   // Boot theme detection
   const rootEl = document.documentElement
@@ -2701,7 +3023,8 @@ function initPanel(): void {
     if (tab === 'overview') return dom.tabOverviewBtn
     if (tab === 'board') return dom.tabBoardBtn
     if (tab === 'members') return dom.tabMembersBtn
-    return dom.tabGraphBtn
+    if (tab === 'graph') return dom.tabGraphBtn
+    return dom.tabRoomBtn
   }
 
   const updateNewMsgsButton = (): void => {
@@ -2743,8 +3066,7 @@ function initPanel(): void {
   }
 
   const isRoomActiveView = (): boolean =>
-    state.activeTab === 'graph' &&
-    state.graphMode === 'room' &&
+    state.activeTab === 'room' &&
     Boolean(state.snapshot?.activeSwarm) &&
     !document.hidden
 
@@ -2755,8 +3077,20 @@ function initPanel(): void {
     }
     const wasPlaying = state.replayPlaying
     state.replayPlaying = false
-    if (updateDom && wasPlaying && state.snapshot?.activeSwarm) {
+    if (updateDom && wasPlaying && state.snapshot?.activeSwarm && state.activeTab === 'graph') {
       renderGraph(state.snapshot.activeSwarm)
+    }
+  }
+
+  const stopRoomReplay = (updateDom = false): void => {
+    if (roomReplayTimer !== null) {
+      clearInterval(roomReplayTimer)
+      roomReplayTimer = null
+    }
+    const wasPlaying = state.roomReplayPlaying
+    state.roomReplayPlaying = false
+    if (updateDom && wasPlaying && state.snapshot?.activeSwarm && state.activeTab === 'room') {
+      renderRoom(state.snapshot.activeSwarm)
     }
   }
 
@@ -2764,9 +3098,14 @@ function initPanel(): void {
     const resolvedTab: PanelTab =
       tab === 'board' && isParallelRun(state.snapshot?.activeSwarm) ? 'overview' : tab
     const changed = state.activeTab !== resolvedTab
-    if (changed && resolvedTab !== 'graph') {
-      stopReplay(false)
-      stopRoomLoop()
+    if (changed) {
+      if (resolvedTab !== 'graph') {
+        stopReplay(false)
+      }
+      if (resolvedTab !== 'room') {
+        stopRoomReplay(false)
+        stopRoomLoop()
+      }
     }
     state.activeTab = resolvedTab
     if (changed) {
@@ -2779,12 +3118,15 @@ function initPanel(): void {
 
   const resetSwarmScopedUi = (): void => {
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
     closeLightbox()
     state.replayStepIndex = null
+    state.roomReplayStepIndex = null
     state.roomSelectedAgent = null
     roomLastSyncedSwarmId = null
     roomLastLiveSeq = 0
+    roomSeenParallelKeys.clear()
     state.screenshots.clear()
     state.expandedThreadIds.clear()
     state.expandedMember = null
@@ -2995,6 +3337,7 @@ function initPanel(): void {
     state.membersSearchQuery = ''
     dom.membersSearchInput.value = ''
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
     state.activeTab = 'members'
     state.expandedMember = target.name
@@ -3044,6 +3387,7 @@ function initPanel(): void {
     }
 
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
     state.activeTab = 'board'
     render()
@@ -3058,6 +3402,7 @@ function initPanel(): void {
     state.searchQuery = ''
     dom.boardSearchInput.value = ''
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
     state.activeTab = 'board'
     render()
@@ -3072,6 +3417,7 @@ function initPanel(): void {
     state.searchQuery = ''
     dom.boardSearchInput.value = ''
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
     state.activeTab = 'board'
     render()
@@ -3175,19 +3521,24 @@ function initPanel(): void {
     }
   }
 
-  // ---- Room 2D Canvas Engine (lives inside Graph -> Room) ----
+  // ---- Room 2D Canvas Engine (top-level Room tab) ----
+
+  const getRoomEvents = (swarm: SwarmDetail): BoardMessage[] =>
+    isParallelRun(swarm)
+      ? buildParallelReplayEvents(swarm.members, swarm.plan)
+      : [...swarm.messages].sort((a, b) => a.seq - b.seq)
 
   const resizeRoomCanvasIfNeeded = (): void => {
-    const rect = dom.graphRoomCanvas.getBoundingClientRect()
+    const rect = dom.roomCanvas.getBoundingClientRect()
     const cssW = Math.max(240, Math.round(rect.width || 360))
     const cssH = Math.max(220, Math.round(rect.height || 290))
     const dpr = Math.min(2, window.devicePixelRatio || 1)
     const targetW = Math.round(cssW * dpr)
     const targetH = Math.round(cssH * dpr)
 
-    if (dom.graphRoomCanvas.width !== targetW || dom.graphRoomCanvas.height !== targetH) {
-      dom.graphRoomCanvas.width = targetW
-      dom.graphRoomCanvas.height = targetH
+    if (dom.roomCanvas.width !== targetW || dom.roomCanvas.height !== targetH) {
+      dom.roomCanvas.width = targetW
+      dom.roomCanvas.height = targetH
     }
     roomCanvasCssW = cssW
     roomCanvasCssH = cssH
@@ -3197,7 +3548,7 @@ function initPanel(): void {
   const renderRoomFooter = (): void => {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) {
-      dom.graphRoomFooter.innerHTML = ''
+      dom.roomFooter.innerHTML = ''
       return
     }
     const isParallel = isParallelRun(swarm)
@@ -3205,30 +3556,48 @@ function initPanel(): void {
     const speaker = selected ?? (roomSim.getLastSpeakerName() ? roomSim.getActor(roomSim.getLastSpeakerName()!) : null)
 
     if (!speaker) {
-      dom.graphRoomFooter.innerHTML = isParallel
-        ? '<span class="room-footer-text">Click an agent to inspect its brief or open Live Transcript.</span>'
-        : '<span class="room-footer-text">Click a bee to inspect or press Play to replay.</span>'
+      dom.roomFooter.innerHTML = isParallel
+        ? '<span class="room-footer-text">Click a bee to inspect or press ▶ to watch Orchestrator dispatch &amp; collect.</span>'
+        : '<span class="room-footer-text">Click a bee to inspect or press ▶ to replay @mention walks.</span>'
       return
     }
 
     const memberRec = swarm.members.find((m) => m.name.toLowerCase() === speaker.name.toLowerCase())
     const modelTag = memberRec ? formatModelLabel(memberRec.model) : formatModelLabel(speaker.model)
+    const phaseCategory = memberRec
+      ? classifyMemberPhase(memberRec)
+      : speaker.killed || speaker.phase === 'stopped' || speaker.phase === 'killed'
+        ? 'done'
+        : speaker.phase === 'working' || speaker.phase === 'running'
+          ? 'working'
+          : speaker.phase === 'waiting'
+            ? 'waiting'
+            : 'unknown'
+    const statusLabel =
+      phaseCategory === 'working'
+        ? 'Working'
+        : phaseCategory === 'waiting'
+          ? 'Waiting'
+          : phaseCategory === 'done'
+            ? isParallel
+              ? 'Done'
+              : 'Retired'
+            : ''
     const lastMsg = speaker.lastMessage
     const brief = memberRec?.taskBrief?.trim() || getPlanTaskSafe(swarm.plan, speaker.name)
-    const snippet = isParallel
-      ? [modelTag, brief || (speaker.killed ? 'done' : speaker.phase)].filter(Boolean).join(' · ')
+    const detail = isParallel
+      ? brief || (lastMsg ? summarizeBubbleText(lastMsg.text, 64) : '')
       : lastMsg
         ? `#${lastMsg.seq} · ${summarizeBubbleText(lastMsg.text, 64)}`
-        : [modelTag, brief || `${speaker.role || 'worker'} · ${speaker.killed ? 'retired' : speaker.phase}`]
-            .filter(Boolean)
-            .join(' · ')
+        : brief
+    const snippet = [modelTag, statusLabel, detail].filter(Boolean).join(' · ')
 
     const boardBtnHtml = isParallel
       ? ''
       : `<button type="button" class="mini-btn" data-room-board="${escapeHtml(speaker.name)}">Board</button>`
 
-    dom.graphRoomFooter.innerHTML = `
-      <span class="room-footer-text"><strong>@${escapeHtml(speaker.name)}</strong> ${escapeHtml(snippet)}</span>
+    dom.roomFooter.innerHTML = `
+      <span class="room-footer-text" title="@${escapeHtml(speaker.name)} ${escapeHtml(snippet)}"><strong>@${escapeHtml(speaker.name)}</strong>${snippet ? ` · ${escapeHtml(snippet)}` : ''}</span>
       <span class="room-footer-actions">
         ${boardBtnHtml}
         <button type="button" class="mini-btn" data-room-member="${escapeHtml(speaker.name)}">Transcript</button>
@@ -3237,7 +3606,7 @@ function initPanel(): void {
   }
 
   const drawRoomFrame = (): void => {
-    const ctx = dom.graphRoomCanvas.getContext('2d')
+    const ctx = dom.roomCanvas.getContext('2d')
     if (!ctx) return
     resizeRoomCanvasIfNeeded()
 
@@ -3361,7 +3730,9 @@ function initPanel(): void {
             ? 'rgba(248, 113, 113, 0.65)'
             : link.kind === 'stall'
               ? 'rgba(251, 191, 36, 0.65)'
-              : 'rgba(96, 165, 250, 0.65)'
+              : link.kind === 'done'
+                ? 'rgba(74, 222, 128, 0.7)'
+                : 'rgba(96, 165, 250, 0.65)'
         ctx.lineWidth = 1.5
         ctx.setLineDash([4, 3])
         ctx.beginPath()
@@ -3464,14 +3835,8 @@ function initPanel(): void {
     ctx.restore()
   }
 
-  const shouldKeepRoomRunning = (swarm: SwarmDetail): boolean => {
-    if (state.replayPlaying || !roomSim.isIdle()) return true
-    if (!swarm.isActive) return false
-    if (isParallelRun(swarm)) {
-      return swarm.members.some((m) => isMemberWorking(m))
-    }
-    return true
-  }
+  const shouldKeepRoomRunning = (swarm: SwarmDetail): boolean =>
+    swarm.isActive || state.roomReplayPlaying || !roomSim.isIdle()
 
   const kickRoomLoop = (): void => {
     if (!isRoomActiveView()) {
@@ -3516,20 +3881,49 @@ function initPanel(): void {
   }
 
   const syncRoomWithSwarm = (swarm: SwarmDetail, triggerTailIfLive = true): void => {
+    const isParallel = isParallelRun(swarm)
+    const events = getRoomEvents(swarm)
     const switched = roomLastSyncedSwarmId !== swarm.swarmId
-    roomSim.syncSwarm(swarm)
+    const simSwarm = isParallel ? { ...swarm, messages: events } : swarm
+    roomSim.syncSwarm(simSwarm)
     roomLastSyncedSwarmId = swarm.swarmId
 
-    const sorted = [...swarm.messages].sort((a, b) => a.seq - b.seq)
-    const latestSeq = sorted.length > 0 ? sorted[sorted.length - 1].seq : 0
+    if (isParallel) {
+      const eventKey = (ev: BoardMessage): string =>
+        `${ev.kind}:${ev.agent}->${ev.mentions[0] ?? ''}`
 
+      if (switched) {
+        roomSeenParallelKeys.clear()
+        for (const ev of events) {
+          roomSeenParallelKeys.add(eventKey(ev))
+        }
+        if (swarm.isActive && events.length > 0 && state.roomReplayStepIndex === null) {
+          roomSim.triggerMessage(events[events.length - 1])
+        }
+      } else if (triggerTailIfLive && state.roomReplayStepIndex === null) {
+        const fresh: BoardMessage[] = []
+        for (const ev of events) {
+          const k = eventKey(ev)
+          if (!roomSeenParallelKeys.has(k)) {
+            roomSeenParallelKeys.add(k)
+            fresh.push(ev)
+          }
+        }
+        for (const ev of fresh.slice(-3)) {
+          roomSim.triggerMessage(ev)
+        }
+      }
+      return
+    }
+
+    const latestSeq = events.length > 0 ? events[events.length - 1].seq : 0
     if (switched) {
       roomLastLiveSeq = latestSeq
-      if (sorted.length > 0 && state.replayStepIndex === null) {
-        roomSim.triggerMessage(sorted[sorted.length - 1])
+      if (swarm.isActive && events.length > 0 && state.roomReplayStepIndex === null) {
+        roomSim.triggerMessage(events[events.length - 1])
       }
-    } else if (triggerTailIfLive && state.replayStepIndex === null && latestSeq > roomLastLiveSeq) {
-      const fresh = sorted.filter((m) => m.seq > roomLastLiveSeq).slice(-3)
+    } else if (triggerTailIfLive && state.roomReplayStepIndex === null && latestSeq > roomLastLiveSeq) {
+      const fresh = events.filter((m) => m.seq > roomLastLiveSeq).slice(-3)
       for (const msg of fresh) {
         roomSim.triggerMessage(msg)
       }
@@ -3537,7 +3931,7 @@ function initPanel(): void {
     }
   }
 
-  // ---- Replay Helpers (unified for Hive | Mentions | Room) ----
+  // ---- Replay Helpers (Graph: Hive | Mentions in Swarm mode) ----
 
   const resolveReplayState = (
     swarm: SwarmDetail
@@ -3565,7 +3959,7 @@ function initPanel(): void {
     return { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, cutoffSeq, currentMsg, lastSeq }
   }
 
-  const stepReplayTo = (nextIndex: number | null, resetDesks = false): void => {
+  const stepReplayTo = (nextIndex: number | null): void => {
     const swarm = state.snapshot?.activeSwarm
     if (!swarm) return
     const sorted = [...swarm.messages].sort((a, b) => a.seq - b.seq)
@@ -3575,18 +3969,6 @@ function initPanel(): void {
       state.replayStepIndex = null
     } else {
       state.replayStepIndex = Math.max(0, nextIndex)
-    }
-
-    if (state.graphMode === 'room') {
-      syncRoomWithSwarm(swarm, false)
-      if (resetDesks) {
-        roomSim.resetPositionsToDesks()
-      }
-      const idx = state.replayStepIndex === null ? sorted.length - 1 : state.replayStepIndex
-      const msg = sorted[idx]
-      if (msg) {
-        roomSim.triggerMessage(msg)
-      }
     }
 
     renderGraph(swarm)
@@ -3616,13 +3998,9 @@ function initPanel(): void {
       if (nextIdx >= msgs.length - 1) {
         state.replayStepIndex = null
         stopReplay(false)
-        if (state.graphMode === 'room') {
-          syncRoomWithSwarm(currentSwarm, false)
-          roomSim.triggerMessage(msgs[msgs.length - 1])
-        }
         renderGraph(currentSwarm)
       } else {
-        stepReplayTo(nextIdx, false)
+        stepReplayTo(nextIdx)
       }
     }, intervalMs)
   }
@@ -3642,11 +4020,132 @@ function initPanel(): void {
     const restarting = state.replayStepIndex === null || state.replayStepIndex >= lastIdx
     state.replayPlaying = true
     if (restarting) {
-      stepReplayTo(0, true)
+      stepReplayTo(0)
     } else {
       renderGraph(swarm)
     }
     restartReplayInterval()
+  }
+
+  // ---- Replay Helpers (Room Tab: Swarm & Parallel choreography) ----
+
+  const resolveRoomReplayState = (
+    swarm: SwarmDetail
+  ): {
+    events: BoardMessage[]
+    hasSteps: boolean
+    hasReplay: boolean
+    isPinnedLive: boolean
+    effectiveIdx: number
+    currentEvent: BoardMessage | null
+    lastSeq: number | null
+  } => {
+    const events = getRoomEvents(swarm)
+    const hasSteps = events.length > 0
+    const hasReplay = events.length >= 2
+    const lastIdx = events.length - 1
+    const isPinnedLive = !hasSteps || state.roomReplayStepIndex === null
+    const effectiveIdx = hasSteps
+      ? isPinnedLive
+        ? lastIdx
+        : Math.max(0, Math.min(lastIdx, state.roomReplayStepIndex ?? lastIdx))
+      : 0
+    const currentEvent = hasSteps ? events[effectiveIdx] : null
+    const lastSeq = hasSteps ? events[lastIdx].seq : null
+    return { events, hasSteps, hasReplay, isPinnedLive, effectiveIdx, currentEvent, lastSeq }
+  }
+
+  const stepRoomReplayTo = (nextIndex: number | null, resetDesks = false): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const events = getRoomEvents(swarm)
+    if (events.length === 0) return
+
+    if (nextIndex === null || nextIndex >= events.length - 1) {
+      state.roomReplayStepIndex = null
+    } else {
+      state.roomReplayStepIndex = Math.max(0, nextIndex)
+    }
+
+    syncRoomWithSwarm(swarm, false)
+    if (resetDesks) {
+      roomSim.resetPositionsToDesks()
+    }
+    const idx = state.roomReplayStepIndex === null ? events.length - 1 : state.roomReplayStepIndex
+    const ev = events[idx]
+    if (ev) {
+      roomSim.triggerMessage(ev)
+    }
+
+    renderRoom(swarm)
+  }
+
+  const restartRoomReplayInterval = (): void => {
+    if (roomReplayTimer !== null) {
+      clearInterval(roomReplayTimer)
+      roomReplayTimer = null
+    }
+    if (!state.roomReplayPlaying) return
+
+    const intervalMs = REPLAY_INTERVAL_MS[state.roomReplaySpeed]
+    roomReplayTimer = setInterval(() => {
+      const currentSwarm = state.snapshot?.activeSwarm
+      if (!currentSwarm || state.activeTab !== 'room') {
+        stopRoomReplay(false)
+        return
+      }
+      const events = getRoomEvents(currentSwarm)
+      if (events.length < 2) {
+        stopRoomReplay(false)
+        renderRoom(currentSwarm)
+        return
+      }
+      const nextIdx = (state.roomReplayStepIndex ?? 0) + 1
+      if (nextIdx >= events.length - 1) {
+        state.roomReplayStepIndex = null
+        stopRoomReplay(false)
+        syncRoomWithSwarm(currentSwarm, false)
+        roomSim.triggerMessage(events[events.length - 1])
+        renderRoom(currentSwarm)
+      } else {
+        stepRoomReplayTo(nextIdx, false)
+      }
+    }, intervalMs)
+  }
+
+  const toggleRoomReplayPlay = (): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const events = getRoomEvents(swarm)
+    if (events.length === 0) return
+
+    if (state.roomReplayPlaying) {
+      stopRoomReplay(true)
+      return
+    }
+
+    if (events.length === 1) {
+      syncRoomWithSwarm(swarm, false)
+      roomSim.resetPositionsToDesks()
+      roomSim.triggerMessage(events[0])
+      renderRoom(swarm)
+      return
+    }
+
+    const lastIdx = events.length - 1
+    const restarting = state.roomReplayStepIndex === null || state.roomReplayStepIndex >= lastIdx
+    state.roomReplayPlaying = true
+    if (restarting) {
+      stepRoomReplayTo(0, true)
+    } else {
+      const current = events[state.roomReplayStepIndex ?? 0]
+      if (current) {
+        syncRoomWithSwarm(swarm, false)
+        roomSim.triggerMessage(current)
+      }
+      renderRoom(swarm)
+    }
+    restartRoomReplayInterval()
   }
 
   // ---- Static Shell Events ----
@@ -3703,6 +4202,7 @@ function initPanel(): void {
   dom.tabBoardBtn.addEventListener('click', () => setActiveTab('board'))
   dom.tabMembersBtn.addEventListener('click', () => setActiveTab('members'))
   dom.tabGraphBtn.addEventListener('click', () => setActiveTab('graph'))
+  dom.tabRoomBtn.addEventListener('click', () => setActiveTab('room'))
 
   dom.tabsBar.addEventListener('keydown', (event) => {
     const visibleTabs = getVisibleTabs(state.snapshot?.activeSwarm ?? null)
@@ -3785,6 +4285,9 @@ function initPanel(): void {
     } else if (event.key === '4' && visibleTabs[3]) {
       event.preventDefault()
       setActiveTab(visibleTabs[3])
+    } else if (event.key === '5' && visibleTabs[4]) {
+      event.preventDefault()
+      setActiveTab(visibleTabs[4])
     } else if (event.key === '/') {
       event.preventDefault()
       if (isParallelRun(state.snapshot.activeSwarm) || state.activeTab === 'members') {
@@ -3802,6 +4305,7 @@ function initPanel(): void {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopReplay(false)
+      stopRoomReplay(false)
       stopRoomLoop()
     } else if (isRoomActiveView()) {
       kickRoomLoop()
@@ -3816,11 +4320,13 @@ function initPanel(): void {
 
   window.addEventListener('pagehide', () => {
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
   })
 
   window.addEventListener('beforeunload', () => {
     stopReplay(false)
+    stopRoomReplay(false)
     stopRoomLoop()
   })
 
@@ -4120,10 +4626,10 @@ function initPanel(): void {
     }
   })
 
-  // Graph events (Replay + Hive | Mentions | Room)
+  // Graph events (Swarm: Replay + Hive | Mentions; Parallel: Fan-out)
   dom.graphReplayStartBtn.addEventListener('click', () => {
     stopReplay(false)
-    stepReplayTo(0, true)
+    stepReplayTo(0)
   })
 
   dom.graphReplayPrevBtn.addEventListener('click', () => {
@@ -4131,7 +4637,7 @@ function initPanel(): void {
     if (!swarm) return
     stopReplay(false)
     const { effectiveIdx } = resolveReplayState(swarm)
-    stepReplayTo(Math.max(0, effectiveIdx - 1), false)
+    stepReplayTo(Math.max(0, effectiveIdx - 1))
   })
 
   dom.graphReplayPlayBtn.addEventListener('click', () => {
@@ -4144,7 +4650,7 @@ function initPanel(): void {
     stopReplay(false)
     const { effectiveIdx, sortedMsgs } = resolveReplayState(swarm)
     const next = effectiveIdx + 1
-    stepReplayTo(next >= sortedMsgs.length - 1 ? null : next, false)
+    stepReplayTo(next >= sortedMsgs.length - 1 ? null : next)
   })
 
   dom.graphReplaySlider.addEventListener('input', () => {
@@ -4153,12 +4659,12 @@ function initPanel(): void {
     const idx = Number.parseInt(dom.graphReplaySlider.value, 10)
     if (!Number.isSafeInteger(idx)) return
     stopReplay(false)
-    stepReplayTo(idx, false)
+    stepReplayTo(idx)
   })
 
   dom.graphReplayLiveBtn.addEventListener('click', () => {
     stopReplay(false)
-    stepReplayTo(null, false)
+    stepReplayTo(null)
   })
 
   dom.graphSpeedSelect.addEventListener('change', () => {
@@ -4171,9 +4677,6 @@ function initPanel(): void {
 
   const setGraphMode = (mode: GraphMode): void => {
     if (state.graphMode === mode) return
-    if (mode !== 'room') {
-      stopRoomLoop()
-    }
     state.graphMode = mode
     state.lastGraphSvgSignature = ''
     const swarm = state.snapshot?.activeSwarm
@@ -4184,7 +4687,6 @@ function initPanel(): void {
 
   dom.graphModeHiveBtn.addEventListener('click', () => setGraphMode('hive'))
   dom.graphModeMentionsBtn.addEventListener('click', () => setGraphMode('mentions'))
-  dom.graphModeRoomBtn.addEventListener('click', () => setGraphMode('room'))
 
   dom.graphCaption.addEventListener('click', () => {
     const seqRaw = dom.graphCaption.dataset.seq
@@ -4215,8 +4717,72 @@ function initPanel(): void {
     }
   })
 
-  dom.graphRoomCanvas.addEventListener('click', (event) => {
-    const rect = dom.graphRoomCanvas.getBoundingClientRect()
+  // Room tab events (top-level 2D Stage + Replay for Swarm & Parallel)
+  dom.roomReplayStartBtn.addEventListener('click', () => {
+    stopRoomReplay(false)
+    stepRoomReplayTo(0, true)
+  })
+
+  dom.roomReplayPrevBtn.addEventListener('click', () => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    stopRoomReplay(false)
+    const { effectiveIdx } = resolveRoomReplayState(swarm)
+    stepRoomReplayTo(Math.max(0, effectiveIdx - 1), false)
+  })
+
+  dom.roomReplayPlayBtn.addEventListener('click', () => {
+    toggleRoomReplayPlay()
+  })
+
+  dom.roomReplayNextBtn.addEventListener('click', () => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    stopRoomReplay(false)
+    const { effectiveIdx, events } = resolveRoomReplayState(swarm)
+    const next = effectiveIdx + 1
+    stepRoomReplayTo(next >= events.length - 1 ? null : next, false)
+  })
+
+  dom.roomReplaySlider.addEventListener('input', () => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const idx = Number.parseInt(dom.roomReplaySlider.value, 10)
+    if (!Number.isSafeInteger(idx)) return
+    stopRoomReplay(false)
+    stepRoomReplayTo(idx, false)
+  })
+
+  dom.roomReplayLiveBtn.addEventListener('click', () => {
+    stopRoomReplay(false)
+    stepRoomReplayTo(null, false)
+  })
+
+  dom.roomSpeedSelect.addEventListener('change', () => {
+    const val = Number.parseInt(dom.roomSpeedSelect.value, 10)
+    state.roomReplaySpeed = val === 2 || val === 4 ? val : 1
+    if (state.roomReplayPlaying) {
+      restartRoomReplayInterval()
+    }
+  })
+
+  dom.roomCaption.addEventListener('click', () => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    if (isParallelRun(swarm)) {
+      const targetMember = dom.roomCaption.dataset.member
+      if (targetMember) jumpToMember(targetMember)
+      return
+    }
+    const seqRaw = dom.roomCaption.dataset.seq
+    const seq = seqRaw ? Number.parseInt(seqRaw, 10) : 0
+    if (Number.isSafeInteger(seq) && seq > 0) {
+      jumpToBoardSeq(seq)
+    }
+  })
+
+  dom.roomCanvas.addEventListener('click', (event) => {
+    const rect = dom.roomCanvas.getBoundingClientRect()
     const layout = roomSim.getLayout()
     const scaleX = rect.width > 0 ? layout.width / rect.width : 1
     const scaleY = rect.height > 0 ? layout.height / rect.height : 1
@@ -4228,7 +4794,7 @@ function initPanel(): void {
     renderRoomFooter()
   })
 
-  dom.graphRoomFooter.addEventListener('click', (event) => {
+  dom.roomFooter.addEventListener('click', (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
     const boardBtn = target.closest('[data-room-board]')
@@ -4286,9 +4852,11 @@ function initPanel(): void {
       dom.titleText.textContent = title
       dom.titleBtn.title = title
       dom.runKindTag.className = `run-kind-tag ${isParallel ? 'is-parallel' : 'is-swarm'}`
-      dom.runKindTag.textContent = isParallel ? 'Parallel' : 'Swarm'
+      dom.runKindTag.innerHTML = isParallel
+        ? `${SVG_KIND_PARALLEL}<span>Parallel</span>`
+        : `${SVG_KIND_SWARM}<span>Swarm</span>`
       dom.runKindTag.title = isParallel
-        ? 'Parallel subagents (no board discussion)'
+        ? 'Independent parallel subagents (Orchestrator fan-out)'
         : 'Collaborative Swarm (shared message board)'
 
       const isFinished = !active.isActive && snap.isRecentlyFinished
@@ -4298,6 +4866,7 @@ function initPanel(): void {
       dom.tabsBar.classList.remove('is-hidden')
       dom.tabBoardBtn.classList.toggle('is-hidden', isParallel)
       dom.tabMembersLabel.textContent = isParallel ? 'Agents' : 'Members'
+      dom.tabGraphLabel.textContent = isParallel ? 'Fan-out' : 'Graph'
       dom.membersSearchInput.placeholder = isParallel ? 'Search agents' : 'Search members'
       dom.membersSearchInput.setAttribute('aria-label', isParallel ? 'Search agents' : 'Search members')
 
@@ -4326,9 +4895,9 @@ function initPanel(): void {
       const wsName = snap.workspace.displayName
       dom.titleText.textContent = wsName ? wsName : 'AgY Swarm'
       dom.titleBtn.title = dom.titleText.textContent
-      dom.runKindTag.className = 'run-kind-tag is-normal'
-      dom.runKindTag.textContent = 'Normal'
-      dom.runKindTag.title = 'Single-agent chat (no active Swarm or parallel subagents)'
+      dom.runKindTag.className = 'run-kind-tag is-solo'
+      dom.runKindTag.innerHTML = `${SVG_KIND_SOLO}<span>Solo</span>`
+      dom.runKindTag.title = 'Solo chat (no active Swarm or parallel subagents)'
       dom.statusIndicator.className = 'header-status'
       dom.statusText.textContent = 'Idle'
       dom.tabsBar.classList.add('is-hidden')
@@ -4373,8 +4942,8 @@ function initPanel(): void {
       const title = item.title || item.swarmId
       const parallel = isParallelRun(item)
       const kindPill = parallel
-        ? '<span class="run-kind-pill is-parallel">Parallel</span>'
-        : '<span class="run-kind-pill is-swarm">Swarm</span>'
+        ? `<span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>`
+        : `<span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>`
       const meta = parallel
         ? item.isActive
           ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
@@ -4492,13 +5061,10 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName?.trim() || ''
-    const title = wsName
-      ? `No active runs in "${escapeHtml(wsName)}"`
-      : 'No active Swarm or parallel agents'
-    const sub =
-      wsSwarms.length > 0
-        ? 'Pick a past run below, start a /swarm, or launch parallel subagents.'
-        : 'Start a /swarm or launch parallel subagents to monitor them here.'
+    const title = 'Solo chat'
+    const sub = wsName
+      ? `No active Swarm or parallel subagents in "${escapeHtml(wsName)}".`
+      : 'No active Swarm or parallel subagents.'
 
     dom.emptyHero.innerHTML = `
       <div class="empty-hero">
@@ -4513,8 +5079,8 @@ function initPanel(): void {
     const renderRow = (item: SwarmSummaryItem): string => {
       const parallel = isParallelRun(item)
       const kindPill = parallel
-        ? '<span class="run-kind-pill is-parallel">Parallel</span>'
-        : '<span class="run-kind-pill is-swarm">Swarm</span>'
+        ? `<span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>`
+        : `<span class="run-kind-pill is-swarm">${SVG_KIND_SWARM}<span>Swarm</span></span>`
       const countText = parallel
         ? item.isActive
           ? `${item.activeWorkerCount}/${item.totalWorkerCount} active`
@@ -5473,22 +6039,43 @@ function initPanel(): void {
     `
   }
 
-  // ---- Graph Tab (faithful to Print #4: Replay + Hive | Mentions | Room) ----
+  // ---- Graph / Fan-out Tab ----
+  // Swarm: Replay + [Hive | Mentions] (faithful to Print #4)
+  // Parallel: Dedicated 1->N Fan-out diagram (zero peer edges)
 
   function renderGraph(swarm: SwarmDetail): void {
     const isParallel = isParallelRun(swarm)
-    const { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, cutoffSeq, currentMsg, lastSeq } =
-      resolveReplayState(swarm)
-    const parallelNoBoard = isParallel && sortedMsgs.length === 0
+    stopRoomLoop()
 
-    if (parallelNoBoard && state.graphMode === 'mentions') {
-      state.graphMode = 'hive'
+    if (isParallel) {
+      dom.graphControls.classList.add('is-hidden')
+      dom.graphSvgHost.classList.add('is-fanout')
+
+      const fanoutSig = [
+        'fanout',
+        swarm.swarmId,
+        swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
+        swarm.members
+          .map(
+            (m) =>
+              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`
+          )
+          .join(';')
+      ].join('|')
+
+      if (fanoutSig === state.lastGraphSvgSignature) return
+      state.lastGraphSvgSignature = fanoutSig
+
+      const fanout = buildFanoutLayout(swarm.members, swarm.plan)
+      dom.graphSvgHost.innerHTML = buildFanoutMarkup(fanout)
+      return
     }
 
-    // Hide replay bar, speed selector, and Mentions toggle when parallel run has no board messages
-    dom.graphReplayRow.classList.toggle('is-hidden', parallelNoBoard)
-    dom.graphSpeedSelect.classList.toggle('is-hidden', parallelNoBoard)
-    dom.graphModeMentionsBtn.classList.toggle('is-hidden', parallelNoBoard)
+    dom.graphControls.classList.remove('is-hidden')
+    dom.graphSvgHost.classList.remove('is-fanout')
+
+    const { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, cutoffSeq, currentMsg, lastSeq } =
+      resolveReplayState(swarm)
 
     // Replay controls
     dom.graphReplayStartBtn.disabled = !hasReplay || effectiveIdx <= 0
@@ -5506,25 +6093,17 @@ function initPanel(): void {
     dom.graphSpeedSelect.value = String(state.replaySpeed)
 
     const totalPosts = sortedMsgs.length
-    if (parallelNoBoard) {
-      const workers = swarm.members.filter((m) => !isOrchestratorOrCoordinator(m))
-      const workingCount = workers.filter((m) => isMemberWorking(m)).length
-      const doneCount = workers.filter((m) => isMemberDone(m)).length
-      dom.graphPostsLabel.textContent = `Orchestrator · ${workingCount} working · ${doneCount} done`
-    } else {
-      dom.graphPostsLabel.textContent =
-        !isPinnedLive && currentMsg && lastSeq !== null
-          ? `#${currentMsg.seq} / #${lastSeq} · ${totalPosts} posts`
-          : `${totalPosts} ${totalPosts === 1 ? 'post' : 'posts'}`
-    }
+    dom.graphPostsLabel.textContent =
+      !isPinnedLive && currentMsg && lastSeq !== null
+        ? `#${currentMsg.seq} / #${lastSeq} · ${totalPosts} posts`
+        : `${totalPosts} ${totalPosts === 1 ? 'post' : 'posts'}`
 
-    // Segmented mode toggle
+    // Segmented mode toggle (Swarm: Hive | Mentions only)
     dom.graphModeHiveBtn.classList.toggle('is-active', state.graphMode === 'hive')
     dom.graphModeMentionsBtn.classList.toggle('is-active', state.graphMode === 'mentions')
-    dom.graphModeRoomBtn.classList.toggle('is-active', state.graphMode === 'room')
 
     // Step caption (when replaying)
-    if (!parallelNoBoard && !isPinnedLive && currentMsg) {
+    if (!isPinnedLive && currentMsg) {
       const preview = summarizeBubbleText(currentMsg.text, 76)
       dom.graphCaption.textContent = `#${currentMsg.seq} @${currentMsg.agent}: ${preview}`
       dom.graphCaption.dataset.seq = String(currentMsg.seq)
@@ -5533,18 +6112,6 @@ function initPanel(): void {
       dom.graphCaption.classList.add('is-hidden')
       delete dom.graphCaption.dataset.seq
     }
-
-    const isRoom = state.graphMode === 'room'
-    dom.graphSvgHost.classList.toggle('is-hidden', isRoom)
-    dom.graphRoomWrap.classList.toggle('is-hidden', !isRoom)
-
-    if (isRoom) {
-      syncRoomWithSwarm(swarm, true)
-      kickRoomLoop()
-      return
-    }
-
-    stopRoomLoop()
 
     const svgSig = [
       swarm.swarmId,
@@ -5563,18 +6130,191 @@ function initPanel(): void {
     state.lastGraphSvgSignature = svgSig
 
     if (state.graphMode === 'hive') {
-      const hive = buildHiveLayout(
-        swarm.plan,
-        swarm.members,
-        sortedMsgs,
-        cutoffSeq,
-        isParallel ? { isParallel: true } : undefined
-      )
-      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive, isParallel)
+      const hive = buildHiveLayout(swarm.plan, swarm.members, sortedMsgs, cutoffSeq)
+      dom.graphSvgHost.innerHTML = buildHiveSvgMarkup(hive, false)
     } else {
       const graph = buildHandoffGraph(swarm.members, sortedMsgs, cutoffSeq)
       dom.graphSvgHost.innerHTML = buildMentionsSvgMarkup(graph)
     }
+  }
+
+  function buildFanoutMarkup(fanout: FanoutLayout): string {
+    const { orchestrator, lanes } = fanout
+    const orchModelLabel = formatModelLabel(orchestrator.model)
+
+    const metaParts: string[] = []
+    if (orchestrator.workingCount > 0) {
+      metaParts.push(`<span class="is-working-num">${orchestrator.workingCount} working</span>`)
+    }
+    if (orchestrator.waitingCount > 0) {
+      metaParts.push(`${orchestrator.waitingCount} waiting`)
+    }
+    metaParts.push(`${orchestrator.doneCount}/${orchestrator.totalCount} done`)
+
+    const orchCardHtml = `
+      <button type="button" class="fanout-orch-card" data-graph-member="${escapeHtml(orchestrator.name)}" title="Inspect @${escapeHtml(orchestrator.name)}">
+        ${renderBeeAvatarSvg(orchestrator.name, 'coordinator', {
+          size: 30,
+          activeDot: orchestrator.workingCount > 0
+        })}
+        <div class="fanout-orch-body">
+          <div class="fanout-orch-head">
+            <span class="fanout-orch-title">Orchestrator</span>
+            ${orchModelLabel ? `<span class="model-badge" title="${escapeHtml(orchModelLabel)}">${escapeHtml(orchModelLabel)}</span>` : ''}
+          </div>
+          <div class="fanout-orch-meta">${metaParts.join(' · ')}</div>
+        </div>
+      </button>
+    `
+
+    if (lanes.length === 0) {
+      return `
+        <div class="fanout-stage">
+          ${orchCardHtml}
+          <div class="muted-note" style="text-align:center;margin-top:8px;">No parallel subagents recorded yet.</div>
+          <div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>
+        </div>
+      `
+    }
+
+    // Hub-and-spoke SVG fan-out branches descending from Orchestrator to each independent lane
+    const branchLanes = lanes.slice(0, 12)
+    const count = branchLanes.length
+    const rootX = 140
+    const branchesSvg = branchLanes
+      .map((lane, idx) => {
+        const endX = count === 1 ? rootX : Math.round((24 + (232 * idx) / (count - 1)) * 10) / 10
+        const d =
+          count === 1
+            ? `M ${rootX} 2 L ${rootX} 31`
+            : `M ${rootX} 2 C ${rootX} 18, ${endX} 14, ${endX} 31`
+        const dotColor =
+          lane.phaseCategory === 'working'
+            ? 'var(--agy-blue)'
+            : lane.phaseCategory === 'done'
+              ? 'var(--agy-green)'
+              : lane.phaseCategory === 'waiting'
+                ? 'var(--agy-amber)'
+                : 'var(--agy-muted)'
+        return `
+          <path class="fanout-branch is-${lane.phaseCategory}" d="${d}" />
+          <circle cx="${endX}" cy="31" r="2.4" fill="${dotColor}" />
+        `
+      })
+      .join('')
+
+    const connectorsHtml = `
+      <svg class="fanout-connectors" viewBox="0 0 280 34" preserveAspectRatio="none" aria-hidden="true">
+        <circle cx="${rootX}" cy="2.5" r="2.6" fill="var(--agy-amber)" />
+        ${branchesSvg}
+      </svg>
+    `
+
+    const lanesHtml = lanes
+      .map((lane) => {
+        const isWorking = lane.phaseCategory === 'working'
+        const isDone = lane.phaseCategory === 'done'
+        const statusLabel = isWorking
+          ? 'Working'
+          : lane.phaseCategory === 'waiting'
+            ? 'Waiting'
+            : isDone
+              ? 'Done'
+              : 'Idle'
+        const modelLabel = formatModelLabel(lane.model)
+        const briefText = lane.brief || ''
+        return `
+          <button type="button" class="fanout-lane-card is-${lane.phaseCategory}" data-graph-member="${escapeHtml(lane.name)}" title="Open Live Transcript for @${escapeHtml(lane.name)}">
+            <div class="fanout-lane-head">
+              ${renderBeeAvatarSvg(lane.name, lane.role, {
+                size: 22,
+                retired: isDone,
+                activeDot: isWorking
+              })}
+              <span class="fanout-lane-name">@${escapeHtml(lane.name)}</span>
+              <span class="fanout-status-badge is-${lane.phaseCategory}">${statusLabel}</span>
+            </div>
+            ${modelLabel ? `<div class="fanout-lane-subrow"><span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span></div>` : ''}
+            ${briefText ? `<div class="fanout-lane-brief">${escapeHtml(briefText)}</div>` : ''}
+          </button>
+        `
+      })
+      .join('')
+
+    return `
+      <div class="fanout-stage">
+        ${orchCardHtml}
+        ${connectorsHtml}
+        <div class="fanout-lanes">${lanesHtml}</div>
+        <div class="fanout-legend">Independent fan-out · subagents report only to the Orchestrator (no peer discussion)</div>
+      </div>
+    `
+  }
+
+  // ---- Top-Level Room Tab (2D Studio with Replay for Swarm & Parallel) ----
+
+  function renderRoom(swarm: SwarmDetail): void {
+    const isParallel = isParallelRun(swarm)
+    const { events, hasSteps, hasReplay, isPinnedLive, effectiveIdx, currentEvent, lastSeq } =
+      resolveRoomReplayState(swarm)
+
+    dom.roomReplayStartBtn.disabled = !hasReplay || effectiveIdx <= 0
+    dom.roomReplayPrevBtn.disabled = !hasReplay || effectiveIdx <= 0
+    dom.roomReplayPlayBtn.disabled = !hasSteps
+    dom.roomReplayPlayBtn.textContent = state.roomReplayPlaying ? '⏸' : '▶'
+    dom.roomReplayNextBtn.disabled = !hasReplay || isPinnedLive || effectiveIdx >= events.length - 1
+    dom.roomReplaySlider.disabled = !hasReplay
+    dom.roomReplaySlider.min = '0'
+    dom.roomReplaySlider.max = String(Math.max(0, events.length - 1))
+    if (document.activeElement !== dom.roomReplaySlider || state.roomReplayPlaying || isPinnedLive) {
+      dom.roomReplaySlider.value = String(effectiveIdx)
+    }
+    dom.roomSpeedSelect.disabled = !hasReplay
+    dom.roomSpeedSelect.value = String(state.roomReplaySpeed)
+    dom.roomReplayLiveBtn.setAttribute('aria-pressed', isPinnedLive ? 'true' : 'false')
+
+    dom.roomModeSubtitle.textContent = isParallel
+      ? 'Parallel Delegation Studio · Orchestrator dispatches briefs and collects results (isolated agents)'
+      : 'Collaborative Swarm Room · agents walk between desks to debate (@mentions)'
+
+    if (!hasSteps) {
+      dom.roomStepLabel.textContent = '0 steps'
+    } else if (!isPinnedLive && currentEvent && lastSeq !== null) {
+      dom.roomStepLabel.textContent = `#${currentEvent.seq} / #${lastSeq}`
+    } else {
+      dom.roomStepLabel.textContent = isParallel
+        ? `${events.length} ${events.length === 1 ? 'step' : 'steps'}`
+        : `${events.length} ${events.length === 1 ? 'post' : 'posts'}`
+    }
+
+    if (!isPinnedLive && currentEvent) {
+      const preview = summarizeBubbleText(currentEvent.text, 72)
+      const targetMention = currentEvent.mentions[0]
+      if (isParallel) {
+        const direction =
+          currentEvent.kind === 'brief' && targetMention
+            ? `@orchestrator → @${targetMention}`
+            : `@${currentEvent.agent} → @orchestrator`
+        dom.roomCaption.textContent = `#${currentEvent.seq} ${direction}: ${preview}`
+        dom.roomCaption.dataset.member =
+          currentEvent.kind === 'brief' && targetMention ? targetMention : currentEvent.agent
+        dom.roomCaption.title = 'Click to open agent Live Transcript'
+        delete dom.roomCaption.dataset.seq
+      } else {
+        dom.roomCaption.textContent = `#${currentEvent.seq} @${currentEvent.agent}: ${preview}`
+        dom.roomCaption.dataset.seq = String(currentEvent.seq)
+        dom.roomCaption.title = 'Click to jump to this post on Board'
+        delete dom.roomCaption.dataset.member
+      }
+      dom.roomCaption.classList.remove('is-hidden')
+    } else {
+      dom.roomCaption.classList.add('is-hidden')
+      delete dom.roomCaption.dataset.seq
+      delete dom.roomCaption.dataset.member
+    }
+
+    syncRoomWithSwarm(swarm, true)
+    kickRoomLoop()
   }
 
   function buildHiveCellMembersSvg(cell: HiveHexCell): string {
@@ -5830,8 +6570,9 @@ function initPanel(): void {
     dom.boardView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'board')
     dom.membersView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'members')
     dom.graphView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'graph')
+    dom.roomView.classList.toggle('is-hidden', !activeSwarm || state.activeTab !== 'room')
 
-    if (!activeSwarm || state.activeTab !== 'graph') {
+    if (!activeSwarm || state.activeTab !== 'room') {
       stopRoomLoop()
     }
 
@@ -5859,8 +6600,10 @@ function initPanel(): void {
       didAutoScroll = renderBoardMessages(switchedSwarm || switchedTab || wasNearBottom)
     } else if (state.activeTab === 'members') {
       renderMembers()
-    } else {
+    } else if (state.activeTab === 'graph') {
       renderGraph(activeSwarm)
+    } else {
+      renderRoom(activeSwarm)
     }
 
     if (switchedSwarm || switchedTab) {

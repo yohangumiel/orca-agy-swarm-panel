@@ -122,7 +122,14 @@ function hashName(name: string): number {
 }
 
 function isCoordinatorRole(member: { role: string; name: string }): boolean {
-  return member.role.toLowerCase() === 'coordinator' || member.name.toLowerCase() === 'coordinator'
+  const roleLower = member.role.toLowerCase()
+  const nameLower = member.name.toLowerCase()
+  return (
+    roleLower === 'coordinator' ||
+    roleLower === 'orchestrator' ||
+    nameLower === 'coordinator' ||
+    nameLower === 'orchestrator'
+  )
 }
 
 /** Picks a distinct pixel-art color palette by role and model family. */
@@ -483,7 +490,7 @@ export class StageSimulation {
         memberList.push({
           name: msg.agent,
           conversationId: '',
-          role: lower === 'coordinator' ? 'coordinator' : 'worker',
+          role: lower === 'coordinator' || lower === 'orchestrator' ? 'coordinator' : 'worker',
           phase: 'unknown',
           wakeMode: '',
           model: '',
@@ -625,10 +632,11 @@ export class StageSimulation {
     let sender = this.getActor(msg.agent)
     if (!sender) {
       // Dynamically add unknown speaker so no board event is ever dropped.
+      const lowerAgent = msg.agent.toLowerCase()
       const synthetic: SwarmMember = {
         name: msg.agent,
         conversationId: '',
-        role: msg.agent.toLowerCase() === 'coordinator' ? 'coordinator' : 'worker',
+        role: lowerAgent === 'coordinator' || lowerAgent === 'orchestrator' ? 'coordinator' : 'worker',
         phase: 'working',
         wakeMode: '',
         model: '',

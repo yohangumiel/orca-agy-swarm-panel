@@ -1,5 +1,6 @@
 import { assert, describe, test } from 'orca/testing'
 import type { BoardMessage, SwarmDetail, SwarmMember } from './protocol'
+import { buildParallelReplayEvents } from './panel-format'
 import {
   computeStageLayout,
   pickActorPalette,
@@ -293,5 +294,54 @@ describe('stage-sim: StageSimulation physics, speech bubbles, idle & hit-testing
 
     const miss = sim.hitTestActor(5, 5, 10)
     assert.equal(miss, null)
+  })
+
+  test('parallel replay events move strictly between orchestrator and each worker (never worker->worker) and settle idle after TTL', () => {
+    const members: SwarmMember[] = [
+      makeMember('orchestrator', { role: 'coordinator', phase: 'stopped' }),
+      makeMember('worker-a', { role: 'subagent', phase: 'stopped', taskBrief: 'Audit SQL' }),
+      makeMember('worker-b', { role: 'subagent', phase: 'killed', killed: true, taskBrief: 'Check UI' })
+    ]
+    const events = buildParallelReplayEvents(members, null)
+    assert.equal(events.length, 4)
+
+    const sim = new StageSimulation(640, 420)
+    sim.syncSwarm({
+      ...makeSwarm(members, events, 'parallel-stage-1'),
+      runKind: 'parallel',
+      isActive: false
+    })
+
+    const orch = sim.getActor('orchestrator')
+    assert.ok(orch, 'orchestrator actor should exist')
+    assert.equal(orch.isCoordinator, true)
+    assert.equal(orch.homeX, sim.getLayout().boardX)
+
+    for (const ev of events) {
+      sim.triggerMessage(ev)
+      const sender = sim.getActor(ev.agent)!
+      const link = sim.getActiveLink()
+      assert.ok(link !== null)
+
+      if (ev.kind === 'brief') {
+        assert.equal(ev.agent, 'orchestrator')
+        assert.notEqual(sender.visitingTarget, 'orchestrator')
+        assert.equal(sender.visitingTarget, ev.mentions[0])
+        assert.equal(link.from, 'orchestrator')
+        assert.equal(link.to, ev.mentions[0])
+      } else {
+        assert.notEqual(ev.agent, 'orchestrator')
+        assert.equal(sender.visitingTarget, 'orchestrator')
+        assert.equal(link.from, ev.agent)
+        assert.equal(link.to, 'orchestrator')
+      }
+
+      assert.equal(sim.isIdle(), false)
+      sim.step(600)
+    }
+
+    // Advance beyond visit duration + bubble TTL + walk home so all actors settle idle (0% CPU)
+    sim.step(STAGE_VISIT_DURATION_MS + STAGE_BUBBLE_TTL_MS + 8000)
+    assert.equal(sim.isIdle(), true)
   })
 })

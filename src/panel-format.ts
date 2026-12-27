@@ -143,6 +143,30 @@ export interface HiveLayout {
   latestMessage: BoardMessage | null
 }
 
+export interface FanoutOrchestratorNode {
+  name: string
+  model: string
+  workingCount: number
+  waitingCount: number
+  doneCount: number
+  totalCount: number
+}
+
+export interface FanoutLaneItem {
+  name: string
+  role: string
+  model: string
+  phase: MemberPhase
+  phaseCategory: 'working' | 'waiting' | 'done' | 'unknown'
+  killed: boolean
+  brief: string
+}
+
+export interface FanoutLayout {
+  orchestrator: FanoutOrchestratorNode
+  lanes: FanoutLaneItem[]
+}
+
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   '&': '&amp;',
   '<': '&lt;',
@@ -1464,4 +1488,148 @@ export function buildHiveLayout(
     activeMaxSeq,
     latestMessage
   }
+}
+
+function isOrchestratorOrCoordinatorMember(member: Pick<SwarmMember, 'name' | 'role'>): boolean {
+  const roleLower = member.role.trim().toLowerCase()
+  const nameLower = member.name.trim().toLowerCase()
+  return (
+    roleLower === 'coordinator' ||
+    roleLower === 'orchestrator' ||
+    nameLower === 'coordinator' ||
+    nameLower === 'orchestrator'
+  )
+}
+
+function getSafePlanTask(plan: SwarmPlan | null, key: string): string {
+  if (!plan || !plan.tasks || !Object.hasOwn(plan.tasks, key)) {
+    return ''
+  }
+  const value = plan.tasks[key]
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function fanoutPhaseWeight(category: FanoutLaneItem['phaseCategory']): number {
+  if (category === 'working') return 0
+  if (category === 'waiting') return 1
+  if (category === 'unknown') return 2
+  return 3
+}
+
+/**
+ * Builds a dedicated 1->N fan-out layout for Parallel subagent runs:
+ * - Single root `orchestrator` node with live working/waiting/done/total counts;
+ * - Independent `lanes` ordered `working -> waiting -> unknown -> done/killed` (ties by name);
+ * - Zero peer-to-peer edges between subagents.
+ */
+export function buildFanoutLayout(
+  members: readonly SwarmMember[],
+  plan: SwarmPlan | null
+): FanoutLayout {
+  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinatorMember(m)) ?? null
+  const workers = members.filter((m) => m !== orchestratorMember)
+
+  const lanes: FanoutLaneItem[] = workers
+    .map((member) => {
+      const phaseCategory = classifyMemberPhase(member)
+      const explicitBrief = member.taskBrief?.trim() ?? ''
+      const brief = explicitBrief || getSafePlanTask(plan, member.name)
+      return {
+        name: member.name,
+        role: member.role || 'worker',
+        model: member.model || '',
+        phase: member.phase,
+        phaseCategory,
+        killed: member.killed,
+        brief
+      }
+    })
+    .sort((a, b) => {
+      const diff = fanoutPhaseWeight(a.phaseCategory) - fanoutPhaseWeight(b.phaseCategory)
+      return diff !== 0 ? diff : a.name.localeCompare(b.name)
+    })
+
+  let workingCount = 0
+  let waitingCount = 0
+  let doneCount = 0
+  for (const lane of lanes) {
+    if (lane.phaseCategory === 'working') workingCount += 1
+    else if (lane.phaseCategory === 'waiting') waitingCount += 1
+    else if (lane.phaseCategory === 'done') doneCount += 1
+  }
+
+  return {
+    orchestrator: {
+      name: orchestratorMember?.name || 'orchestrator',
+      model: orchestratorMember?.model || '',
+      workingCount,
+      waitingCount,
+      doneCount,
+      totalCount: lanes.length
+    },
+    lanes
+  }
+}
+
+/**
+ * Synthesizes a deterministic timeline of virtual `BoardMessage` events for Parallel runs
+ * so the Room tab can play an iterative fan-out choreography:
+ * 1. Orchestrator dispatches a `brief` to each subagent (`orchestrator -> subagent`);
+ * 2. Each completed subagent (`stopped` / `killed`) delivers its result back (`subagent -> orchestrator`).
+ * Never emits peer-to-peer subagent mentions.
+ */
+export function buildParallelReplayEvents(
+  members: readonly SwarmMember[],
+  plan: SwarmPlan | null
+): BoardMessage[] {
+  const orchestratorMember = members.find((m) => isOrchestratorOrCoordinatorMember(m)) ?? null
+  const workers = members
+    .filter((m) => m !== orchestratorMember)
+    .sort((a, b) => a.name.localeCompare(b.name))
+
+  if (workers.length === 0) {
+    return []
+  }
+
+  const events: BoardMessage[] = []
+  let seq = 1
+
+  // 1. Dispatch phase: Orchestrator -> each subagent
+  for (const worker of workers) {
+    const explicitBrief = worker.taskBrief?.trim() ?? ''
+    const brief = explicitBrief || getSafePlanTask(plan, worker.name)
+    events.push({
+      seq,
+      agent: 'orchestrator',
+      text: `@${worker.name} ${brief || 'Run task'}`,
+      time: '',
+      kind: 'brief',
+      mentions: [worker.name],
+      seqRefs: [],
+      truncated: false
+    })
+    seq += 1
+  }
+
+  // 2. Delivery phase: each finished subagent -> Orchestrator
+  for (const worker of workers) {
+    if (!isMemberDone(worker)) {
+      continue
+    }
+    const explicitBrief = worker.taskBrief?.trim() ?? ''
+    const brief = explicitBrief || getSafePlanTask(plan, worker.name)
+    events.push({
+      seq,
+      agent: worker.name,
+      text: `@orchestrator [done] ${brief || 'Completed'}`,
+      time: '',
+      kind: 'done',
+      mentions: ['orchestrator'],
+      seqRefs: [],
+      truncated: false
+    })
+    seq += 1
+  }
+
+  return events
 }

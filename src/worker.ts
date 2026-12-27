@@ -565,9 +565,9 @@ function computeStatusBarPayload(
       id: 'swarm-status',
       visible: true,
       icon: 'layers',
-      text: 'Swarm',
+      text: 'Solo',
       tone: 'neutral',
-      tooltip: 'Open AgY Swarm Panel (no active swarm)'
+      tooltip: 'Open AgY Swarm Panel (Solo chat — no active Swarm or parallel subagents)'
     }
   }
 

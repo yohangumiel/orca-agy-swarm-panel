@@ -7,8 +7,10 @@ import type {
   TranscriptStep
 } from './protocol'
 import {
+  buildFanoutLayout,
   buildHandoffGraph,
   buildHiveLayout,
+  buildParallelReplayEvents,
   computePhaseProgress,
   decodeWorkspaceBasename,
   escapeHtml,
@@ -804,5 +806,150 @@ describe('bee-sprites: renderBeeAvatarSvg & palettes', () => {
     assert.equal(svg.includes('<script>'), false)
     assert.equal(svg.includes('onload=x>'), false)
     assert.equal(svg.includes('&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'), true)
+  })
+})
+
+describe('buildFanoutLayout', () => {
+  test('orders lanes working -> waiting -> done, computes orchestrator counts, and excludes peer links', () => {
+    const plan: SwarmPlan = {
+      goalTitle: 'Parallel Audit',
+      goalLine: '1 running · 2/4 done',
+      tasks: {
+        'beta-done': 'Fallback plan task for beta',
+        'gamma-wait': 'Wait for API response'
+      },
+      threads: []
+    }
+    const members: SwarmMember[] = [
+      makeMember({
+        name: 'orchestrator',
+        role: 'coordinator',
+        phase: 'working',
+        model: 'claude-opus-5-5-high'
+      }),
+      makeMember({
+        name: 'beta-done',
+        role: 'subagent',
+        phase: 'stopped',
+        killed: false,
+        model: 'gemini-4-neon-high'
+      }),
+      makeMember({
+        name: 'alpha-killed',
+        role: 'subagent',
+        phase: 'killed',
+        killed: true,
+        model: 'claude-sonnet-5-5-high',
+        taskBrief: 'Check SQL migrations'
+      }),
+      makeMember({
+        name: 'gamma-wait',
+        role: 'subagent',
+        phase: 'waiting',
+        model: 'gemini-4-flash'
+      }),
+      makeMember({
+        name: 'delta-work',
+        role: 'subagent',
+        phase: 'working',
+        model: 'gemini-4-neon-high',
+        taskBrief: 'Build Fan-out diagram'
+      })
+    ]
+
+    const layout = buildFanoutLayout(members, plan)
+    assert.equal(layout.orchestrator.name, 'orchestrator')
+    assert.equal(layout.orchestrator.model, 'claude-opus-5-5-high')
+    assert.equal(layout.orchestrator.workingCount, 1)
+    assert.equal(layout.orchestrator.waitingCount, 1)
+    assert.equal(layout.orchestrator.doneCount, 2)
+    assert.equal(layout.orchestrator.totalCount, 4)
+
+    assert.deepEqual(
+      layout.lanes.map((l) => [l.name, l.phaseCategory]),
+      [
+        ['delta-work', 'working'],
+        ['gamma-wait', 'waiting'],
+        ['alpha-killed', 'done'],
+        ['beta-done', 'done']
+      ]
+    )
+    assert.equal(layout.lanes[0].brief, 'Build Fan-out diagram')
+    assert.equal(layout.lanes[1].brief, 'Wait for API response')
+    assert.equal(layout.lanes[2].brief, 'Check SQL migrations')
+    assert.equal(layout.lanes[3].brief, 'Fallback plan task for beta')
+  })
+
+  test('guards plan.tasks lookup against Object.prototype keys and handles missing orchestrator', () => {
+    const plan: SwarmPlan = {
+      goalTitle: 'Proto Safety',
+      goalLine: '',
+      tasks: {},
+      threads: []
+    }
+    const members: SwarmMember[] = [
+      makeMember({ name: 'constructor', role: 'subagent', phase: 'working', taskBrief: '' }),
+      makeMember({ name: 'toString', role: 'subagent', phase: 'stopped', taskBrief: '' })
+    ]
+
+    const layout = buildFanoutLayout(members, plan)
+    assert.equal(layout.orchestrator.name, 'orchestrator')
+    assert.equal(layout.orchestrator.totalCount, 2)
+    assert.equal(layout.lanes[0].name, 'constructor')
+    assert.equal(layout.lanes[0].brief, '')
+    assert.equal(layout.lanes[1].name, 'toString')
+    assert.equal(layout.lanes[1].brief, '')
+  })
+})
+
+describe('buildParallelReplayEvents', () => {
+  test('emits orchestrator -> worker briefs then done worker -> orchestrator deliveries, never peer-to-peer', () => {
+    const plan: SwarmPlan = {
+      goalTitle: 'Parallel Batch',
+      goalLine: '',
+      tasks: {
+        'agent-b': 'Verify parser'
+      },
+      threads: []
+    }
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'coordinator', phase: 'working' }),
+      makeMember({ name: 'agent-c', role: 'subagent', phase: 'working', taskBrief: 'Render canvas' }),
+      makeMember({ name: 'agent-a', role: 'subagent', phase: 'stopped', taskBrief: 'Lint files' }),
+      makeMember({ name: 'agent-b', role: 'subagent', phase: 'killed', killed: true })
+    ]
+
+    const events = buildParallelReplayEvents(members, plan)
+    // 3 dispatches (sorted stably: agent-a, agent-b, agent-c) + 2 deliveries (agent-a, agent-b)
+    assert.equal(events.length, 5)
+    assert.deepEqual(
+      events.map((e) => [e.seq, e.kind, e.agent, e.mentions]),
+      [
+        [1, 'brief', 'orchestrator', ['agent-a']],
+        [2, 'brief', 'orchestrator', ['agent-b']],
+        [3, 'brief', 'orchestrator', ['agent-c']],
+        [4, 'done', 'agent-a', ['orchestrator']],
+        [5, 'done', 'agent-b', ['orchestrator']]
+      ]
+    )
+
+    assert.equal(events[0].text, '@agent-a Lint files')
+    assert.equal(events[1].text, '@agent-b Verify parser')
+    assert.equal(events[2].text, '@agent-c Render canvas')
+    assert.equal(events[3].text, '@orchestrator [done] Lint files')
+    assert.equal(events[4].text, '@orchestrator [done] Verify parser')
+
+    // Zero peer-to-peer mentions: every event must involve orchestrator as sender or sole target
+    for (const ev of events) {
+      const involvesOrchestrator =
+        ev.agent === 'orchestrator' || (ev.mentions.length === 1 && ev.mentions[0] === 'orchestrator')
+      assert.equal(involvesOrchestrator, true)
+    }
+
+    // Empty when only orchestrator / no subagents
+    assert.deepEqual(
+      buildParallelReplayEvents([makeMember({ name: 'orchestrator', role: 'coordinator' })], null),
+      []
+    )
   })
 })
