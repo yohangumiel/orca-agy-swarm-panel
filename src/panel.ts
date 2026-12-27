@@ -97,6 +97,8 @@ interface PanelUiState {
   // Overview state
   expandedThreadIds: Set<string>
   overviewShowAllParallel: boolean
+  overviewShowWaveDone: boolean
+  overviewShowRetiredSwarm: boolean
   overviewDiagramLayer: OverviewDiagramLayer
   isCompactOverview: boolean
   diagramModalOpen: boolean
@@ -1285,6 +1287,119 @@ button.compact-flow-node.is-orchestrator:hover {
   font-size: 11px;
   color: var(--agy-muted);
   text-align: center;
+}
+
+.compact-wave-summary {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--agy-green) 42%, var(--agy-border));
+  background: var(--agy-green-soft);
+  color: var(--agy-green);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.38;
+  text-align: center;
+}
+
+.wave-pills-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.wave-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--agy-green) 42%, var(--agy-border));
+  background: var(--agy-green-soft);
+  color: var(--agy-green);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.wave-pill-btn:hover {
+  border-color: var(--agy-green);
+  background: color-mix(in srgb, var(--agy-green) 22%, transparent);
+}
+
+.wave-pill-btn.is-expanded {
+  border-color: var(--agy-border);
+  background: color-mix(in srgb, var(--orca-foreground) 7%, transparent);
+  color: var(--agy-muted);
+}
+
+.wave-pill-btn.is-expanded:hover {
+  color: var(--orca-foreground);
+  border-color: color-mix(in srgb, var(--agy-blue) 45%, var(--agy-border));
+}
+
+.wave-history-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--agy-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.wave-history-link:hover {
+  color: var(--orca-foreground);
+  background: color-mix(in srgb, var(--orca-foreground) 7%, transparent);
+}
+
+.history-mode-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--agy-blue) 32%, var(--agy-border));
+  background: var(--agy-blue-soft);
+  font-size: 11px;
+}
+
+.history-mode-text {
+  color: var(--agy-blue);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-return-btn {
+  flex-shrink: 0;
+}
+
+.overview-history-link-btn {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--agy-border);
+  background: transparent;
+  color: var(--agy-muted);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: center;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.overview-history-link-btn:hover {
+  color: var(--orca-foreground);
+  border-color: color-mix(in srgb, var(--agy-blue) 45%, var(--agy-border));
+  background: color-mix(in srgb, var(--orca-foreground) 4%, transparent);
 }
 
 .compact-flow-caption {
@@ -3736,6 +3851,8 @@ function initPanel(): void {
     historySearchQuery: '',
     expandedThreadIds: new Set(),
     overviewShowAllParallel: false,
+    overviewShowWaveDone: false,
+    overviewShowRetiredSwarm: false,
     overviewDiagramLayer: 'auto',
     isCompactOverview: measureCompactOverview(),
     diagramModalOpen: false,
@@ -3993,6 +4110,8 @@ function initPanel(): void {
     state.screenshots.clear()
     state.expandedThreadIds.clear()
     state.overviewShowAllParallel = false
+    state.overviewShowWaveDone = false
+    state.overviewShowRetiredSwarm = false
     state.overviewDiagramLayer = 'auto'
     state.expandedMember = null
     state.expandedMsgSeqs.clear()
@@ -4003,6 +4122,7 @@ function initPanel(): void {
     state.boardFilterDrawerOpen = false
     state.membersSearchQuery = ''
     state.unseenBoardCount = 0
+    state.lastRenderedSwarmId = null
     state.lastRenderedBoardTailSeq = 0
     state.lastOverviewSignature = ''
     state.lastMembersListSignature = ''
@@ -5331,6 +5451,31 @@ function initPanel(): void {
       closeDiagramModal()
       return
     }
+    if (target.closest('[data-toggle-wave-done]')) {
+      state.overviewShowWaveDone = !state.overviewShowWaveDone
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) {
+        if (state.activeTab === 'overview') renderOverview(swarm)
+        else if (state.activeTab === 'graph') renderGraph(swarm)
+      }
+      renderDiagramModal()
+      return
+    }
+    if (target.closest('[data-toggle-swarm-retired]')) {
+      state.overviewShowRetiredSwarm = !state.overviewShowRetiredSwarm
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) {
+        if (state.activeTab === 'overview') renderOverview(swarm)
+        else if (state.activeTab === 'graph') renderGraph(swarm)
+      }
+      renderDiagramModal()
+      return
+    }
+    if (target.closest('[data-open-agents]')) {
+      closeDiagramModal(false)
+      setActiveTab('members')
+      return
+    }
     const seqHit = target.closest('[data-jump-seq]')
     if (seqHit instanceof Element) {
       const seqRaw = seqHit.getAttribute('data-jump-seq')
@@ -5455,6 +5600,27 @@ function initPanel(): void {
         const swarm = state.snapshot?.activeSwarm
         if (swarm) renderOverview(swarm)
       }
+      return
+    }
+
+    if (target.closest('[data-return-live]')) {
+      void requestSelectSwarm(null)
+      return
+    }
+
+    if (target.closest('[data-toggle-wave-done]')) {
+      state.overviewShowWaveDone = !state.overviewShowWaveDone
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderOverview(swarm)
+      if (state.diagramModalOpen) renderDiagramModal()
+      return
+    }
+
+    if (target.closest('[data-toggle-swarm-retired]')) {
+      state.overviewShowRetiredSwarm = !state.overviewShowRetiredSwarm
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderOverview(swarm)
+      if (state.diagramModalOpen) renderDiagramModal()
       return
     }
 
@@ -5779,6 +5945,27 @@ function initPanel(): void {
       return
     }
 
+    if (target.closest('[data-toggle-wave-done]')) {
+      state.overviewShowWaveDone = !state.overviewShowWaveDone
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderGraph(swarm)
+      if (state.diagramModalOpen) renderDiagramModal()
+      return
+    }
+
+    if (target.closest('[data-toggle-swarm-retired]')) {
+      state.overviewShowRetiredSwarm = !state.overviewShowRetiredSwarm
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) renderGraph(swarm)
+      if (state.diagramModalOpen) renderDiagramModal()
+      return
+    }
+
+    if (target.closest('[data-open-agents]')) {
+      setActiveTab('members')
+      return
+    }
+
     const memberHit = target.closest('[data-graph-member]')
     if (memberHit instanceof Element) {
       const name = memberHit.getAttribute('data-graph-member')
@@ -5979,13 +6166,13 @@ function initPanel(): void {
       }
     } else {
       const wsName = snap.workspace.displayName
-      dom.titleText.textContent = wsName ? wsName : 'AgY Swarm'
-      dom.titleBtn.title = dom.titleText.textContent
+      dom.titleText.textContent = 'AgY Swarm'
+      dom.titleBtn.title = wsName ? `AgY Swarm · ${wsName}` : 'AgY Swarm'
       dom.runKindTag.className = 'run-kind-tag is-solo'
       dom.runKindTag.innerHTML = `${SVG_KIND_SOLO}<span>Solo</span>`
       dom.runKindTag.title = 'Solo chat (no active Swarm or parallel subagents)'
       dom.statusIndicator.className = 'header-status'
-      dom.statusText.textContent = 'Idle'
+      dom.statusText.textContent = 'Pronto'
       dom.tabsBar.classList.add('is-hidden')
     }
 
@@ -6148,9 +6335,6 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName?.trim() || ''
-    const sub = wsName
-      ? `No active Swarm or parallel subagents in "${escapeHtml(wsName)}".`
-      : 'No active Swarm or parallel subagents.'
 
     const soloDiagramHtml = state.isCompactOverview
       ? `<div class="flow-diagram-box is-compact">${renderSoloDiagramCompactHtml({ workspaceName: wsName })}</div>`
@@ -6161,18 +6345,18 @@ function initPanel(): void {
         <div class="solo-diagram-head">
           <div class="solo-diagram-title-row">
             <span class="run-kind-tag is-solo">${SVG_KIND_SOLO}<span>Solo</span></span>
-            <h2 class="empty-title">Chat normal (1 agente)</h2>
+            <h2 class="empty-title">Turno com você</h2>
           </div>
           <span class="overview-graph-actions">
             <button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>
-            <span class="overview-section-meta">Idle</span>
+            <span class="overview-section-meta">Pronto</span>
           </span>
         </div>
+        <p class="empty-sub">Nenhum agente trabalhando agora · Chat direto${wsName ? ` · ${escapeHtml(wsName)}` : ''}</p>
         ${soloDiagramHtml}
         <div class="flow-legend-bar">
           <span>Sem delegação nem enxame — apenas você e o agente principal.</span>
         </div>
-        <p class="empty-sub">${sub}</p>
       </div>
     `
 
@@ -6201,7 +6385,12 @@ function initPanel(): void {
 
     const parts: string[] = []
     if (filteredWs.length > 0) {
-      parts.push(`<div class="empty-swarm-list">${filteredWs.map(renderRow).join('')}</div>`)
+      parts.push(`
+        <div>
+          <div class="section-label"><span>Histórico recente</span><span>${filteredWs.length}</span></div>
+          <div class="empty-swarm-list">${filteredWs.map(renderRow).join('')}</div>
+        </div>
+      `)
     }
     if (filteredOther.length > 0) {
       parts.push(`
@@ -6354,14 +6543,66 @@ function initPanel(): void {
     `
   }
 
+  function isSwarmWorkerLiveActive(member: SwarmMember): boolean {
+    return !member.killed && member.phase !== 'killed' && member.phase !== 'stopped'
+  }
+
+  function buildParallelWavePillsHtml(
+    isLive: boolean,
+    doneInWaveCount: number,
+    olderHistoryCount: number
+  ): string {
+    if (!isLive) return ''
+    const parts: string[] = []
+    if (doneInWaveCount > 0) {
+      const label = state.overviewShowWaveDone
+        ? `Ocultar concluídos desta rodada (${doneInWaveCount})`
+        : `✓ ${doneInWaveCount} ${doneInWaveCount === 1 ? 'concluído' : 'concluídos'} nesta rodada (ver)`
+      parts.push(
+        `<button type="button" class="wave-pill-btn ${state.overviewShowWaveDone ? 'is-expanded' : ''}" data-toggle-wave-done="true" aria-pressed="${state.overviewShowWaveDone ? 'true' : 'false'}">${escapeHtml(label)}</button>`
+      )
+    }
+    if (olderHistoryCount > 0) {
+      parts.push(
+        `<button type="button" class="wave-history-link" data-open-agents="true">+ ${olderHistoryCount} de rodadas anteriores</button>`
+      )
+    }
+    return parts.length > 0 ? `<div class="wave-pills-bar">${parts.join('')}</div>` : ''
+  }
+
+  function buildSwarmRetiredPillHtml(
+    isLive: boolean,
+    activeWorkerCount: number,
+    retiredWorkerCount: number
+  ): string {
+    if (!isLive || activeWorkerCount <= 0 || retiredWorkerCount <= 0) return ''
+    const label = state.overviewShowRetiredSwarm
+      ? 'Ocultar aposentados'
+      : `Mostrar aposentados (${retiredWorkerCount})`
+    return `<div class="wave-pills-bar"><button type="button" class="wave-pill-btn ${state.overviewShowRetiredSwarm ? 'is-expanded' : ''}" data-toggle-swarm-retired="true" aria-pressed="${state.overviewShowRetiredSwarm ? 'true' : 'false'}">${escapeHtml(label)}</button></div>`
+  }
+
   function resolveOverviewActiveLayer(
     isHybrid: boolean,
     swarmWorkers: readonly SwarmMember[],
-    parallelSubagents: readonly SwarmMember[]
+    parallelSubagents: readonly SwarmMember[],
+    isLive: boolean
   ): 'swarm' | 'parallel' {
     if (!isHybrid) return 'swarm'
     if (state.overviewDiagramLayer === 'swarm' || state.overviewDiagramLayer === 'parallel') {
       return state.overviewDiagramLayer
+    }
+    if (isLive) {
+      const swarmActive = swarmWorkers.filter((m) => isSwarmWorkerLiveActive(m)).length
+      const waveParallel = parallelSubagents.filter((m) => m.inCurrentTurn !== false)
+      const parallelActive = waveParallel.filter((m) => {
+        const p = classifyMemberPhase(m)
+        return p === 'working' || p === 'waiting'
+      }).length
+      if (parallelActive > 0 && swarmActive === 0) return 'parallel'
+      if (swarmActive > 0 && parallelActive === 0) return 'swarm'
+      if (parallelActive === 0 && swarmActive === 0 && waveParallel.length > 0) return 'parallel'
+      return 'swarm'
     }
     return parallelSubagents.some((m) => isMemberWorking(m)) &&
       !swarmWorkers.some((m) => isMemberWorking(m))
@@ -6371,6 +6612,7 @@ function initPanel(): void {
 
   function renderOverview(swarm: SwarmDetail): void {
     const isParallel = isParallelRun(swarm)
+    const isManualHistory = state.snapshot?.selectionMode === 'manual' && !swarm.isActive
     const screenshots = swarm.screenshots ?? []
     const escalateMsgs = swarm.messages.filter((m) => m.kind === 'escalate')
     const stallMsgs = swarm.messages.filter((m) => m.kind === 'stall')
@@ -6380,6 +6622,8 @@ function initPanel(): void {
       swarm.swarmId,
       swarm.runKind ?? 'swarm',
       swarm.isActive ? '1' : '0',
+      isManualHistory ? '1' : '0',
+      swarm.orchestratorState ?? '',
       swarm.title,
       swarm.totalMessageCount,
       swarm.plan?.goalTitle ?? '',
@@ -6389,7 +6633,7 @@ function initPanel(): void {
       swarm.members
         .map(
           (m) =>
-            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.memberOrigin ?? ''}`
+            `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.memberOrigin ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
         )
         .join(';'),
       escalateMsgs.length,
@@ -6398,6 +6642,8 @@ function initPanel(): void {
       screenshots.map((s) => `${s.seq}:${s.path}:${s.caption}`).join(';'),
       [...state.expandedThreadIds].sort().join(','),
       state.overviewShowAllParallel ? '1' : '0',
+      state.overviewShowWaveDone ? '1' : '0',
+      state.overviewShowRetiredSwarm ? '1' : '0',
       state.overviewDiagramLayer,
       state.isCompactOverview ? '1' : '0'
     ].join('|')
@@ -6426,6 +6672,15 @@ function initPanel(): void {
     const zoomBtnHtml =
       '<button type="button" class="mini-btn diagram-zoom-btn" data-open-diagram-modal="true" title="Expandir diagrama panorâmico" aria-label="Expandir diagrama panorâmico">⤢</button>'
 
+    const historyBannerHtml = isManualHistory
+      ? `
+        <div class="history-mode-banner" role="status">
+          <span class="history-mode-text">Histórico · Rodada encerrada</span>
+          <button type="button" class="mini-btn history-return-btn" data-return-live="true">← Voltar ao vivo</button>
+        </div>
+      `
+      : ''
+
     const swarmProgress = computePhaseProgress(swarm.plan, swarmWorkers)
     const excludedParallelNames = new Set(parallelSubagents.map((m) => m.name))
     const swarmPlanTaskCount = swarm.plan
@@ -6440,19 +6695,28 @@ function initPanel(): void {
         ? swarmProgress.threads.reduce((sum, t) => sum + t.doneCount, 0)
         : swarmWorkers.filter((w) => isMemberDone(w)).length
 
-    const parallelDoneCount = parallelSubagents.filter((m) => isMemberDone(m)).length
+    const waveParallelSubagents = swarm.isActive
+      ? parallelSubagents.filter((m) => m.inCurrentTurn !== false)
+      : parallelSubagents
+    const parallelScope =
+      swarm.isActive && isParallel && waveParallelSubagents.length > 0
+        ? waveParallelSubagents
+        : parallelSubagents
+
+    const parallelDoneCount = parallelScope.filter((m) => isMemberDone(m)).length
     const totalTasks = isParallel
-      ? parallelSubagents.length
+      ? parallelScope.length
       : isHybrid
-        ? swarmTotalTasks + parallelSubagents.length
+        ? swarmTotalTasks + parallelScope.length
         : swarmTotalTasks
     const doneTasks = isParallel
       ? parallelDoneCount
       : isHybrid
         ? swarmDoneTasks + parallelDoneCount
         : swarmDoneTasks
-    const runningCount = allWorkers.filter((w) => isMemberWorking(w)).length
-    const waitingCount = allWorkers.filter((w) => !isMemberDone(w) && w.phase === 'waiting').length
+    const activeScopeWorkers = isParallel ? parallelScope : allWorkers
+    const runningCount = activeScopeWorkers.filter((w) => isMemberWorking(w)).length
+    const waitingCount = activeScopeWorkers.filter((w) => !isMemberDone(w) && w.phase === 'waiting').length
     const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
 
     const alertBadgesHtml = isParallel
@@ -6473,11 +6737,15 @@ function initPanel(): void {
     const goalLine = swarm.plan?.goalLine || ''
     const counterParts: string[] = []
     if (runningCount > 0) {
-      counterParts.push(`<span class="progress-working-count">${runningCount} running</span>`)
+      counterParts.push(`<span class="progress-working-count">${runningCount} rodando</span>`)
     } else if (waitingCount > 0) {
-      counterParts.push(`${waitingCount} waiting`)
+      counterParts.push(`${waitingCount} aguardando`)
     }
-    counterParts.push(`${doneTasks}/${totalTasks} done`)
+    if (swarm.isActive && isParallel && waveParallelSubagents.length > 0) {
+      counterParts.push(`${doneTasks}/${totalTasks} nesta rodada`)
+    } else {
+      counterParts.push(`${doneTasks}/${totalTasks} done`)
+    }
 
     const goalHtml = `
       <div class="surface-card overview-goal-strip">
@@ -6551,19 +6819,31 @@ function initPanel(): void {
 
     if (isParallel) {
       const totalParallel = parallelSubagents.length
-      const agentWord = totalParallel === 1 ? 'agente' : 'agentes'
+      const liveWaveActive = waveParallelSubagents.filter((m) => {
+        const p = classifyMemberPhase(m)
+        return p === 'working' || p === 'waiting'
+      }).length
+      const headingCountText = swarm.isActive
+        ? liveWaveActive > 0
+          ? `${liveWaveActive} ${liveWaveActive === 1 ? 'ativo agora' : 'ativos agora'}`
+          : waveParallelSubagents.length > 0
+            ? 'Finalizando rodada'
+            : 'Sem ativos agora'
+        : `${totalParallel} ${totalParallel === 1 ? 'agente' : 'agentes'}`
 
       if (isCompact) {
         const compactHtml = renderParallelDiagramCompactHtml(swarm.members, swarm.plan, {
           isLive: swarm.isActive,
-          showAll: state.overviewShowAllParallel
+          showAll: state.overviewShowAllParallel,
+          showCompletedInWave: state.overviewShowWaveDone,
+          orchestratorState: swarm.orchestratorState
         })
         bodySectionsHtml = `
           <div class="surface-card overview-graph-card">
             <div class="overview-graph-head">
               <span class="overview-graph-title">
                 <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
-                <span>${totalParallel} ${agentWord}</span>
+                <span>${escapeHtml(headingCountText)}</span>
               </span>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
@@ -6579,15 +6859,22 @@ function initPanel(): void {
         const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
           isLive: swarm.isActive,
           idPrefix: 'ov-par',
-          maxCards: 6
+          maxCards: 6,
+          showCompletedInWave: state.overviewShowWaveDone,
+          orchestratorState: swarm.orchestratorState
         })
+        const wavePillsHtml = buildParallelWavePillsHtml(
+          swarm.isActive,
+          parallelDiagram.doneInWaveCount,
+          parallelDiagram.olderHistoryCount
+        )
 
         const diagramCardHtml = `
           <div class="surface-card overview-graph-card">
             <div class="overview-graph-head">
               <span class="overview-graph-title">
                 <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Parallel</span></span>
-                <span>Orquestrador + ${parallelDiagram.totalAgents} ${agentWord}</span>
+                <span>${escapeHtml(swarm.isActive ? `Trabalhando agora · ${headingCountText}` : `Orquestrador + ${headingCountText}`)}</span>
               </span>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
@@ -6597,67 +6884,106 @@ function initPanel(): void {
             <div class="flow-diagram-box">
               ${parallelDiagram.svgHtml}
             </div>
+            ${wavePillsHtml}
             ${parallelDiagram.legendHtml}
           </div>
         `
 
-        const extraTaskList =
-          parallelDiagram.shownAgents < parallelDiagram.totalAgents
+        const extraSectionHtml = swarm.isActive
+          ? parallelDiagram.olderHistoryCount > 0 || parallelDiagram.shownAgents < parallelDiagram.totalAgents
+            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver todos os agentes (${parallelDiagram.totalAgents}) na aba Agents →</button>`
+            : ''
+          : parallelDiagram.shownAgents < parallelDiagram.totalAgents
             ? renderParallelTaskListSection(parallelSubagents, false)
             : ''
-        bodySectionsHtml = `${diagramCardHtml}${extraTaskList}`
+        bodySectionsHtml = `${diagramCardHtml}${extraSectionHtml}`
       }
     } else {
       const sortedSwarmWorkers = [...swarmWorkers].sort((a, b) => {
         const diff = phaseOrderWeight(classifyMemberPhase(a)) - phaseOrderWeight(classifyMemberPhase(b))
         return diff !== 0 ? diff : a.name.localeCompare(b.name)
       })
-      const swarmActiveCount = swarmWorkers.filter((w) => {
-        const p = classifyMemberPhase(w)
+      const swarmActiveCount = swarmWorkers.filter((w) => isSwarmWorkerLiveActive(w)).length
+      const parallelActiveWaveCount = waveParallelSubagents.filter((m) => {
+        const p = classifyMemberPhase(m)
         return p === 'working' || p === 'waiting'
       }).length
 
-      const activeLayer = resolveOverviewActiveLayer(isHybrid, swarmWorkers, parallelSubagents)
+      const activeLayer = resolveOverviewActiveLayer(
+        isHybrid,
+        swarmWorkers,
+        parallelSubagents,
+        swarm.isActive
+      )
 
       let diagramCardHtml = ''
       if (isHybrid) {
         const isSwarmLayer = activeLayer === 'swarm'
         const parallelLayerMembers = [...(coordinator ? [coordinator] : []), ...parallelSubagents]
 
+        const swarmPillLabel = swarm.isActive
+          ? swarmActiveCount > 0
+            ? `⇄ Swarm (${swarmActiveCount} ${swarmActiveCount === 1 ? 'ativo' : 'ativos'})`
+            : `⇄ Swarm (${swarmWorkers.length})`
+          : `⇄ Swarm (${swarmWorkers.length})`
+        const parallelPillLabel = swarm.isActive
+          ? parallelActiveWaveCount > 0
+            ? `⑂ Parallel (${parallelActiveWaveCount} rodando)`
+            : `⑂ Parallel (${waveParallelSubagents.length})`
+          : `⑂ Parallel (${parallelSubagents.length})`
+
         const diagramBodyHtml = isCompact
           ? `<div class="flow-diagram-box is-compact">${
               isSwarmLayer
                 ? renderSwarmCycleDiagramCompactHtml(swarm.members, sortedMsgs, swarm.plan, {
                     isLive: swarm.isActive,
-                    totalMessageCount: swarm.totalMessageCount
+                    totalMessageCount: swarm.totalMessageCount,
+                    showRetired: state.overviewShowRetiredSwarm
                   })
                 : renderParallelDiagramCompactHtml(parallelLayerMembers, swarm.plan, {
                     isLive: swarm.isActive,
-                    showAll: state.overviewShowAllParallel
+                    showAll: state.overviewShowAllParallel,
+                    showCompletedInWave: state.overviewShowWaveDone,
+                    orchestratorState: swarm.orchestratorState
                   })
             }</div>`
           : (() => {
-              const activeDiagram = isSwarmLayer
-                ? renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
-                    isLive: swarm.isActive,
-                    idPrefix: 'ov-swm',
-                    maxWorkers: 6,
-                    totalMessageCount: swarm.totalMessageCount
-                  })
-                : renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
-                    isLive: swarm.isActive,
-                    idPrefix: 'ov-par',
-                    maxCards: 6
-                  })
-              return `<div class="flow-diagram-box">${activeDiagram.svgHtml}</div>${activeDiagram.legendHtml}`
+              if (isSwarmLayer) {
+                const swarmRes = renderSwarmCycleDiagramSvg(swarm.members, sortedMsgs, swarm.plan, {
+                  isLive: swarm.isActive,
+                  idPrefix: 'ov-swm',
+                  maxWorkers: 6,
+                  totalMessageCount: swarm.totalMessageCount,
+                  showRetired: state.overviewShowRetiredSwarm
+                })
+                const retiredPill = buildSwarmRetiredPillHtml(
+                  swarm.isActive,
+                  swarmRes.activeWorkerCount,
+                  swarmRes.retiredWorkerCount
+                )
+                return `<div class="flow-diagram-box">${swarmRes.svgHtml}</div>${retiredPill}${swarmRes.legendHtml}`
+              }
+              const parRes = renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
+                isLive: swarm.isActive,
+                idPrefix: 'ov-par',
+                maxCards: 6,
+                showCompletedInWave: state.overviewShowWaveDone,
+                orchestratorState: swarm.orchestratorState
+              })
+              const wavePills = buildParallelWavePillsHtml(
+                swarm.isActive,
+                parRes.doneInWaveCount,
+                parRes.olderHistoryCount
+              )
+              return `<div class="flow-diagram-box">${parRes.svgHtml}</div>${wavePills}${parRes.legendHtml}`
             })()
 
         diagramCardHtml = `
           <div class="surface-card overview-graph-card">
             <div class="overview-graph-head" style="flex-wrap:wrap;">
               <div class="hybrid-layer-switch" role="group" aria-label="Alternar desenho entre Swarm e Parallel">
-                <button type="button" class="hybrid-layer-pill ${isSwarmLayer ? 'is-on-swarm' : ''}" data-overview-layer="swarm" aria-pressed="${isSwarmLayer ? 'true' : 'false'}">⇄ Swarm (${swarmWorkers.length})</button>
-                <button type="button" class="hybrid-layer-pill ${!isSwarmLayer ? 'is-on-parallel' : ''}" data-overview-layer="parallel" aria-pressed="${!isSwarmLayer ? 'true' : 'false'}">⑂ Parallel (${parallelSubagents.length})</button>
+                <button type="button" class="hybrid-layer-pill ${isSwarmLayer ? 'is-on-swarm' : ''}" data-overview-layer="swarm" aria-pressed="${isSwarmLayer ? 'true' : 'false'}">${escapeHtml(swarmPillLabel)}</button>
+                <button type="button" class="hybrid-layer-pill ${!isSwarmLayer ? 'is-on-parallel' : ''}" data-overview-layer="parallel" aria-pressed="${!isSwarmLayer ? 'true' : 'false'}">${escapeHtml(parallelPillLabel)}</button>
               </div>
               <span class="overview-graph-actions">
                 ${zoomBtnHtml}
@@ -6679,7 +7005,8 @@ function initPanel(): void {
               swarm.plan,
               {
                 isLive: swarm.isActive,
-                totalMessageCount: swarm.totalMessageCount
+                totalMessageCount: swarm.totalMessageCount,
+                showRetired: state.overviewShowRetiredSwarm
               }
             )}</div>`
           : (() => {
@@ -6687,9 +7014,15 @@ function initPanel(): void {
                 isLive: swarm.isActive,
                 idPrefix: 'ov-swm',
                 maxWorkers: 6,
-                totalMessageCount: swarm.totalMessageCount
+                totalMessageCount: swarm.totalMessageCount,
+                showRetired: state.overviewShowRetiredSwarm
               })
-              return `<div class="flow-diagram-box">${swarmDiagram.svgHtml}</div>${swarmDiagram.legendHtml}`
+              const retiredPill = buildSwarmRetiredPillHtml(
+                swarm.isActive,
+                swarmDiagram.activeWorkerCount,
+                swarmDiagram.retiredWorkerCount
+              )
+              return `<div class="flow-diagram-box">${swarmDiagram.svgHtml}</div>${retiredPill}${swarmDiagram.legendHtml}`
             })()
 
         diagramCardHtml = `
@@ -6711,12 +7044,16 @@ function initPanel(): void {
         `
       }
 
-      if (isCompact) {
-        // In compact mode (< 440px), the responsive diagram already renders every agent card
-        // cleanly — avoid repeating the same agent list below; keep only Threads when on Swarm layer.
-        const compactThreadsHtml =
+      if (isCompact || swarm.isActive) {
+        // Live Overview (both compact and wide) stays laser-focused on the active diagram:
+        // keep only Threads (when on Swarm layer with threads) and a discreet link to Members.
+        const threadsHtml =
           activeLayer === 'swarm' ? renderOverviewThreadsHtml(swarmProgress.threads, true) : ''
-        bodySectionsHtml = `${diagramCardHtml}${compactThreadsHtml}`
+        const membersHistoryLinkHtml =
+          !isCompact && allWorkers.length > 0
+            ? `<button type="button" class="overview-history-link-btn" data-open-agents="true">Ver histórico completo de agentes (${allWorkers.length}) na aba Members →</button>`
+            : ''
+        bodySectionsHtml = `${diagramCardHtml}${threadsHtml}${membersHistoryLinkHtml}`
       } else {
         const coordName = coordinator?.name || 'coordinator'
         const coordModelLabel = coordinator ? formatModelLabel(coordinator.model) : ''
@@ -6816,7 +7153,7 @@ function initPanel(): void {
         `
         : ''
 
-    dom.overviewView.innerHTML = `${goalHtml}${bodySectionsHtml}${screenshotsHtml}`
+    dom.overviewView.innerHTML = `${historyBannerHtml}${goalHtml}${bodySectionsHtml}${screenshotsHtml}`
 
     if (screenshots.length > 0) {
       ensureScreenshotsLoaded(swarm)
@@ -6935,6 +7272,7 @@ function initPanel(): void {
     let modalSig = ''
     let modalTitle = 'Diagrama panorâmico'
     let svgHtml = ''
+    let pillsHtml = ''
     let legendHtml = ''
 
     if (!swarm) {
@@ -6953,9 +7291,14 @@ function initPanel(): void {
         'par',
         swarm.swarmId,
         swarm.isActive ? '1' : '0',
+        swarm.orchestratorState ?? '',
+        state.overviewShowWaveDone ? '1' : '0',
         swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
         swarm.members
-          .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+          .map(
+            (m) =>
+              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
+          )
           .join(';')
       ].join('|')
       if (modalSig === state.lastDiagramModalSignature) return
@@ -6963,9 +7306,16 @@ function initPanel(): void {
       const res = renderParallelDiagramSvg(swarm.members, swarm.plan, {
         isLive: swarm.isActive,
         idPrefix: 'modal-par',
-        maxCards: 12
+        maxCards: 12,
+        showCompletedInWave: state.overviewShowWaveDone,
+        orchestratorState: swarm.orchestratorState
       })
       svgHtml = res.svgHtml
+      pillsHtml = buildParallelWavePillsHtml(
+        swarm.isActive,
+        res.doneInWaveCount,
+        res.olderHistoryCount
+      )
       legendHtml = res.legendHtml
     } else {
       const coordinator =
@@ -6976,7 +7326,12 @@ function initPanel(): void {
       const parallelSubagents = allWorkers.filter((m) => m.memberOrigin === 'parallel')
       const swarmWorkers = allWorkers.filter((m) => m.memberOrigin !== 'parallel')
       const isHybrid = parallelSubagents.length > 0
-      const activeLayer = resolveOverviewActiveLayer(isHybrid, swarmWorkers, parallelSubagents)
+      const activeLayer = resolveOverviewActiveLayer(
+        isHybrid,
+        swarmWorkers,
+        parallelSubagents,
+        swarm.isActive
+      )
 
       if (isHybrid && activeLayer === 'parallel') {
         const parallelLayerMembers = [...(coordinator ? [coordinator] : []), ...parallelSubagents]
@@ -6984,9 +7339,14 @@ function initPanel(): void {
           'hyb-par',
           swarm.swarmId,
           swarm.isActive ? '1' : '0',
+          swarm.orchestratorState ?? '',
+          state.overviewShowWaveDone ? '1' : '0',
           swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
           parallelLayerMembers
-            .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`)
+            .map(
+              (m) =>
+                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
+            )
             .join(';')
         ].join('|')
         if (modalSig === state.lastDiagramModalSignature) return
@@ -6994,9 +7354,16 @@ function initPanel(): void {
         const res = renderParallelDiagramSvg(parallelLayerMembers, swarm.plan, {
           isLive: swarm.isActive,
           idPrefix: 'modal-par',
-          maxCards: 12
+          maxCards: 12,
+          showCompletedInWave: state.overviewShowWaveDone,
+          orchestratorState: swarm.orchestratorState
         })
         svgHtml = res.svgHtml
+        pillsHtml = buildParallelWavePillsHtml(
+          swarm.isActive,
+          res.doneInWaveCount,
+          res.olderHistoryCount
+        )
         legendHtml = res.legendHtml
       } else {
         const sortedMsgs = [...swarm.messages].sort((a, b) => a.seq - b.seq)
@@ -7005,11 +7372,15 @@ function initPanel(): void {
           'swm',
           swarm.swarmId,
           swarm.isActive ? '1' : '0',
+          state.overviewShowRetiredSwarm ? '1' : '0',
           String(swarm.totalMessageCount),
           lastMsg ? `${lastMsg.seq}:${lastMsg.agent}:${lastMsg.mentions.join(',')}:${lastMsg.text.length}` : '',
           swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
           swarm.members
-            .map((m) => `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}:${m.model}:${m.taskBrief ?? ''}`)
+            .map(
+              (m) =>
+                `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.memberOrigin ?? ''}:${m.model}:${m.taskBrief ?? ''}`
+            )
             .join(';')
         ].join('|')
         if (modalSig === state.lastDiagramModalSignature) return
@@ -7018,9 +7389,15 @@ function initPanel(): void {
           isLive: swarm.isActive,
           idPrefix: 'modal-swm',
           maxWorkers: 6,
-          totalMessageCount: swarm.totalMessageCount
+          totalMessageCount: swarm.totalMessageCount,
+          showRetired: state.overviewShowRetiredSwarm
         })
         svgHtml = res.svgHtml
+        pillsHtml = buildSwarmRetiredPillHtml(
+          swarm.isActive,
+          res.activeWorkerCount,
+          res.retiredWorkerCount
+        )
         legendHtml = res.legendHtml
       }
     }
@@ -7053,6 +7430,7 @@ function initPanel(): void {
         <div class="diagram-modal-scroll">
           <div class="diagram-modal-canvas">${svgHtml}</div>
         </div>
+        ${pillsHtml}
         ${legendHtml}
       </div>
     `
@@ -7595,15 +7973,17 @@ function initPanel(): void {
       dom.graphSvgHost.classList.add('is-fanout')
 
       const fanoutSig = [
-        'fanout-v09',
+        'fanout-v010',
         swarm.swarmId,
         swarm.isActive ? '1' : '0',
+        swarm.orchestratorState ?? '',
         state.isCompactOverview ? '1' : '0',
+        state.overviewShowWaveDone ? '1' : '0',
         swarm.plan?.tasks ? JSON.stringify(swarm.plan.tasks) : '',
         swarm.members
           .map(
             (m) =>
-              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}`
+              `${m.name}:${m.role}:${m.phase}:${m.killed ? 1 : 0}:${m.model}:${m.taskBrief ?? ''}:${m.inCurrentTurn === false ? 0 : 1}:${m.updatedAtMs ?? 0}`
           )
           .join(';')
       ].join('|')
@@ -7617,15 +7997,17 @@ function initPanel(): void {
       if (state.isCompactOverview) {
         const compactHtml = renderParallelDiagramCompactHtml(swarm.members, swarm.plan, {
           isLive: swarm.isActive,
-          showAll: true,
-          hideOverflowToggle: true
+          showAll: !swarm.isActive,
+          hideOverflowToggle: !swarm.isActive,
+          showCompletedInWave: state.overviewShowWaveDone,
+          orchestratorState: swarm.orchestratorState
         })
         dom.graphSvgHost.innerHTML = `
           <div class="surface-card overview-graph-card">
             <div class="overview-graph-head">
               <span class="overview-graph-title">
                 <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
-                <span>Orquestrador → Agentes</span>
+                <span>${swarm.isActive ? 'Trabalhando agora' : 'Orquestrador → Agentes'}</span>
               </span>
               <span class="overview-graph-actions">${zoomBtnHtml}</span>
             </div>
@@ -7638,13 +8020,27 @@ function initPanel(): void {
         const parallelDiagram = renderParallelDiagramSvg(swarm.members, swarm.plan, {
           isLive: swarm.isActive,
           idPrefix: 'fan-par',
-          maxCards: 12
+          maxCards: 12,
+          showCompletedInWave: state.overviewShowWaveDone,
+          orchestratorState: swarm.orchestratorState
         })
+        const wavePillsHtml = buildParallelWavePillsHtml(
+          swarm.isActive,
+          parallelDiagram.doneInWaveCount,
+          parallelDiagram.olderHistoryCount
+        )
         const fanout = buildFanoutLayout(swarm.members, swarm.plan)
         const lanesHtml =
-          parallelDiagram.shownAgents < parallelDiagram.totalAgents
+          !swarm.isActive && parallelDiagram.shownAgents < parallelDiagram.totalAgents
             ? buildFanoutLanesMarkup(fanout)
             : ''
+        const titleLabel = swarm.isActive
+          ? parallelDiagram.activeCount > 0
+            ? `Trabalhando agora · ${parallelDiagram.activeCount} ${parallelDiagram.activeCount === 1 ? 'ativo' : 'ativos'}`
+            : parallelDiagram.doneInWaveCount > 0
+              ? 'Finalizando rodada'
+              : 'Sem ativos agora'
+          : `Orquestrador → ${parallelDiagram.totalAgents} ${parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'}`
 
         dom.graphSvgHost.innerHTML = `
           <div class="fanout-diagram-shell">
@@ -7652,13 +8048,14 @@ function initPanel(): void {
               <div class="overview-graph-head">
                 <span class="overview-graph-title">
                   <span class="run-kind-pill is-parallel">${SVG_KIND_PARALLEL}<span>Fan-out</span></span>
-                  <span>Orquestrador → ${parallelDiagram.totalAgents} ${parallelDiagram.totalAgents === 1 ? 'agente' : 'agentes'}</span>
+                  <span>${escapeHtml(titleLabel)}</span>
                 </span>
                 <span class="overview-graph-actions">${zoomBtnHtml}</span>
               </div>
               <div class="flow-diagram-box">
                 ${parallelDiagram.svgHtml}
               </div>
+              ${wavePillsHtml}
               ${parallelDiagram.legendHtml}
             </div>
             ${lanesHtml}

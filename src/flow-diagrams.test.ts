@@ -78,7 +78,7 @@ describe('renderSoloDiagramSvg', () => {
 })
 
 describe('renderParallelDiagramSvg', () => {
-  test('renders ↓ brief for working and ↑ entrega for done with zero peer-to-peer edges', () => {
+  test('focuses on active agents when live by default and reveals ↓ brief / ↑ entrega when showCompletedInWave is true', () => {
     const members: SwarmMember[] = [
       makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working', model: 'gemini-4-neon-high' }),
       makeMember({
@@ -105,33 +105,144 @@ describe('renderParallelDiagramSvg', () => {
       })
     ]
 
-    const liveRes = renderParallelDiagramSvg(members, null, { isLive: true, idPrefix: 'ov-par' })
-    assert.equal(liveRes.totalAgents, 3)
-    assert.equal(liveRes.shownAgents, 3)
-    assert.ok(liveRes.svgHtml.includes('Orchestrator'))
-    assert.ok(liveRes.svgHtml.includes('↓ brief'))
-    assert.ok(liveRes.svgHtml.includes('↑ entrega'))
-    assert.ok(liveRes.svgHtml.includes('✓ Done'))
-    assert.ok(liveRes.svgHtml.includes('isolados'))
-    assert.ok(liveRes.svgHtml.includes('data-jump-member="coder-a1b2"'))
-    assert.ok(liveRes.svgHtml.includes('data-jump-member="research-e5f6"'))
-    assert.ok(liveRes.svgHtml.includes('id="ov-par-arr-blue"'))
-    assert.ok(liveRes.svgHtml.includes('id="ov-par-arr-green"'))
-    assert.ok(liveRes.svgHtml.includes('class="anim-flow"'))
-    assert.ok(liveRes.svgHtml.includes('class="anim-pulse"'))
-    assert.ok(liveRes.legendHtml.includes('Zero conversa entre pares'))
+    // Default live mode: shows ONLY active (working/waiting) agents, counts done in wave
+    const liveActiveOnly = renderParallelDiagramSvg(members, null, { isLive: true, idPrefix: 'ov-par' })
+    assert.equal(liveActiveOnly.totalAgents, 3)
+    assert.equal(liveActiveOnly.activeCount, 2)
+    assert.equal(liveActiveOnly.doneInWaveCount, 1)
+    assert.equal(liveActiveOnly.olderHistoryCount, 0)
+    assert.equal(liveActiveOnly.shownAgents, 2)
+    assert.ok(liveActiveOnly.svgHtml.includes('Orchestrator'))
+    assert.ok(liveActiveOnly.svgHtml.includes('1 rodando · 1 aguardando · 1 concluído nesta rodada'))
+    assert.ok(liveActiveOnly.svgHtml.includes('↓ brief'))
+    assert.equal(liveActiveOnly.svgHtml.includes('data-jump-member="research-e5f6"'), false)
+    assert.ok(liveActiveOnly.svgHtml.includes('data-jump-member="coder-a1b2"'))
+    assert.ok(liveActiveOnly.svgHtml.includes('data-jump-member="coder-c3d4"'))
+    assert.ok(liveActiveOnly.svgHtml.includes('class="anim-flow"'))
+    assert.ok(liveActiveOnly.svgHtml.includes('class="anim-pulse"'))
+
+    // Expanded live wave (showCompletedInWave: true): shows active + done in wave
+    const liveExpanded = renderParallelDiagramSvg(members, null, {
+      isLive: true,
+      showCompletedInWave: true,
+      idPrefix: 'ov-par'
+    })
+    assert.equal(liveExpanded.shownAgents, 3)
+    assert.ok(liveExpanded.svgHtml.includes('↓ brief'))
+    assert.ok(liveExpanded.svgHtml.includes('↑ entrega'))
+    assert.ok(liveExpanded.svgHtml.includes('✓ Done'))
+    assert.ok(liveExpanded.svgHtml.includes('isolados'))
+    assert.ok(liveExpanded.svgHtml.includes('data-jump-member="research-e5f6"'))
+    assert.ok(liveExpanded.svgHtml.includes('id="ov-par-arr-blue"'))
+    assert.ok(liveExpanded.svgHtml.includes('id="ov-par-arr-green"'))
+    assert.ok(liveExpanded.legendHtml.includes('Zero conversa entre pares'))
 
     // Exactly 3 arrow paths (1 per subagent, all connecting Orchestrator <-> Agent, zero peer edges)
-    const arrowMatches = liveRes.svgHtml.match(/marker-end="url\(#ov-par-arr-/g) ?? []
+    const arrowMatches = liveExpanded.svgHtml.match(/marker-end="url\(#ov-par-arr-/g) ?? []
     assert.equal(arrowMatches.length, 3)
 
-    // When not live, 0% animation CPU: no anim-flow or anim-pulse classes
+    // When not live (history mode), 0% animation CPU and shows all agents normally
     const idleRes = renderParallelDiagramSvg(members, null, { isLive: false, idPrefix: 'ov-par' })
+    assert.equal(idleRes.shownAgents, 3)
     assert.equal(idleRes.svgHtml.includes('anim-flow'), false)
     assert.equal(idleRes.svgHtml.includes('anim-pulse'), false)
   })
 
-  test('scales cleanly across 0, 1, 3, 6, and 8 agents with priority sorting and +N pill', () => {
+  test('live wave with 1 running + 5 done in turn + 3 older turns shows only 1 active card by default and 6 when expanded', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working', model: 'gemini-4-neon-high' }),
+      makeMember({ name: 'active-now', role: 'coder', phase: 'working', inCurrentTurn: true, updatedAtMs: 5000 }),
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeMember({
+          name: `wave-done-${i + 1}`,
+          role: 'coder',
+          phase: 'stopped',
+          killed: true,
+          inCurrentTurn: true,
+          updatedAtMs: 4000 - i * 10
+        })
+      ),
+      ...Array.from({ length: 3 }, (_, i) =>
+        makeMember({
+          name: `old-turn-${i + 1}`,
+          role: 'research',
+          phase: 'stopped',
+          killed: true,
+          inCurrentTurn: false,
+          updatedAtMs: 1000 - i * 10
+        })
+      )
+    ]
+
+    const collapsed = renderParallelDiagramSvg(members, null, {
+      isLive: true,
+      showCompletedInWave: false,
+      idPrefix: 'wave-c'
+    })
+    assert.equal(collapsed.totalAgents, 9)
+    assert.equal(collapsed.activeCount, 1)
+    assert.equal(collapsed.doneInWaveCount, 5)
+    assert.equal(collapsed.olderHistoryCount, 3)
+    assert.equal(collapsed.shownAgents, 1)
+    assert.ok(collapsed.svgHtml.includes('data-jump-member="active-now"'))
+    assert.ok(collapsed.svgHtml.includes('1 rodando · 5 concluídos nesta rodada'))
+    assert.equal(collapsed.svgHtml.includes('wave-done-1'), false)
+    assert.equal(collapsed.svgHtml.includes('old-turn-1'), false)
+
+    const expanded = renderParallelDiagramSvg(members, null, {
+      isLive: true,
+      showCompletedInWave: true,
+      idPrefix: 'wave-e',
+      maxCards: 6
+    })
+    assert.equal(expanded.shownAgents, 6)
+    assert.equal(expanded.olderHistoryCount, 3)
+    assert.ok(expanded.svgHtml.includes('data-jump-member="active-now"'))
+    assert.ok(expanded.svgHtml.includes('data-jump-member="wave-done-5"'))
+    assert.equal(expanded.svgHtml.includes('old-turn-1'), false)
+    // Multi-row layout (>3 cards) omits vertical "isolados" text between cards
+    assert.equal(expanded.svgHtml.includes('>isolados<'), false)
+  })
+
+  test('live wave with 0 active and orchestratorState running renders synthesizing status block', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working' }),
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeMember({
+          name: `done-wave-${i + 1}`,
+          phase: 'stopped',
+          killed: true,
+          inCurrentTurn: true
+        })
+      )
+    ]
+
+    const synth = renderParallelDiagramSvg(members, null, {
+      isLive: true,
+      showCompletedInWave: false,
+      orchestratorState: 'running',
+      idPrefix: 'synth'
+    })
+    assert.equal(synth.activeCount, 0)
+    assert.equal(synth.doneInWaveCount, 6)
+    assert.equal(synth.shownAgents, 0)
+    assert.ok(synth.svgHtml.includes('Finalizando turno · 6/6 entregues'))
+    assert.ok(synth.svgHtml.includes('✓ 6 entregas recebidas · Orquestrador montando resposta'))
+    assert.ok(synth.svgHtml.includes('class="anim-pulse"'))
+    assert.equal(synth.svgHtml.includes('data-jump-member="done-wave-1"'), false)
+
+    // Expanding shows the 6 delivered cards
+    const synthExpanded = renderParallelDiagramSvg(members, null, {
+      isLive: true,
+      showCompletedInWave: true,
+      orchestratorState: 'running',
+      idPrefix: 'synth-e'
+    })
+    assert.equal(synthExpanded.shownAgents, 6)
+    assert.ok(synthExpanded.svgHtml.includes('data-jump-member="done-wave-1"'))
+  })
+
+  test('scales cleanly across 0, 1, 3, 6, and 8 agents in history mode with priority sorting and +N pill', () => {
     // 0 agents
     const emptyRes = renderParallelDiagramSvg([], null, { idPrefix: 'p0' })
     assert.equal(emptyRes.totalAgents, 0)
@@ -144,9 +255,9 @@ describe('renderParallelDiagramSvg', () => {
     })
     assert.equal(oneRes.totalAgents, 1)
     assert.equal(oneRes.shownAgents, 1)
-    assert.equal(oneRes.svgHtml.includes('isolados'), false)
+    assert.equal(oneRes.svgHtml.includes('>isolados<'), false)
 
-    // 6 agents (2 rows of 3)
+    // 6 agents (2 rows of 3) — no vertical "isolados" text crossing 2nd-row tubes
     const sixMembers = Array.from({ length: 6 }, (_, i) =>
       makeMember({ name: `agent-${i + 1}`, phase: i < 2 ? 'working' : 'stopped', killed: i >= 2 })
     )
@@ -154,6 +265,7 @@ describe('renderParallelDiagramSvg', () => {
     assert.equal(sixRes.totalAgents, 6)
     assert.equal(sixRes.shownAgents, 6)
     assert.equal(sixRes.svgHtml.includes('oculto'), false)
+    assert.equal(sixRes.svgHtml.includes('>isolados<'), false)
     const sixArrows = sixRes.svgHtml.match(/marker-end="url\(#p6-arr-/g) ?? []
     assert.equal(sixArrows.length, 6)
 
@@ -204,7 +316,7 @@ describe('renderParallelDiagramSvg', () => {
 })
 
 describe('renderSwarmCycleDiagramSvg', () => {
-  test('renders bidirectional curved arcs (A→B and B→A), exchange counts, #seq pills, and latestExchangeText', () => {
+  test('merges bidirectional exchanges into 1 single arc per pair (⇄), avoids duplicate paths, and reports latestExchangeText', () => {
     const members: SwarmMember[] = [
       makeMember({ name: 'coordinator', role: 'coordinator', phase: 'working', model: 'gemini-4-neon-high' }),
       makeMember({ name: 'auditor-code', role: 'worker', phase: 'working', model: 'gemini-4-neon-high' }),
@@ -220,6 +332,8 @@ describe('renderSwarmCycleDiagramSvg', () => {
     ]
 
     const res = renderSwarmCycleDiagramSvg(members, messages, null, { isLive: true, idPrefix: 'ov-swm' })
+    assert.equal(res.activeWorkerCount, 2)
+    assert.equal(res.retiredWorkerCount, 0)
     assert.ok(res.svgHtml.includes('MURAL · 6 POSTS'))
     assert.ok(res.svgHtml.includes('⇄ debate em ciclo'))
     assert.ok(res.svgHtml.includes('@coordinator'))
@@ -227,16 +341,13 @@ describe('renderSwarmCycleDiagramSvg', () => {
     assert.ok(res.svgHtml.includes('@revisor'))
     assert.ok(res.svgHtml.includes('data-jump-member="auditor-code"'))
     assert.ok(res.svgHtml.includes('data-jump-member="revisor"'))
-    // Both peer directions rendered (blue forward + pink dashed return)
-    assert.ok(res.svgHtml.includes('url(#ov-swm-s-blue)'))
-    assert.ok(res.svgHtml.includes('url(#ov-swm-s-pink)'))
-    assert.ok(res.svgHtml.includes('stroke-dasharray="4 3"'))
+    // Bidirectional pair merged into 1 double-headed arc (marker-start + marker-end) with ⇄ label
+    assert.ok(res.svgHtml.includes('marker-start="url(#ov-swm-s-pink)"'))
+    assert.ok(res.svgHtml.includes('marker-end="url(#ov-swm-s-pink)"'))
+    assert.ok(res.svgHtml.includes('#5 ⇄ (4×)'))
     // Green done arrow and amber brief arrow
     assert.ok(res.svgHtml.includes('url(#ov-swm-s-green)'))
     assert.ok(res.svgHtml.includes('url(#ov-swm-s-amber)'))
-    // Bidirectional exchange count (2×) and clickable #seq labels
-    assert.ok(res.svgHtml.includes('2×'))
-    assert.ok(res.svgHtml.includes('data-jump-seq="4"'))
     assert.ok(res.svgHtml.includes('data-jump-seq="5"'))
     assert.ok(res.svgHtml.includes('data-jump-seq="6"'))
     assert.ok(res.svgHtml.includes('#6 [done]'))
@@ -244,15 +355,55 @@ describe('renderSwarmCycleDiagramSvg', () => {
     assert.equal(res.latestExchangeText, 'Última troca: #6 @revisor → @coordinator')
     assert.ok(res.legendHtml.includes('Última troca: #6 @revisor → @coordinator'))
 
-    // Verify both A->B and B->A paths use distinct quadratic curves
+    // Exactly 3 merged pair paths (coordinator-auditor, auditor-revisor, revisor-coordinator) — NOT 4!
     const qPaths = res.svgHtml.match(/<path d="M [^"]+ Q [^"]+"/g) ?? []
-    assert.equal(qPaths.length, 4) // coord->auditor, auditor->revisor, revisor->auditor, revisor->coord
-    assert.equal(new Set(qPaths).size, 4)
+    assert.equal(qPaths.length, 3)
+    assert.equal(new Set(qPaths).size, 3)
 
     // Idle mode disables animations
     const idleRes = renderSwarmCycleDiagramSvg(members, messages, null, { isLive: false, idPrefix: 'ov-swm' })
     assert.equal(idleRes.svgHtml.includes('anim-flow'), false)
     assert.equal(idleRes.svgHtml.includes('anim-pulse'), false)
+  })
+
+  test('live swarm hides killed/stopped workers by default and displays them with showRetired=true', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'working' }),
+      makeMember({ name: 'active-dev', role: 'worker', phase: 'working', lastReadSeq: 12 }),
+      makeMember({ name: 'active-rev', role: 'worker', phase: 'waiting', lastReadSeq: 11 }),
+      makeMember({ name: 'retired-1', role: 'worker', phase: 'killed', killed: true, lastReadSeq: 5 }),
+      makeMember({ name: 'retired-2', role: 'worker', phase: 'stopped', killed: false, lastReadSeq: 4 }),
+      makeMember({ name: 'retired-3', role: 'worker', phase: 'killed', killed: true, lastReadSeq: 3 })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 3, agent: 'retired-1', mentions: ['coordinator'], text: 'Old review' }),
+      makeMessage({ seq: 11, agent: 'active-dev', mentions: ['active-rev'], text: 'Ready to check' }),
+      makeMessage({ seq: 12, agent: 'active-rev', mentions: ['active-dev'], text: 'Looks good' })
+    ]
+
+    const liveDefault = renderSwarmCycleDiagramSvg(members, messages, null, {
+      isLive: true,
+      showRetired: false,
+      idPrefix: 'swm-live'
+    })
+    assert.equal(liveDefault.activeWorkerCount, 2)
+    assert.equal(liveDefault.retiredWorkerCount, 3)
+    assert.ok(liveDefault.svgHtml.includes('data-jump-member="active-dev"'))
+    assert.ok(liveDefault.svgHtml.includes('data-jump-member="active-rev"'))
+    assert.equal(liveDefault.svgHtml.includes('data-jump-member="retired-1"'), false)
+    assert.equal(liveDefault.svgHtml.includes('data-jump-member="retired-2"'), false)
+    assert.equal(liveDefault.svgHtml.includes('data-jump-member="retired-3"'), false)
+
+    const liveWithRetired = renderSwarmCycleDiagramSvg(members, messages, null, {
+      isLive: true,
+      showRetired: true,
+      idPrefix: 'swm-ret'
+    })
+    assert.equal(liveWithRetired.activeWorkerCount, 2)
+    assert.equal(liveWithRetired.retiredWorkerCount, 3)
+    assert.ok(liveWithRetired.svgHtml.includes('data-jump-member="retired-1"'))
+    assert.ok(liveWithRetired.svgHtml.includes('data-jump-member="retired-2"'))
+    assert.ok(liveWithRetired.svgHtml.includes('data-jump-member="retired-3"'))
   })
 
   test('ignores @all and self-mentions, attributes unmentioned worker posts to coordinator, and excludes parallel subagents', () => {
@@ -351,7 +502,7 @@ describe('renderSoloDiagramCompactHtml', () => {
 })
 
 describe('renderParallelDiagramCompactHtml', () => {
-  test('renders Orchestrator, ↓ brief vs ↑ entrega badges, formatted models, and clickable data-jump-member cards', () => {
+  test('shows only active agents + wave pill when live by default, and reveals done cards with showCompletedInWave=true', () => {
     const members: SwarmMember[] = [
       makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working', model: 'gemini-4-neon-high' }),
       makeMember({
@@ -375,28 +526,70 @@ describe('renderParallelDiagramCompactHtml', () => {
         killed: true,
         model: 'gemini-4-carbon-high',
         taskBrief: 'Mapear breakpoints do painel'
+      }),
+      makeMember({
+        name: 'old-turn-4',
+        role: 'research',
+        phase: 'stopped',
+        killed: true,
+        inCurrentTurn: false,
+        taskBrief: 'Rodada antiga'
       })
     ]
 
-    const html = renderParallelDiagramCompactHtml(members, null, { isLive: true })
-    assert.ok(html.includes('Orchestrator'))
-    assert.ok(html.includes('1 rodando'))
-    assert.ok(html.includes('1 aguardando'))
-    assert.ok(html.includes('1 done'))
-    assert.ok(html.includes('só falam com o Orquestrador · isolados'))
-    assert.ok(html.includes('↓ brief'))
-    assert.ok(html.includes('↑ entrega'))
-    assert.ok(html.includes('Running'))
-    assert.ok(html.includes('Waiting'))
-    assert.ok(html.includes('Done'))
-    assert.ok(html.includes('Gemini 4 Neon · High'))
-    assert.ok(html.includes('Claude Opus 5.5 · High'))
-    assert.ok(html.includes('data-jump-member="orchestrator"'))
-    assert.ok(html.includes('data-jump-member="coder-1"'))
-    assert.ok(html.includes('data-jump-member="reviewer-2"'))
-    assert.ok(html.includes('data-jump-member="research-3"'))
-    assert.ok(html.includes('Implementar renderizadores compactos'))
-    assert.equal(html.includes('data-toggle-overview-parallel'), false)
+    const htmlDefault = renderParallelDiagramCompactHtml(members, null, { isLive: true })
+    assert.ok(htmlDefault.includes('Orchestrator'))
+    assert.ok(htmlDefault.includes('1 rodando · 1 aguardando · 1 concluído nesta rodada'))
+    assert.ok(htmlDefault.includes('só falam com o Orquestrador · isolados'))
+    assert.ok(htmlDefault.includes('↓ brief'))
+    assert.ok(htmlDefault.includes('Running'))
+    assert.ok(htmlDefault.includes('Waiting'))
+    assert.ok(htmlDefault.includes('Gemini 4 Neon · High'))
+    assert.ok(htmlDefault.includes('Claude Opus 5.5 · High'))
+    assert.ok(htmlDefault.includes('data-jump-member="orchestrator"'))
+    assert.ok(htmlDefault.includes('data-jump-member="coder-1"'))
+    assert.ok(htmlDefault.includes('data-jump-member="reviewer-2"'))
+    assert.equal(htmlDefault.includes('data-jump-member="research-3"'), false)
+    assert.equal(htmlDefault.includes('data-jump-member="old-turn-4"'), false)
+    assert.ok(htmlDefault.includes('data-toggle-wave-done="true"'))
+    assert.ok(htmlDefault.includes('✓ 1 concluído nesta rodada (ver)'))
+    assert.ok(htmlDefault.includes('+ 1 de rodadas anteriores'))
+    assert.ok(htmlDefault.includes('Implementar renderizadores compactos'))
+    assert.equal(htmlDefault.includes('data-toggle-overview-parallel'), false)
+
+    const htmlExpanded = renderParallelDiagramCompactHtml(members, null, {
+      isLive: true,
+      showCompletedInWave: true
+    })
+    assert.ok(htmlExpanded.includes('data-jump-member="research-3"'))
+    assert.equal(htmlExpanded.includes('data-jump-member="old-turn-4"'), false)
+    assert.ok(htmlExpanded.includes('↑ entrega'))
+    assert.ok(htmlExpanded.includes('Done'))
+    assert.ok(htmlExpanded.includes('Ocultar concluídos desta rodada (1)'))
+  })
+
+  test('renders synthesizing summary block in compact mode when 0 active and orchestrator is running', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'orchestrator', role: 'orchestrator', phase: 'working' }),
+      ...Array.from({ length: 5 }, (_, i) =>
+        makeMember({
+          name: `done-${i + 1}`,
+          phase: 'stopped',
+          killed: true,
+          inCurrentTurn: true
+        })
+      )
+    ]
+
+    const html = renderParallelDiagramCompactHtml(members, null, {
+      isLive: true,
+      showCompletedInWave: false,
+      orchestratorState: 'running'
+    })
+    assert.ok(html.includes('Finalizando turno · 5/5 entregues'))
+    assert.ok(html.includes('✓ 5 entregas recebidas · Orquestrador montando resposta'))
+    assert.ok(html.includes('✓ 5 concluídos nesta rodada (ver)'))
+    assert.equal(html.includes('data-jump-member="done-1"'), false)
   })
 
   test('respects showAll=false (all active + max 5 completed) vs showAll=true with toggle button', () => {
@@ -525,6 +718,33 @@ describe('renderSwarmCycleDiagramCompactHtml', () => {
     assert.equal(chipMatches.length, 3)
   })
 
+  test('hides killed workers in live compact swarm by default and toggles with showRetired', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'working' }),
+      makeMember({ name: 'live-worker', role: 'worker', phase: 'working' }),
+      makeMember({ name: 'dead-rev-1', role: 'worker', phase: 'killed', killed: true }),
+      makeMember({ name: 'dead-rev-2', role: 'worker', phase: 'stopped', killed: false })
+    ]
+
+    const compactDefault = renderSwarmCycleDiagramCompactHtml(members, [], null, {
+      isLive: true,
+      showRetired: false
+    })
+    assert.ok(compactDefault.includes('data-jump-member="live-worker"'))
+    assert.equal(compactDefault.includes('data-jump-member="dead-rev-1"'), false)
+    assert.equal(compactDefault.includes('data-jump-member="dead-rev-2"'), false)
+    assert.ok(compactDefault.includes('data-toggle-swarm-retired="true"'))
+    assert.ok(compactDefault.includes('Mostrar aposentados (2)'))
+
+    const compactShown = renderSwarmCycleDiagramCompactHtml(members, [], null, {
+      isLive: true,
+      showRetired: true
+    })
+    assert.ok(compactShown.includes('data-jump-member="dead-rev-1"'))
+    assert.ok(compactShown.includes('data-jump-member="dead-rev-2"'))
+    assert.ok(compactShown.includes('Ocultar aposentados'))
+  })
+
   test('escapes XSS payloads and ignores prototype keys in plan.tasks', () => {
     const members: SwarmMember[] = [
       makeMember({ name: 'coordinator', role: 'coordinator' }),
@@ -546,5 +766,31 @@ describe('renderSwarmCycleDiagramCompactHtml', () => {
     assert.equal(html.includes('<svg/'), false)
     assert.equal(html.includes('function toString'), false)
     assert.ok(html.includes('&lt;script&gt;'))
+  })
+
+  test('clamps maxWorkers > 6 without throwing and omits dead retired toggle when activeWorkerCount is 0', () => {
+    const manyWorkers: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'working' }),
+      ...Array.from({ length: 8 }, (_, i) =>
+        makeMember({ name: `w-${i + 1}`, role: 'worker', phase: 'stopped', killed: true })
+      )
+    ]
+
+    // Must clamp maxWorkers to 6 safely without TypeError
+    const svgRes = renderSwarmCycleDiagramSvg(manyWorkers, [], null, {
+      isLive: true,
+      maxWorkers: 12,
+      idPrefix: 'clamp-test'
+    })
+    assert.equal(svgRes.activeWorkerCount, 0)
+    assert.equal(svgRes.retiredWorkerCount, 8)
+    assert.ok(svgRes.svgHtml.includes('+2 workers no enxame'))
+
+    // Compact live view with 0 active workers shows fallback retired workers and MUST NOT emit dead toggle
+    const compactHtml = renderSwarmCycleDiagramCompactHtml(manyWorkers, [], null, {
+      isLive: true,
+      showRetired: false
+    })
+    assert.equal(compactHtml.includes('data-toggle-swarm-retired'), false)
   })
 })

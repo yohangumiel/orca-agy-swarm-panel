@@ -39,6 +39,7 @@ import {
   resolveBrainRootsAsync,
   type SwarmDiscoveryCache
 } from './discovery'
+import { clearSubagentCachesForTest } from './subagents'
 import * as worker from './worker'
 
 let tempDirs: string[] = []
@@ -2371,7 +2372,9 @@ describe('worker: integration with mountWorker & mockHost', () => {
     await w.deactivate()
   })
 
-  test('v0.3.0: keepFinishedSwarmVisible keeps recently finished or open-session swarm visible, supports dismiss, and respects false', async () => {
+  test('v0.3.0: keepFinishedSwarmVisible defaults to false (auto-clears to recentSwarms) and supports opt-in true + dismiss', async () => {
+    assert.equal(worker.parsePluginSettings(undefined).keepFinishedSwarmVisible, false)
+
     const tmpRoot = await createTempDir('agy-v3-sticky-')
     const brainRoot = path.join(tmpRoot, 'brain')
     const workspaceDir = path.join(tmpRoot, 'WorkspaceA')
@@ -2442,6 +2445,53 @@ describe('worker: integration with mountWorker & mockHost', () => {
       }
     })
 
+    // A. Default setting (keepFinishedSwarmVisible omitted -> false):
+    // Auto-clears to activeSwarm: null (Solo/Ready) while keeping the finished run in recentSwarms.
+    const hostDefault = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: true,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        showOtherWorkspaces: false,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'WorkspaceA',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-a',
+              kind: 'folder',
+              name: 'WorkspaceA',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const wDefault = await mountWorker(worker, { host: hostDefault })
+    const snapDefault = await wDefault.request('swarm.getState')
+    assert.equal(snapDefault.activeSwarmId, null)
+    assert.equal(snapDefault.activeSwarm, null)
+    assert.equal(snapDefault.isRecentlyFinished, false)
+    assert.ok(snapDefault.recentSwarms.some((item) => item.swarmId === 'swarm-recent-done'))
+    assert.equal(cliCalls.length, 0)
+    await wDefault.deactivate()
+
+    // B. Opt-in keepFinishedSwarmVisible: true -> keeps recently finished or open-session swarm visible + dismiss.
     const host = mockHost({
       settings: {
         autoOpenOnSwarmStart: true,
@@ -2548,7 +2598,7 @@ describe('worker: integration with mountWorker & mockHost', () => {
 
     await w.deactivate()
 
-    // With keepFinishedSwarmVisible: false and showOtherWorkspaces: true -> no sticky, setting reflected.
+    // C. Explicit keepFinishedSwarmVisible: false and showOtherWorkspaces: true -> no sticky, setting reflected.
     const hostOff = mockHost({
       settings: {
         autoOpenOnSwarmStart: false,
@@ -2591,7 +2641,192 @@ describe('worker: integration with mountWorker & mockHost', () => {
     assert.equal(snapOff.activeSwarm, null)
     assert.equal(snapOff.isRecentlyFinished, false)
     assert.equal(snapOff.showOtherWorkspaces, true)
+    assert.ok(snapOff.recentSwarms.some((item) => item.swarmId === 'swarm-recent-done'))
     await wOff.deactivate()
+  })
+
+  test('v0.10.0: status bar uses current-turn wave count, shows Finishing while orchestrator synthesizes, and auto-clears on idle', async () => {
+    clearSubagentCachesForTest()
+    const tmpRoot = await createTempDir('agy-v10-turn-statusbar-')
+    const sessionDir = path.join(tmpRoot, 'slot-v10')
+    const brainRoot = path.join(sessionDir, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'WaveRepo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    const dbPath = path.join(sessionDir, 'conversation_summaries.db')
+    const wsUri = (() => {
+      const norm = workspaceDir.replace(/\\/g, '/')
+      return /^[A-Za-z]:\//.test(norm) ? `file:///${encodeURI(norm)}` : `file://${encodeURI(norm)}`
+    })()
+    const wsUris = JSON.stringify([wsUri])
+
+    const specifier = 'node:sqlite'
+    const { DatabaseSync } = (await import(specifier)) as {
+      DatabaseSync: new (location: string) => {
+        exec(sql: string): void
+        prepare(sql: string): { run(...params: unknown[]): unknown }
+        close(): void
+      }
+    }
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          preview TEXT NOT NULL DEFAULT '',
+          last_modified_time datetime NOT NULL,
+          last_user_input_time datetime NOT NULL DEFAULT '',
+          workspace_uris TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT '',
+          agent_name TEXT NOT NULL DEFAULT '',
+          parent_conversation_id TEXT NOT NULL DEFAULT '',
+          spawner_conversation_id TEXT NOT NULL DEFAULT '',
+          not_fully_idle numeric NOT NULL DEFAULT 0,
+          killed numeric NOT NULL DEFAULT 0,
+          has_waiting_steps numeric NOT NULL DEFAULT 0
+        );
+      `)
+      const ins = db.prepare(`
+        INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      ins.run(
+        'par-turn-1',
+        'Wave Sprint',
+        '',
+        '2026-12-27 18:05:30+00:00',
+        '2026-12-27 18:00:00+00:00',
+        wsUris,
+        'CASCADE_RUN_STATUS_IDLE',
+        '',
+        '',
+        '',
+        1,
+        0,
+        0
+      )
+      // 2 historical subagents from previous turn
+      ins.run('old-1', 'Old 1', '', '2026-12-27 17:40:00+00:00', '', wsUris, 'CASCADE_RUN_STATUS_IDLE', 'coder', 'par-turn-1', 'par-turn-1', 0, 0, 0)
+      ins.run('old-2', 'Old 2', '', '2026-12-27 17:42:00+00:00', '', wsUris, 'CASCADE_RUN_STATUS_IDLE', 'coder', 'par-turn-1', 'par-turn-1', 0, 0, 0)
+      // 5 completed in current turn + 1 working
+      for (let i = 1; i <= 5; i += 1) {
+        ins.run(`cur-${i}`, `Cur ${i}`, '', `2026-12-27 18:0${i}:00+00:00`, '', wsUris, 'CASCADE_RUN_STATUS_IDLE', 'coder', 'par-turn-1', 'par-turn-1', 0, 0, 0)
+      }
+      ins.run('cur-6', 'Cur 6', '', '2026-12-27 18:05:30+00:00', '', wsUris, 'CASCADE_RUN_STATUS_RUNNING', 'coder', 'par-turn-1', 'par-turn-1', 1, 0, 0)
+    } finally {
+      db.close()
+    }
+
+    let nowMs = Date.UTC(2026, 11, 27, 18, 6, 0)
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-wave',
+          branch: 'main',
+          displayName: 'WaveRepo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-wave',
+              kind: 'folder',
+              name: 'WaveRepo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // 1. 1 working out of 6 in current turn (ignoring 2 historical) -> "Parallel 1/6"
+    const snapWave = await w.request('swarm.getState')
+    assert.equal(snapWave.activeSwarmId, 'par-turn-1')
+    assert.equal(snapWave.activeSwarm?.orchestratorState, 'waiting')
+    const sb1 = host.callsOf('statusBar.update')
+    const last1 = sb1[sb1.length - 1]
+    assert.ok(isRecord(last1))
+    assert.equal(last1.visible, true)
+    assert.equal(last1.text, 'Parallel 1/6')
+    assert.equal(last1.tone, 'accent')
+
+    // 2. Last worker finishes while parent is still RUNNING (synthesizing) -> "Parallel · Finishing"
+    nowMs += 10_000
+    {
+      const db2 = new DatabaseSync(dbPath)
+      try {
+        db2.prepare(
+          `UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, last_modified_time = '2026-12-27 18:06:05+00:00' WHERE conversation_id = 'cur-6'`
+        ).run()
+        db2.prepare(
+          `UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1, last_modified_time = '2026-12-27 18:06:08+00:00' WHERE conversation_id = 'par-turn-1'`
+        ).run()
+      } finally {
+        db2.close()
+      }
+    }
+    clearSubagentCachesForTest()
+
+    const snapFinishing = await w.request('swarm.refresh')
+    assert.equal(snapFinishing.activeSwarmId, 'par-turn-1')
+    assert.equal(snapFinishing.activeSwarm?.isActive, true)
+    assert.equal(snapFinishing.activeSwarm?.orchestratorState, 'running')
+    const sb2 = host.callsOf('statusBar.update')
+    const last2 = sb2[sb2.length - 1]
+    assert.ok(isRecord(last2))
+    assert.equal(last2.visible, true)
+    assert.equal(last2.text, 'Parallel · Finishing')
+    assert.equal(last2.tone, 'accent')
+
+    // 3. Parent returns turn (IDLE, not_fully_idle=0) -> auto-clears to null, remains in recentSwarms!
+    nowMs += 15_000
+    {
+      const db3 = new DatabaseSync(dbPath)
+      try {
+        db3.prepare(
+          `UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, last_modified_time = '2026-12-27 18:06:20+00:00' WHERE conversation_id = 'par-turn-1'`
+        ).run()
+      } finally {
+        db3.close()
+      }
+    }
+    clearSubagentCachesForTest()
+
+    const snapDone = await w.request('swarm.refresh')
+    assert.equal(snapDone.activeSwarmId, null)
+    assert.equal(snapDone.activeSwarm, null)
+    assert.equal(snapDone.isRecentlyFinished, false)
+    assert.ok(snapDone.recentSwarms.some((item) => item.swarmId === 'par-turn-1'))
+    const sb3 = host.callsOf('statusBar.update')
+    assert.deepEqual(sb3[sb3.length - 1], { id: 'swarm-status', visible: false })
+
+    await w.deactivate()
+    clearSubagentCachesForTest()
   })
 
   test('v0.3.0: extractBoardScreenshots and secure swarm.getScreenshot handler', async () => {

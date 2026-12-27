@@ -597,6 +597,12 @@ export function enforceSnapshotBudget(
           ...(snapshot.activeSwarm.runKind !== undefined
             ? { runKind: snapshot.activeSwarm.runKind }
             : {}),
+          ...(snapshot.activeSwarm.lastUserInputAtMs !== undefined
+            ? { lastUserInputAtMs: snapshot.activeSwarm.lastUserInputAtMs }
+            : {}),
+          ...(snapshot.activeSwarm.orchestratorState !== undefined
+            ? { orchestratorState: snapshot.activeSwarm.orchestratorState }
+            : {}),
           plan: snapshot.activeSwarm.plan
             ? {
                 goalTitle: snapshot.activeSwarm.plan.goalTitle,
@@ -611,7 +617,9 @@ export function enforceSnapshotBudget(
           members: snapshot.activeSwarm.members.map((m) => ({
             ...m,
             ...(m.taskBrief !== undefined ? { taskBrief: m.taskBrief } : {}),
-            ...(m.memberOrigin !== undefined ? { memberOrigin: m.memberOrigin } : {})
+            ...(m.memberOrigin !== undefined ? { memberOrigin: m.memberOrigin } : {}),
+            ...(m.updatedAtMs !== undefined ? { updatedAtMs: m.updatedAtMs } : {}),
+            ...(m.inCurrentTurn !== undefined ? { inCurrentTurn: m.inCurrentTurn } : {})
           })),
           messages: snapshot.activeSwarm.messages.map((m) => ({
             ...m,

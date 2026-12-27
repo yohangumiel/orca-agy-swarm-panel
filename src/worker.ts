@@ -32,6 +32,7 @@ import {
   safeJsonParse
 } from './parser'
 import { getMemberTranscript } from './transcript'
+import { invalidateSubagentDbCache } from './subagents'
 
 export { RECENTLY_FINISHED_WINDOW_MS }
 
@@ -120,7 +121,7 @@ export function parsePluginSettings(raw: Record<string, JsonValue> | undefined):
     typeof raw?.hideStatusBarWhenInactive === 'boolean' ? raw.hideStatusBarWhenInactive : true
   const pollIntervalMs = clampPollIntervalMs(raw?.pollIntervalMs)
   const keepFinishedSwarmVisible =
-    typeof raw?.keepFinishedSwarmVisible === 'boolean' ? raw.keepFinishedSwarmVisible : true
+    typeof raw?.keepFinishedSwarmVisible === 'boolean' ? raw.keepFinishedSwarmVisible : false
   const showOtherWorkspaces =
     typeof raw?.showOtherWorkspaces === 'boolean' ? raw.showOtherWorkspaces : false
   const notifyOnSwarmEvents =
@@ -571,12 +572,21 @@ function computeStatusBarPayload(
     }
   }
 
-  const workers = activeSwarm.detail.members.filter((m) => m.role !== 'coordinator')
+  const allWorkers = activeSwarm.detail.members.filter((m) => m.role !== 'coordinator')
+  const hasTurnScopedWorkers = allWorkers.some((m) => m.inCurrentTurn !== undefined)
+  const waveWorkers = hasTurnScopedWorkers
+    ? allWorkers.filter((m) => m.inCurrentTurn !== false)
+    : allWorkers
+  const workers = waveWorkers.length > 0 ? waveWorkers : allWorkers
   const workingCount = workers.filter((m) => !m.killed && m.phase === 'working').length
   const waitingCount = workers.filter(
     (m) => !m.killed && (m.phase === 'waiting' || m.phase === 'running')
   ).length
   const totalWorkers = workers.length
+  const isFinishing =
+    activeSwarm.detail.isActive &&
+    workingCount === 0 &&
+    activeSwarm.detail.orchestratorState === 'running'
 
   const latestMsg =
     activeSwarm.detail.messages.length > 0
@@ -586,7 +596,7 @@ function computeStatusBarPayload(
   let tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' = 'success'
   if (latestMsg && (latestMsg.kind === 'stall' || latestMsg.kind === 'escalate')) {
     tone = 'warning'
-  } else if (workingCount > 0) {
+  } else if (workingCount > 0 || isFinishing) {
     tone = 'accent'
   }
 
@@ -594,13 +604,21 @@ function computeStatusBarPayload(
   const modeLabel = isParallel ? 'Parallel' : 'Swarm'
 
   const text = truncateStatusBarField(
-    totalWorkers > 0 ? `${modeLabel} ${workingCount}/${totalWorkers}` : `${modeLabel} Active`,
+    isFinishing
+      ? `${modeLabel} · Finishing`
+      : totalWorkers > 0
+        ? `${modeLabel} ${workingCount}/${totalWorkers}`
+        : `${modeLabel} Active`,
     MAX_STATUS_BAR_TEXT_CHARS
   )
   const tooltip = truncateStatusBarField(
-    isParallel
-      ? `Parallel · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${totalWorkers} subagents)`
-      : `Swarm · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`,
+    isFinishing
+      ? isParallel
+        ? `Parallel · ${activeSwarm.detail.title} — Orchestrator finishing (${totalWorkers} subagents)`
+        : `Swarm · ${activeSwarm.detail.title} — Orchestrator finishing (${activeSwarm.detail.totalMessageCount} msgs)`
+      : isParallel
+        ? `Parallel · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${totalWorkers} subagents)`
+        : `Swarm · ${activeSwarm.detail.title} — ${workingCount} working, ${waitingCount} waiting (${activeSwarm.detail.totalMessageCount} msgs)`,
     MAX_STATUS_BAR_TOOLTIP_CHARS
   )
 
@@ -1466,6 +1484,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   rt.disposables.push(
     orca.panels.handle('swarm.refresh', async () => {
+      invalidateSubagentDbCache()
       return refreshState(rt, { postIfChanged: true, forcePost: true })
     })
   )
@@ -1491,6 +1510,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   rt.disposables.push(
     orca.commands.register('agySwarm.refresh', async () => {
+      invalidateSubagentDbCache()
       const snapshot = await refreshState(rt, { postIfChanged: true, forcePost: true })
       return `Refreshed AgY Swarm (${snapshot.recentSwarms.length} swarms)`
     })
@@ -1523,6 +1543,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (rt.recentAgentEvents.length > MAX_RECENT_EVENTS * 2) {
         pruneRecentAgentEvents(rt, getNowMs())
       }
+      invalidateSubagentDbCache()
       scheduleDebouncedRefresh(rt)
     })
   )

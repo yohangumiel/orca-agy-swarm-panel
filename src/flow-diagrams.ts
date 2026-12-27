@@ -19,12 +19,16 @@ export interface ParallelDiagramOptions {
   isLive?: boolean
   idPrefix?: string
   maxCards?: number
+  showCompletedInWave?: boolean
+  orchestratorState?: 'running' | 'waiting' | 'idle'
 }
 
 export interface ParallelCompactDiagramOptions {
   isLive?: boolean
   showAll?: boolean
   hideOverflowToggle?: boolean
+  showCompletedInWave?: boolean
+  orchestratorState?: 'running' | 'waiting' | 'idle'
 }
 
 export interface ParallelDiagramResult {
@@ -32,6 +36,9 @@ export interface ParallelDiagramResult {
   legendHtml: string
   totalAgents: number
   shownAgents: number
+  activeCount: number
+  doneInWaveCount: number
+  olderHistoryCount: number
 }
 
 export interface SwarmCycleDiagramOptions {
@@ -39,17 +46,21 @@ export interface SwarmCycleDiagramOptions {
   idPrefix?: string
   maxWorkers?: number
   totalMessageCount?: number
+  showRetired?: boolean
 }
 
 export interface SwarmCompactDiagramOptions {
   isLive?: boolean
   totalMessageCount?: number
+  showRetired?: boolean
 }
 
 export interface SwarmCycleDiagramResult {
   svgHtml: string
   legendHtml: string
   latestExchangeText: string
+  activeWorkerCount: number
+  retiredWorkerCount: number
 }
 
 const BROADCAST_TARGETS = new Set(['all', 'everyone', 'swarm', 'here'])
@@ -126,6 +137,60 @@ function phasePriority(phase: 'working' | 'waiting' | 'done' | 'unknown'): numbe
   return 3
 }
 
+interface ClassifiedParallelItem {
+  member: SwarmMember
+  phase: 'working' | 'waiting' | 'done' | 'unknown'
+  index: number
+}
+
+function sortParallelItems(items: readonly ClassifiedParallelItem[]): ClassifiedParallelItem[] {
+  return [...items].sort((a, b) => {
+    const diff = phasePriority(a.phase) - phasePriority(b.phase)
+    if (diff !== 0) return diff
+    const aUpdated = typeof a.member.updatedAtMs === 'number' ? a.member.updatedAtMs : 0
+    const bUpdated = typeof b.member.updatedAtMs === 'number' ? b.member.updatedAtMs : 0
+    if (bUpdated !== aUpdated) return bUpdated - aUpdated
+    if (b.member.lastReadSeq !== a.member.lastReadSeq) {
+      return b.member.lastReadSeq - a.member.lastReadSeq
+    }
+    return a.index - b.index
+  })
+}
+
+function isSwarmWorkerActive(member: SwarmMember): boolean {
+  return !member.killed && member.phase !== 'killed' && member.phase !== 'stopped'
+}
+
+interface RectBox {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+function rectOverlapArea(a: RectBox, b: RectBox): number {
+  const ox = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1))
+  if (ox <= 0) return 0
+  const oy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1))
+  return ox * oy
+}
+
+function evalQuadBezier(
+  x0: number,
+  y0: number,
+  cx: number,
+  cy: number,
+  x1: number,
+  y1: number,
+  t: number
+): { x: number; y: number } {
+  const mt = 1 - t
+  return {
+    x: mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+    y: mt * mt * y0 + 2 * mt * t * cy + t * t * y1
+  }
+}
+
 /**
  * Renders the clean Solo mode architecture diagram (`Você ⇄ Agente único`),
  * matching the approved v0.8 mockup for single-agent chat workspaces.
@@ -178,66 +243,109 @@ export function renderParallelDiagramSvg(
 ): ParallelDiagramResult {
   const p = sanitizeIdPrefix(options?.idPrefix, 'par')
   const isLive = Boolean(options?.isLive)
+  const showCompletedInWave = Boolean(options?.showCompletedInWave)
+  const orchestratorState = options?.orchestratorState
   const maxCards = Math.max(1, Math.floor(options?.maxCards ?? 6))
 
   const orchestrator = members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
   const rawSubagents = members.filter((m) => m !== orchestrator)
 
-  const classified = rawSubagents.map((member, index) => ({
+  const classified: ClassifiedParallelItem[] = rawSubagents.map((member, index) => ({
     member,
     phase: classifyMemberPhase(member),
     index
   }))
 
-  let workingCount = 0
-  let waitingCount = 0
-  let doneCount = 0
-  for (const item of classified) {
-    if (item.phase === 'working') workingCount += 1
-    else if (item.phase === 'waiting') waitingCount += 1
-    else if (item.phase === 'done') doneCount += 1
+  const currentWave = isLive
+    ? classified.filter((item) => item.member.inCurrentTurn !== false)
+    : classified
+  const olderHistoryCount = isLive ? classified.length - currentWave.length : 0
+
+  const activeItems = sortParallelItems(
+    currentWave.filter((item) => item.phase === 'working' || item.phase === 'waiting')
+  )
+  const doneInWaveItems = sortParallelItems(
+    currentWave.filter((item) => item.phase !== 'working' && item.phase !== 'waiting')
+  )
+
+  const activeCount = activeItems.length
+  const doneInWaveCount = doneInWaveItems.length
+  const workingCount = activeItems.filter((item) => item.phase === 'working').length
+  const waitingCount = activeItems.filter((item) => item.phase === 'waiting').length
+
+  const isSynthesizingCollapsed =
+    isLive && activeCount === 0 && doneInWaveCount > 0 && !showCompletedInWave
+
+  let candidateItems: ClassifiedParallelItem[]
+  if (isLive) {
+    if (activeCount > 0) {
+      candidateItems = showCompletedInWave ? [...activeItems, ...doneInWaveItems] : activeItems
+    } else if (doneInWaveCount > 0) {
+      candidateItems = showCompletedInWave ? doneInWaveItems : []
+    } else {
+      candidateItems = []
+    }
+  } else {
+    candidateItems = sortParallelItems(classified)
   }
 
-  // Prioritize working -> waiting -> recent/active -> done
-  const sorted = [...classified].sort((a, b) => {
-    const diff = phasePriority(a.phase) - phasePriority(b.phase)
-    if (diff !== 0) return diff
-    if (b.member.lastReadSeq !== a.member.lastReadSeq) {
-      return b.member.lastReadSeq - a.member.lastReadSeq
-    }
-    return a.index - b.index
-  })
-
-  const visible = sorted.slice(0, maxCards)
+  const visible = candidateItems.slice(0, maxCards)
   const totalAgents = rawSubagents.length
   const shownAgents = visible.length
-  const hiddenCount = Math.max(0, totalAgents - shownAgents)
+  const hiddenCount = Math.max(0, candidateItems.length - shownAgents)
 
   const orchName = orchestrator?.name || 'orchestrator'
-  const orchModel = compactModelLabel(orchestrator?.model || '', 22)
-  const orchCountParts: string[] = []
-  if (workingCount > 0) orchCountParts.push(`${workingCount} rodando`)
-  if (waitingCount > 0) orchCountParts.push(`${waitingCount} aguardando`)
-  if (doneCount > 0 || totalAgents > 0) orchCountParts.push(`${doneCount} done`)
-  const orchSubLine = [orchModel, orchCountParts.join(' · ') || '0 agentes']
-    .filter(Boolean)
-    .join(' · ')
+  const orchModel = compactModelLabel(orchestrator?.model || '', 18)
 
-  const cardW = 184
+  let orchSubLine: string
+  if (isLive) {
+    if (activeCount > 0) {
+      const parts: string[] = []
+      if (workingCount > 0) parts.push(`${workingCount} rodando`)
+      if (waitingCount > 0) parts.push(`${waitingCount} aguardando`)
+      if (doneInWaveCount > 0) {
+        parts.push(
+          `${doneInWaveCount} ${doneInWaveCount === 1 ? 'concluído' : 'concluídos'} nesta rodada`
+        )
+      } else {
+        parts.push('aguardando entrega')
+      }
+      orchSubLine = parts.join(' · ')
+    } else if (doneInWaveCount > 0) {
+      orchSubLine = `Finalizando turno · ${doneInWaveCount}/${doneInWaveCount} ${doneInWaveCount === 1 ? 'entregue' : 'entregues'}`
+    } else {
+      orchSubLine =
+        orchestratorState === 'running'
+          ? 'Trabalhando na resposta'
+          : 'Nenhum subagente ativo agora'
+    }
+  } else {
+    const orchCountParts: string[] = []
+    if (workingCount > 0) orchCountParts.push(`${workingCount} rodando`)
+    if (waitingCount > 0) orchCountParts.push(`${waitingCount} aguardando`)
+    if (doneInWaveCount > 0 || totalAgents > 0) orchCountParts.push(`${doneInWaveCount} done`)
+    orchSubLine = orchCountParts.join(' · ') || '0 agentes'
+  }
+
+  const rowCount = visible.length > 0 ? Math.ceil(visible.length / 3) : 0
+  const multiRow = rowCount > 1
+  const cardW = multiRow ? 176 : 184
   const cardH = 92
   const firstRowY = 186
-  const rowStride = 148
-  const rowCount = visible.length > 0 ? Math.ceil(visible.length / 3) : 0
-  const baseHeight =
-    rowCount === 0
+  const rowStride = multiRow ? 152 : 148
+  const baseHeight = isSynthesizingCollapsed
+    ? 206
+    : rowCount === 0
       ? 182
       : firstRowY + (rowCount - 1) * rowStride + cardH + (hiddenCount > 0 ? 44 : 26)
 
-  const orchX = 175
+  const orchX = 136
   const orchY = 14
-  const orchW = 290
+  const orchW = 368
   const orchH = 62
   const orchBottomY = orchY + orchH
+  const isOrchPulsing =
+    isLive && (workingCount > 0 || (activeCount === 0 && doneInWaveCount > 0 && orchestratorState === 'running'))
 
   const defsHtml = [
     '<defs>',
@@ -260,15 +368,26 @@ export function renderParallelDiagramSvg(
     ? ` class="flow-node-hit" data-jump-member="${escapeHtml(orchName)}" role="button" tabindex="0"`
     : ''
 
+  const orchPulseRingHtml =
+    isLive && activeCount === 0 && doneInWaveCount > 0 && orchestratorState === 'running'
+      ? `<circle cx="${orchX + orchW - 16}" cy="${orchY + 16}" r="5" fill="none" stroke="#fbbf24" stroke-width="1.8" class="anim-pulse"/><circle cx="${orchX + orchW - 16}" cy="${orchY + 16}" r="2.6" fill="#fbbf24"/>`
+      : ''
+
+  const orchModelRightX = orchPulseRingHtml ? orchX + orchW - 28 : orchX + orchW - 12
+
   const orchestratorHtml = [
     `<g${orchAttrs}>`,
     `<title>Orchestrator (${escapeHtml(orchName)})</title>`,
     `<rect x="${orchX}" y="${orchY}" width="${orchW}" height="${orchH}" rx="12" fill="rgba(245,158,11,0.11)" stroke="rgba(245,158,11,0.55)" stroke-width="1.8"/>`,
     renderBeeSvgGroup(orchName, 'coordinator', orchX + 30, orchY + 32, 28, {
-      activeDot: isLive && workingCount > 0
+      activeDot: isOrchPulsing
     }),
     `<text x="${orchX + 54}" y="${orchY + 26}" fill="currentColor" font-size="14" font-weight="700">Orchestrator</text>`,
-    `<text x="${orchX + 54}" y="${orchY + 44}" fill="#cbd5e1" font-size="11">${escapeHtml(truncateLine(orchSubLine, 38))}</text>`,
+    orchModel
+      ? `<text x="${orchModelRightX}" y="${orchY + 25}" text-anchor="end" fill="#94a3b8" font-size="9.5">${escapeHtml(orchModel)}</text>`
+      : '',
+    orchPulseRingHtml,
+    `<text x="${orchX + 54}" y="${orchY + 45}" fill="#cbd5e1" font-size="10.5">${escapeHtml(truncateLine(orchSubLine, 54))}</text>`,
     '</g>'
   ].join('')
 
@@ -276,10 +395,28 @@ export function renderParallelDiagramSvg(
   const dividersParts: string[] = []
   const cardsParts: string[] = []
 
-  if (visible.length === 0) {
+  if (isSynthesizingCollapsed) {
+    const entregaWord = doneInWaveCount === 1 ? 'entrega recebida' : 'entregas recebidas'
+    const pillLabel = doneInWaveCount === 1 ? '↑ 1 entrega' : `↑ ${doneInWaveCount} entregas`
+    const pillW = Math.max(82, pillLabel.length * 6.5 + 16)
+    const summaryText = `✓ ${doneInWaveCount} ${entregaWord} · Orquestrador montando resposta`
+    arrowsParts.push(
+      `<path d="M 320 132 L 320 ${orchBottomY + 6}" fill="none" stroke="#4ade80" stroke-width="2.4"${orchestratorState === 'running' ? ' class="anim-flow"' : ''} marker-end="url(#${p}-arr-green)"/>`,
+      `<rect x="${Math.round(320 - pillW / 2)}" y="96" width="${Math.round(pillW)}" height="20" rx="10" fill="var(--orca-card, #052e16)" stroke="rgba(74,222,128,0.55)"/>`,
+      `<text x="320" y="109.5" text-anchor="middle" fill="#4ade80" font-size="10" font-weight="700">${escapeHtml(pillLabel)}</text>`
+    )
+    cardsParts.push(
+      '<rect x="64" y="134" width="512" height="52" rx="11" fill="rgba(74,222,128,0.09)" stroke="rgba(74,222,128,0.5)" stroke-width="1.5"/>',
+      `<text x="320" y="164" text-anchor="middle" fill="#bbf7d0" font-size="12" font-weight="600">${escapeHtml(summaryText)}</text>`
+    )
+  } else if (visible.length === 0) {
+    const emptyText =
+      olderHistoryCount > 0
+        ? 'Nenhum subagente ativo nesta rodada'
+        : 'Nenhum subagente paralelo registrado ainda'
     cardsParts.push(
       '<rect x="140" y="108" width="360" height="52" rx="10" fill="rgba(148,163,184,0.06)" stroke="rgba(148,163,184,0.24)" stroke-dasharray="4 4"/>',
-      '<text x="320" y="138" text-anchor="middle" fill="#94a3b8" font-size="11.5">Nenhum subagente paralelo registrado ainda</text>'
+      `<text x="320" y="138" text-anchor="middle" fill="#94a3b8" font-size="11.5">${escapeHtml(emptyText)}</text>`
     )
   } else {
     for (let row = 0; row < rowCount; row += 1) {
@@ -287,26 +424,38 @@ export function renderParallelDiagramSvg(
       const countInRow = rowItems.length
       const rowY = firstRowY + row * rowStride
 
-      const xs: number[] =
-        countInRow === 1
-          ? [228]
-          : countInRow === 2
-            ? [112, 344]
-            : [16, 228, 440]
+      let xs: number[]
+      if (multiRow) {
+        xs =
+          countInRow === 1
+            ? [232]
+            : countInRow === 2
+              ? [24, 440]
+              : [24, 232, 440]
+      } else {
+        xs =
+          countInRow === 1
+            ? [228]
+            : countInRow === 2
+              ? [112, 344]
+              : [16, 228, 440]
+      }
 
-      // Subtle vertical "isolados" dividers between cards in the same row (no horizontal links!)
-      if (countInRow === 2) {
-        dividersParts.push(
-          `<line x1="320" y1="${rowY + 18}" x2="320" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
-          `<text x="320" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`
-        )
-      } else if (countInRow === 3) {
-        dividersParts.push(
-          `<line x1="214" y1="${rowY + 18}" x2="214" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
-          `<line x1="426" y1="${rowY + 18}" x2="426" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
-          `<text x="214" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`,
-          `<text x="426" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`
-        )
+      // Subtle vertical "isolados" dividers ONLY on single-row layouts (never crossing 2nd-row tubes!)
+      if (!multiRow) {
+        if (countInRow === 2) {
+          dividersParts.push(
+            `<line x1="320" y1="${rowY + 18}" x2="320" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
+            `<text x="320" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`
+          )
+        } else if (countInRow === 3) {
+          dividersParts.push(
+            `<line x1="214" y1="${rowY + 18}" x2="214" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
+            `<line x1="426" y1="${rowY + 18}" x2="426" y2="${rowY + cardH - 10}" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 4"/>`,
+            `<text x="214" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`,
+            `<text x="426" y="${rowY + cardH + 13}" text-anchor="middle" fill="#64748b" font-size="9.5">isolados</text>`
+          )
+        }
       }
 
       for (let col = 0; col < countInRow; col += 1) {
@@ -316,11 +465,6 @@ export function renderParallelDiagramSvg(
         const isDone = phase === 'done'
         const isWorking = phase === 'working'
         const isWaiting = phase === 'waiting'
-
-        // Arrow anchor on bottom of Orchestrator
-        const anchorOffsets =
-          countInRow === 1 ? [0] : countInRow === 2 ? [-40, 40] : [-45, 0, 45]
-        const orchAnchorX = 320 + anchorOffsets[col]
 
         const strokeColor = isDone
           ? '#4ade80'
@@ -343,36 +487,66 @@ export function renderParallelDiagramSvg(
         let pillCy: number
 
         if (row === 0) {
-          if (isDone) {
-            // Arrow UP from agent to Orchestrator (only reports back when finished!)
-            pathD =
+          let orchAnchorX: number
+          if (multiRow) {
+            orchAnchorX = cardCx < 260 ? 224 : cardCx > 380 ? 416 : 320
+            if (isDone) {
+              pathD =
+                Math.abs(cardCx - orchAnchorX) < 4
+                  ? `M ${cardCx} ${rowY - 2} L ${orchAnchorX} ${orchBottomY + 6}`
+                  : `M ${cardCx} ${rowY - 2} C ${cardCx} 112, ${orchAnchorX} 112, ${orchAnchorX} ${orchBottomY + 6}`
+            } else {
+              pathD =
+                Math.abs(cardCx - orchAnchorX) < 4
+                  ? `M ${orchAnchorX} ${orchBottomY} L ${cardCx} ${rowY - 8}`
+                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} 112, ${cardCx} 112, ${cardCx} ${rowY - 8}`
+            }
+            pillCx =
               Math.abs(cardCx - orchAnchorX) < 4
-                ? `M ${cardCx} ${rowY - 2} L ${orchAnchorX} ${orchBottomY + 6}`
-                : `M ${cardCx} ${rowY - 2} C ${cardCx} 122, ${orchAnchorX} 126, ${orchAnchorX} ${orchBottomY + 6}`
+                ? cardCx
+                : cardCx < 320
+                  ? Math.min(cardCx + 16, 150)
+                  : Math.max(cardCx - 16, 490)
+            pillCy = 132
           } else {
-            // Arrow DOWN from Orchestrator to agent
-            pathD =
-              Math.abs(cardCx - orchAnchorX) < 4
-                ? `M ${orchAnchorX} ${orchBottomY} L ${cardCx} ${rowY - 8}`
-                : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} 125, ${cardCx} 118, ${cardCx} ${rowY - 8}`
+            const anchorOffsets =
+              countInRow === 1 ? [0] : countInRow === 2 ? [-40, 40] : [-45, 0, 45]
+            orchAnchorX = 320 + anchorOffsets[col]
+            if (isDone) {
+              pathD =
+                Math.abs(cardCx - orchAnchorX) < 4
+                  ? `M ${cardCx} ${rowY - 2} L ${orchAnchorX} ${orchBottomY + 6}`
+                  : `M ${cardCx} ${rowY - 2} C ${cardCx} 122, ${orchAnchorX} 126, ${orchAnchorX} ${orchBottomY + 6}`
+            } else {
+              pathD =
+                Math.abs(cardCx - orchAnchorX) < 4
+                  ? `M ${orchAnchorX} ${orchBottomY} L ${cardCx} ${rowY - 8}`
+                  : `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} 125, ${cardCx} 118, ${cardCx} ${rowY - 8}`
+            }
+            pillCx = Math.round((orchAnchorX + cardCx * 2) / 3)
+            pillCy = 123
           }
-          pillCx = Math.round((orchAnchorX + cardCx * 2) / 3)
-          pillCy = 123
         } else {
-          // Route cleanly down the vertical divider channels (x=214 or x=426) so arrows
-          // connect directly to Orchestrator without crossing any Row-0 card.
-          const channelX =
-            cardCx < 260
-              ? 208 + Math.min(row, 2) * 3
-              : cardCx > 380
-                ? 432 - Math.min(row, 2) * 3
-                : 220
-          const bendY = rowY - 28
-          const entryY = orchBottomY + 20
-          if (isDone) {
-            pathD = `M ${cardCx} ${rowY - 2} C ${cardCx} ${bendY}, ${channelX} ${bendY}, ${channelX} ${bendY - 12} L ${channelX} ${entryY} Q ${channelX} ${orchBottomY + 6} ${orchAnchorX} ${orchBottomY + 6}`
+          // Dedicated vertical routing gutters strictly between columns ([200..232] and [408..440]),
+          // completely outside all cards and away from all row-0 & row-1+ pills.
+          let gutterX: number
+          let orchAnchorX: number
+          if (cardCx < 260) {
+            gutterX = Math.max(205, 210 - (row - 1) * 3)
+            orchAnchorX = 256
+          } else if (cardCx > 380) {
+            gutterX = Math.min(435, 424 + (row - 1) * 3)
+            orchAnchorX = 384
           } else {
-            pathD = `M ${orchAnchorX} ${orchBottomY} Q ${channelX} ${orchBottomY + 8} ${channelX} ${entryY} L ${channelX} ${bendY - 12} C ${channelX} ${bendY}, ${cardCx} ${bendY}, ${cardCx} ${rowY - 8}`
+            gutterX = Math.min(227, 222 + (row - 1) * 3)
+            orchAnchorX = 286
+          }
+          const entryY = orchBottomY + 34
+          const bendY = rowY - 40
+          if (isDone) {
+            pathD = `M ${cardCx} ${rowY - 2} C ${cardCx} ${bendY}, ${gutterX} ${bendY}, ${gutterX} ${bendY - 12} L ${gutterX} ${entryY} C ${gutterX} ${orchBottomY + 14}, ${orchAnchorX} ${orchBottomY + 14}, ${orchAnchorX} ${orchBottomY + 6}`
+          } else {
+            pathD = `M ${orchAnchorX} ${orchBottomY} C ${orchAnchorX} ${orchBottomY + 14}, ${gutterX} ${orchBottomY + 14}, ${gutterX} ${entryY} L ${gutterX} ${bendY - 12} C ${gutterX} ${bendY}, ${cardCx} ${bendY}, ${cardCx} ${rowY - 8}`
           }
           pillCx = cardCx
           pillCy = rowY - 24
@@ -413,17 +587,17 @@ export function renderParallelDiagramSvg(
           ? `<text x="${cardX + cardW - 14}" y="${rowY + 18}" text-anchor="end" fill="#4ade80" font-size="10.5" font-weight="700">✓ Done</text>`
           : `<circle cx="${cardX + cardW - 15}" cy="${rowY + 15}" r="4.5" fill="${strokeColor}"${isLive && isWorking ? ' class="anim-pulse"' : ''}/>`
 
-        const displayName = truncateLine(member.name, isDone ? 13 : 16)
-        const shortModel = compactModelLabel(member.model || '', 17)
+        const displayName = truncateLine(member.name, isDone ? 12 : 15)
+        const shortModel = compactModelLabel(member.model || '', 16)
         const subText = isDone
           ? shortModel || 'Concluído'
           : isWorking
             ? shortModel
-              ? `Working · ${truncateLine(shortModel, 13)}`
+              ? `Working · ${truncateLine(shortModel, 12)}`
               : 'Working'
             : isWaiting
               ? shortModel
-                ? `Waiting · ${truncateLine(shortModel, 13)}`
+                ? `Waiting · ${truncateLine(shortModel, 12)}`
                 : 'Waiting'
               : shortModel || 'Idle'
         const subColor = isWorking ? '#38bdf8' : isWaiting ? '#fbbf24' : '#94a3b8'
@@ -432,7 +606,7 @@ export function renderParallelDiagramSvg(
           member.taskBrief?.trim() || getSafePlanTask(plan, member.name)
         const cleanedBrief = rawBrief ? summarizeBubbleText(rawBrief, 64) : ''
         const [briefLine1, briefLine2] = cleanedBrief
-          ? wrapTwoLines(cleanedBrief, 26)
+          ? wrapTwoLines(cleanedBrief, multiRow ? 24 : 26)
           : isDone
             ? ['Tarefa concluída', 'entregue ao Orquestrador']
             : ['Executando tarefa', 'isolado dos pares']
@@ -482,7 +656,7 @@ export function renderParallelDiagramSvg(
     '<span class="flow-legend-item"><span class="flow-swatch" style="background:#38bdf8"></span>↓ brief (trabalhando)</span>',
     '<span class="flow-legend-item"><span class="flow-swatch" style="background:#4ade80"></span>↑ só responde ao Orquestrador ao terminar</span>',
     '</div>',
-    '<span>Zero conversa entre pares</span>',
+    '<span>Só falam com o Orquestrador · isolados · Zero conversa entre pares</span>',
     '</div>'
   ].join('')
 
@@ -490,7 +664,10 @@ export function renderParallelDiagramSvg(
     svgHtml,
     legendHtml,
     totalAgents,
-    shownAgents
+    shownAgents,
+    activeCount,
+    doneInWaveCount,
+    olderHistoryCount
   }
 }
 
@@ -552,9 +729,10 @@ function rectBorderPoint(
  * Renders the Swarm Collaborative Cycle architecture diagram:
  * - Subtle dashed collaboration ring + central `MURAL · N POSTS` pill;
  * - Crowned golden `@coordinator` at the top center;
- * - Up to `maxWorkers` (default 6) Swarm workers arranged cleanly around the ring;
- * - Directed curved Bezier arrows showing real back-and-forth (`⇄`) exchanges from `board.jsonl`,
- *   separating `A → B` and `B → A` onto opposite sides so bidirectional debates stand out visually.
+ * - Active-first Swarm workers (hiding retired/killed workers when live unless `showRetired: true`);
+ * - Single merged outward-curved Bezier arc per pair `{min(A,B), max(A,B)}` (max 6 edges)
+ *   with `marker-start` + `marker-end` for bidirectional exchanges (`⇄`) and collision-free labels
+ *   that never cover the central `MURAL` pill or agent cards.
  */
 export function renderSwarmCycleDiagramSvg(
   members: readonly SwarmMember[],
@@ -564,11 +742,19 @@ export function renderSwarmCycleDiagramSvg(
 ): SwarmCycleDiagramResult {
   const p = sanitizeIdPrefix(options?.idPrefix, 'swm')
   const isLive = Boolean(options?.isLive)
-  const maxWorkers = Math.max(1, Math.floor(options?.maxWorkers ?? 6))
+  const showRetired = Boolean(options?.showRetired)
+  const maxWorkers = Math.min(6, Math.max(1, Math.floor(options?.maxWorkers ?? 6)))
 
   const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
 
   // Scope strictly to Swarm members (exclude parallel subagents in hybrid runs)
+  const parallelLower = new Set<string>()
+  for (const m of members) {
+    if (m.memberOrigin === 'parallel') {
+      parallelLower.add(m.name.toLowerCase())
+    }
+  }
+
   const swarmOnlyMembers = members.filter((m) => m.memberOrigin !== 'parallel')
   const coordinatorMember =
     swarmOnlyMembers.find((m) => isOrchestratorOrCoordinator(m)) ??
@@ -588,7 +774,9 @@ export function renderSwarmCycleDiagramSvg(
   for (const msg of sortedMessages) {
     const agent = msg.agent.trim()
     const lower = agent.toLowerCase()
-    if (!agent || knownLower.has(lower) || BROADCAST_TARGETS.has(lower)) continue
+    if (!agent || knownLower.has(lower) || parallelLower.has(lower) || BROADCAST_TARGETS.has(lower)) {
+      continue
+    }
     knownLower.add(lower)
     workerList.push({
       name: agent,
@@ -605,7 +793,7 @@ export function renderSwarmCycleDiagramSvg(
     })
   }
 
-  // Count sent/received activity per agent to prioritize active debaters when > maxWorkers
+  // Count sent/received activity per agent
   const activityCounts = new Map<string, number>()
   const latestMsgByAgent = new Map<string, BoardMessage>()
   for (const msg of sortedMessages) {
@@ -621,7 +809,15 @@ export function renderSwarmCycleDiagramSvg(
     }
   }
 
-  const rankedWorkers = workerList
+  const activeWorkers = workerList.filter((m) => isSwarmWorkerActive(m))
+  const retiredWorkers = workerList.filter((m) => !isSwarmWorkerActive(m))
+  const activeWorkerCount = activeWorkers.length
+  const retiredWorkerCount = retiredWorkers.length
+
+  const workerPool =
+    isLive && !showRetired && activeWorkerCount > 0 ? activeWorkers : workerList
+
+  const rankedWorkers = workerPool
     .map((member, index) => ({
       member,
       phase: classifyMemberPhase(member),
@@ -631,6 +827,9 @@ export function renderSwarmCycleDiagramSvg(
     .sort((a, b) => {
       const pDiff = phasePriority(a.phase) - phasePriority(b.phase)
       if (pDiff !== 0) return pDiff
+      if (b.member.lastReadSeq !== a.member.lastReadSeq) {
+        return b.member.lastReadSeq - a.member.lastReadSeq
+      }
       if (b.activity !== a.activity) return b.activity - a.activity
       return a.index - b.index
     })
@@ -694,7 +893,7 @@ export function renderSwarmCycleDiagramSvg(
     ringCy = 170
     ringRx = 205
     ringRy = 118
-    pillCy = 134
+    pillCy = 138
     workerCenters = [
       { cx: 108, cy: 204 },
       { cx: 532, cy: 204 }
@@ -774,7 +973,7 @@ export function renderSwarmCycleDiagramSvg(
     nodeByLower.set(node.id.toLowerCase(), node)
   }
 
-  // Aggregate directed edges from board.jsonl
+  // Aggregate directed edges between visible nodes from board.jsonl
   const edgeMap = new Map<string, SwarmDirectedEdge>()
   let latestExchange: {
     seq: number
@@ -834,189 +1033,289 @@ export function renderSwarmCycleDiagramSvg(
     }
   }
 
-  const edges = [...edgeMap.values()].sort((a, b) => a.lastSeq - b.lastSeq)
-  const latestEdgeKey = latestExchange ? `${latestExchange.from}->${latestExchange.to}` : null
+  // Merge bidirectional edges into 1 clean arc per unordered pair {min(A,B), max(A,B)}
+  interface SwarmPairEdge {
+    pairKey: string
+    from: string
+    to: string
+    isBidirectional: boolean
+    isReturnLatest: boolean
+    totalCount: number
+    lastSeq: number
+    lastKind: BoardMessage['kind']
+  }
 
-  // Count bidirectional peer pairs for central subtitle
+  const pairEdges: SwarmPairEdge[] = []
+  const visitedPairs = new Set<string>()
   let bidirectionalPairs = 0
-  const countedPairs = new Set<string>()
-  for (const edge of edges) {
-    const revKey = `${edge.to}->${edge.from}`
-    if (!edgeMap.has(revKey)) continue
+
+  for (const edge of edgeMap.values()) {
     const pairKey = [edge.from, edge.to].sort().join('<->')
-    if (!countedPairs.has(pairKey)) {
-      countedPairs.add(pairKey)
+    if (visitedPairs.has(pairKey)) continue
+    visitedPairs.add(pairKey)
+
+    const rev = edgeMap.get(`${edge.to}->${edge.from}`) ?? null
+    if (rev) {
       bidirectionalPairs += 1
+      const latest = edge.lastSeq >= rev.lastSeq ? edge : rev
+      const other = latest === edge ? rev : edge
+      const isReturnLatest =
+        latest.firstSeq > other.firstSeq ||
+        (latest.firstSeq === other.firstSeq && latest.from.localeCompare(latest.to) > 0)
+      pairEdges.push({
+        pairKey,
+        from: latest.from,
+        to: latest.to,
+        isBidirectional: true,
+        isReturnLatest,
+        totalCount: edge.count + rev.count,
+        lastSeq: latest.lastSeq,
+        lastKind: latest.lastKind
+      })
+    } else {
+      pairEdges.push({
+        pairKey,
+        from: edge.from,
+        to: edge.to,
+        isBidirectional: false,
+        isReturnLatest: false,
+        totalCount: edge.count,
+        lastSeq: edge.lastSeq,
+        lastKind: edge.lastKind
+      })
     }
   }
 
-  // Pick top 6 edges to receive clickable #seq labels (always keeping latestExchange first)
-  const labelEligibleKeys = new Set<string>()
-  const rankedEdges = [...edges].sort((a, b) => {
-    const aLatest = `${a.from}->${a.to}` === latestEdgeKey ? 1 : 0
-    const bLatest = `${b.from}->${b.to}` === latestEdgeKey ? 1 : 0
-    if (bLatest !== aLatest) return bLatest - aLatest
-    if (b.count !== a.count) return b.count - a.count
-    return b.lastSeq - a.lastSeq
-  })
-  for (const e of rankedEdges.slice(0, 6)) {
-    labelEligibleKeys.add(`${e.from}->${e.to}`)
-  }
+  // Keep at most 6 most recent pair edges, rendered oldest-to-newest so latest sits on top
+  const visiblePairEdges = [...pairEdges]
+    .sort((a, b) => {
+      if (b.lastSeq !== a.lastSeq) return b.lastSeq - a.lastSeq
+      return b.totalCount - a.totalCount
+    })
+    .slice(0, 6)
+    .reverse()
+
+  const latestPairKey = latestExchange
+    ? [latestExchange.from, latestExchange.to].sort().join('<->')
+    : null
 
   const nodeById = new Map<string, SwarmNodeBox>()
   for (const node of allNodes) {
     nodeById.set(node.id, node)
   }
 
+  // Use orient="auto-start-reverse" so marker-start & marker-end render crisp double-headed arcs
   const defsHtml = [
     '<defs>',
-    `<marker id="${p}-s-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">`,
+    `<marker id="${p}-s-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">`,
     '<path d="M 1 2 L 9 5 L 1 8 z" fill="#f59e0b"/>',
     '</marker>',
-    `<marker id="${p}-s-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">`,
+    `<marker id="${p}-s-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">`,
     '<path d="M 1 2 L 9 5 L 1 8 z" fill="#60a5fa"/>',
     '</marker>',
-    `<marker id="${p}-s-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">`,
+    `<marker id="${p}-s-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">`,
     '<path d="M 1 2 L 9 5 L 1 8 z" fill="#f472b6"/>',
     '</marker>',
-    `<marker id="${p}-s-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">`,
+    `<marker id="${p}-s-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">`,
     '<path d="M 1 2 L 9 5 L 1 8 z" fill="#4ade80"/>',
     '</marker>',
     '</defs>'
   ].join('')
 
+  const muralForbidden: RectBox = {
+    x1: 320 - 96,
+    y1: pillCy - 42,
+    x2: 320 + 96,
+    y2: pillCy + 42
+  }
+  const nodeForbiddenZones: RectBox[] = allNodes.map((node) => ({
+    x1: node.cx - node.w / 2 - 6,
+    y1: node.cy - node.h / 2 - 6,
+    x2: node.cx + node.w / 2 + 6,
+    y2: node.cy + node.h / 2 + 6
+  }))
+  const placedLabelZones: RectBox[] = []
+
   const edgeSvgParts: string[] = []
   const labelSvgParts: string[] = []
+  let centralChordCounter = 0
 
-  for (const edge of edges) {
+  for (const edge of visiblePairEdges) {
     const fromNode = nodeById.get(edge.from)
     const toNode = nodeById.get(edge.to)
     if (!fromNode || !toNode) continue
 
-    const edgeKey = `${edge.from}->${edge.to}`
-    const reverseEdge = edgeMap.get(`${edge.to}->${edge.from}`) ?? null
-    const isBidirectional = Boolean(reverseEdge)
-    const isReturnArc =
-      isBidirectional &&
-      reverseEdge !== null &&
-      (edge.firstSeq > reverseEdge.firstSeq ||
-        (edge.firstSeq === reverseEdge.firstSeq && edge.from.localeCompare(edge.to) > 0))
     const isCoordEdge = fromNode.isCoordinator || toNode.isCoordinator
-    const isLatest = edgeKey === latestEdgeKey
+    const isLatest = edge.pairKey === latestPairKey
 
-    // Semantic color & style
+    // Semantic color based on latest exchange on this pair
     let strokeColor = '#60a5fa'
     let markerId = `${p}-s-blue`
-    let dashAttr = ''
 
     if (edge.lastKind === 'done') {
       strokeColor = '#4ade80'
       markerId = `${p}-s-green`
-    } else if (isCoordEdge) {
+    } else if (edge.lastKind === 'brief' || isCoordEdge) {
       strokeColor = '#f59e0b'
       markerId = `${p}-s-amber`
-    } else if (isReturnArc) {
+    } else if (edge.isReturnLatest) {
       strokeColor = '#f472b6'
       markerId = `${p}-s-pink`
-      dashAttr = ' stroke-dasharray="4 3"'
     }
 
     // Animate ONLY the latest active exchange when live (0% CPU when idle/finished)
-    const animCls = isLive && isLatest && !dashAttr ? ' class="anim-flow"' : ''
+    const animCls = isLive && isLatest ? ' class="anim-flow"' : ''
 
-    // Compute curved Bezier geometry separating A->B and B->A on opposite sides
-    const dx = toNode.cx - fromNode.cx
-    const dy = toNode.cy - fromNode.cy
+    const startPt = rectBorderPoint(fromNode, toNode.cx, toNode.cy, 0)
+    const endPt = rectBorderPoint(toNode, fromNode.cx, fromNode.cy, 0)
+    const dx = endPt.x - startPt.x
+    const dy = endPt.y - startPt.y
     const dist = Math.max(1, Math.hypot(dx, dy))
     const nx = -dy / dist
     const ny = dx / dist
-
-    // For bidirectional pairs, each direction uses its own +normal side, which are
-    // geometrically opposite vectors (so A->B bows to one side, B->A bows to the other!).
-    // For single-direction edges, bow gently outward away from the ring center.
-    let curveOffset: number
-    let anchorShift = 0
-
-    if (isBidirectional) {
-      curveOffset = Math.min(72, Math.max(36, dist * 0.24))
-      anchorShift = 10
-    } else {
-      const mx0 = (fromNode.cx + toNode.cx) / 2
-      const my0 = (fromNode.cy + toNode.cy) / 2
-      const outDot = (mx0 - 320) * nx + (my0 - ringCy) * ny
-      const sign = outDot >= 0 ? 1 : -1
-      curveOffset = sign * Math.min(46, Math.max(24, dist * 0.16))
-    }
-
-    const startPt = rectBorderPoint(fromNode, toNode.cx, toNode.cy, anchorShift)
-    const endPt = rectBorderPoint(toNode, fromNode.cx, fromNode.cy, -anchorShift)
     const midX = (startPt.x + endPt.x) / 2
     const midY = (startPt.y + endPt.y) / 2
+
+    // Bend radially OUTWARD away from ring center (320, ringCy) and central MURAL box
+    const outDot = (midX - 320) * nx + (midY - ringCy) * ny
+    let sign: number
+    let curveOffset: number
+
+    if (Math.abs(outDot) < 14) {
+      // Chord cuts near the center (e.g. top coordinator -> bottom worker): swing strongly around MURAL
+      if (Math.abs(midX - 320) > 6) {
+        const wantRight = midX > 320 ? 1 : -1
+        sign = nx * wantRight >= 0 ? 1 : -1
+      } else {
+        const wantRight = centralChordCounter % 2 === 0 ? 1 : -1
+        centralChordCounter += 1
+        sign = nx * wantRight >= 0 ? 1 : -1
+      }
+      curveOffset = sign * Math.max(138, Math.min(205, dist * 0.54))
+    } else {
+      sign = outDot >= 0 ? 1 : -1
+      curveOffset = sign * Math.min(82, Math.max(34, dist * 0.24))
+    }
+
     let ctrlX = midX + nx * curveOffset
     let ctrlY = midY + ny * curveOffset
 
-    // Clear the central MURAL pill if the Bezier midpoint lands on top of it
-    const prelimLx = 0.25 * startPt.x + 0.5 * ctrlX + 0.25 * endPt.x
-    const prelimLy = 0.25 * startPt.y + 0.5 * ctrlY + 0.25 * endPt.y
-    if (Math.abs(prelimLx - 320) < 100 && Math.abs(prelimLy - pillCy) < 34) {
-      const dir = curveOffset >= 0 ? 1 : -1
+    // Push control point further outward if the Bezier curve touches the MURAL exclusion zone
+    for (let iter = 0; iter < 4; iter += 1) {
+      let hitsMural = false
+      for (const t of [0.25, 0.4, 0.5, 0.6, 0.75]) {
+        const pt = evalQuadBezier(startPt.x, startPt.y, ctrlX, ctrlY, endPt.x, endPt.y, t)
+        if (
+          pt.x > muralForbidden.x1 &&
+          pt.x < muralForbidden.x2 &&
+          pt.y > muralForbidden.y1 &&
+          pt.y < muralForbidden.y2
+        ) {
+          hitsMural = true
+          break
+        }
+      }
+      if (!hitsMural) break
       if (Math.abs(nx) >= Math.abs(ny)) {
-        ctrlX += nx * dir * 165
+        ctrlX += nx * sign * 52
+        ctrlY += ny * sign * 52
       } else {
-        ctrlX += dir * 145
+        const pushRight = ctrlX >= 320 ? 1 : -1
+        ctrlX += pushRight * 62
+        ctrlY += ny * sign * 28
       }
     }
 
-    // Keep control point well inside the viewBox horizontally & vertically
-    ctrlX = Math.max(18, Math.min(622, ctrlX))
-    ctrlY = Math.max(18, Math.min(svgHeight - 16, ctrlY))
+    // Keep control point cleanly inside the viewBox
+    ctrlX = Math.max(16, Math.min(624, ctrlX))
+    ctrlY = Math.max(16, Math.min(svgHeight - 16, ctrlY))
 
     const pathD = `M ${startPt.x} ${startPt.y} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${endPt.x} ${endPt.y}`
+    const markerStartAttr = edge.isBidirectional ? ` marker-start="url(#${markerId})"` : ''
     edgeSvgParts.push(
-      `<path d="${pathD}" fill="none" stroke="${strokeColor}" stroke-width="${isLatest ? '2.4' : '1.9'}"${dashAttr}${animCls} marker-end="url(#${markerId})"/>`
+      `<path d="${pathD}" fill="none" stroke="${strokeColor}" stroke-width="${isLatest ? '2.4' : '1.9'}"${animCls}${markerStartAttr} marker-end="url(#${markerId})"/>`
     )
 
-    if (labelEligibleKeys.has(edgeKey)) {
-      const lx = Math.round((0.25 * startPt.x + 0.5 * ctrlX + 0.25 * endPt.x) * 10) / 10
-      const ly = Math.round((0.25 * startPt.y + 0.5 * ctrlY + 0.25 * endPt.y) * 10) / 10
-
-      let labelText: string
-      if (edge.lastKind === 'done') {
-        labelText = edge.count > 1 ? `#${edge.lastSeq} [done] (${edge.count}×)` : `#${edge.lastSeq} [done]`
-      } else if (edge.lastKind === 'brief') {
-        labelText = edge.count > 1 ? `#${edge.lastSeq} brief (${edge.count}×)` : `#${edge.lastSeq} brief`
-      } else if (edge.lastKind === 'stall') {
-        labelText = `#${edge.lastSeq} stall`
-      } else if (edge.lastKind === 'escalate') {
-        labelText = `#${edge.lastSeq} escalate`
-      } else if (isBidirectional && !isCoordEdge) {
-        labelText = edge.count > 1 ? `#${edge.lastSeq} ⇄ (${edge.count}×)` : `#${edge.lastSeq} ⇄`
-      } else if (edge.count > 1) {
-        labelText = `#${edge.lastSeq} (${edge.count}×)`
-      } else {
-        labelText = `#${edge.lastSeq}`
-      }
-
-      const pillW = Math.max(54, Math.min(132, Math.round(labelText.length * 6.4 + 16)))
-      let clampedLx = Math.max(pillW / 2 + 6, Math.min(634 - pillW / 2, lx))
-      const clampedLy = Math.max(14, Math.min(svgHeight - 14, ly))
-      const minClearanceX = 76 + pillW / 2
-      if (Math.abs(clampedLy - pillCy) < 34 && Math.abs(clampedLx - 320) < minClearanceX) {
-        const pushSide = clampedLx < 320 ? -1 : 1
-        clampedLx = Math.max(
-          pillW / 2 + 6,
-          Math.min(634 - pillW / 2, 320 + pushSide * minClearanceX)
-        )
-      }
-
-      labelSvgParts.push(
-        `<g class="flow-edge-hit" data-jump-seq="${edge.lastSeq}" role="button" tabindex="0">`,
-        `<title>Ir para #${edge.lastSeq} (@${escapeHtml(edge.from)} → @${escapeHtml(edge.to)})</title>`,
-        `<rect x="${(clampedLx - pillW / 2).toFixed(1)}" y="${(clampedLy - 10).toFixed(1)}" width="${pillW}" height="20" rx="10" fill="var(--orca-card, #0f172a)" stroke="${strokeColor}" stroke-opacity="0.6" stroke-width="1"/>`,
-        `<text x="${clampedLx.toFixed(1)}" y="${(clampedLy + 3.5).toFixed(1)}" text-anchor="middle" fill="${strokeColor}" font-size="10" font-weight="700">${escapeHtml(labelText)}</text>`,
-        '</g>'
-      )
+    // Compact single label per merged pair
+    let labelText: string
+    if (edge.lastKind === 'done') {
+      labelText = edge.isBidirectional
+        ? `#${edge.lastSeq} [done] ⇄`
+        : `#${edge.lastSeq} [done]`
+    } else if (edge.lastKind === 'brief') {
+      labelText = edge.isBidirectional
+        ? `#${edge.lastSeq} brief ⇄`
+        : `#${edge.lastSeq} brief`
+    } else if (edge.lastKind === 'stall') {
+      labelText = `#${edge.lastSeq} stall`
+    } else if (edge.lastKind === 'escalate') {
+      labelText = `#${edge.lastSeq} escalate`
+    } else if (edge.isBidirectional) {
+      labelText = edge.totalCount > 2 ? `#${edge.lastSeq} ⇄ (${edge.totalCount}×)` : `#${edge.lastSeq} ⇄`
+    } else if (edge.totalCount > 1) {
+      labelText = `#${edge.lastSeq} (${edge.totalCount}×)`
+    } else {
+      labelText = `#${edge.lastSeq}`
     }
+
+    const pillW = Math.max(54, Math.min(126, Math.round(labelText.length * 6.3 + 16)))
+    const pillH = 20
+    const idealPt = evalQuadBezier(startPt.x, startPt.y, ctrlX, ctrlY, endPt.x, endPt.y, 0.5)
+
+    // Search collision-free placement against MURAL zone, node cards, and already-placed pills
+    let bestLx = Math.max(pillW / 2 + 6, Math.min(634 - pillW / 2, idealPt.x))
+    let bestLy = Math.max(14, Math.min(svgHeight - 14, idealPt.y))
+    let bestCost = Number.POSITIVE_INFINITY
+
+    const tSamples = [0.5, 0.42, 0.58, 0.34, 0.66]
+    const nOffsets = [0, sign * 14, -sign * 14, sign * 26, -sign * 26, sign * 38, -sign * 38]
+
+    for (const t of tSamples) {
+      const base = evalQuadBezier(startPt.x, startPt.y, ctrlX, ctrlY, endPt.x, endPt.y, t)
+      for (const nOff of nOffsets) {
+        const candX = Math.max(pillW / 2 + 6, Math.min(634 - pillW / 2, base.x + nx * nOff))
+        const candY = Math.max(14, Math.min(svgHeight - 14, base.y + ny * nOff))
+        const candBox: RectBox = {
+          x1: candX - pillW / 2,
+          y1: candY - pillH / 2,
+          x2: candX + pillW / 2,
+          y2: candY + pillH / 2
+        }
+
+        let cost = rectOverlapArea(candBox, muralForbidden) * 14
+        for (const nz of nodeForbiddenZones) {
+          cost += rectOverlapArea(candBox, nz) * 10
+        }
+        for (const pz of placedLabelZones) {
+          cost += rectOverlapArea(candBox, pz) * 8
+        }
+        cost += Math.hypot(candX - idealPt.x, candY - idealPt.y) * 0.04
+
+        if (cost < bestCost) {
+          bestCost = cost
+          bestLx = candX
+          bestLy = candY
+          if (cost < 0.5) break
+        }
+      }
+      if (bestCost < 0.5) break
+    }
+
+    placedLabelZones.push({
+      x1: bestLx - pillW / 2 - 4,
+      y1: bestLy - pillH / 2 - 4,
+      x2: bestLx + pillW / 2 + 4,
+      y2: bestLy + pillH / 2 + 4
+    })
+
+    const dirSym = edge.isBidirectional ? '⇄' : '→'
+    labelSvgParts.push(
+      `<g class="flow-edge-hit" data-jump-seq="${edge.lastSeq}" role="button" tabindex="0">`,
+      `<title>Ir para #${edge.lastSeq} (@${escapeHtml(edge.from)} ${dirSym} @${escapeHtml(edge.to)})</title>`,
+      `<rect x="${(bestLx - pillW / 2).toFixed(1)}" y="${(bestLy - 10).toFixed(1)}" width="${pillW}" height="${pillH}" rx="10" fill="var(--orca-card, #0f172a)" stroke="${strokeColor}" stroke-opacity="0.6" stroke-width="1"/>`,
+      `<text x="${bestLx.toFixed(1)}" y="${(bestLy + 3.5).toFixed(1)}" text-anchor="middle" fill="${strokeColor}" font-size="10" font-weight="700">${escapeHtml(labelText)}</text>`,
+      '</g>'
+    )
   }
 
   // Render Coordinator + Worker cards
@@ -1178,7 +1477,9 @@ export function renderSwarmCycleDiagramSvg(
   return {
     svgHtml,
     legendHtml,
-    latestExchangeText
+    latestExchangeText,
+    activeWorkerCount,
+    retiredWorkerCount
   }
 }
 
@@ -1252,57 +1553,100 @@ export function renderParallelDiagramCompactHtml(
 ): string {
   const isLive = Boolean(options?.isLive)
   const showAll = Boolean(options?.showAll)
+  const showCompletedInWave = Boolean(options?.showCompletedInWave)
+  const orchestratorState = options?.orchestratorState
 
   const orchestrator = members.find((m) => isOrchestratorOrCoordinator(m)) ?? null
   const rawSubagents = members.filter((m) => m !== orchestrator)
 
-  const classified = rawSubagents.map((member, index) => ({
+  const classified: ClassifiedParallelItem[] = rawSubagents.map((member, index) => ({
     member,
     phase: classifyMemberPhase(member),
     index
   }))
 
-  let workingCount = 0
-  let waitingCount = 0
-  let doneCount = 0
-  for (const item of classified) {
-    if (item.phase === 'working') workingCount += 1
-    else if (item.phase === 'waiting') waitingCount += 1
-    else if (item.phase === 'done') doneCount += 1
-  }
+  const currentWave = isLive
+    ? classified.filter((item) => item.member.inCurrentTurn !== false)
+    : classified
+  const olderHistoryCount = isLive ? classified.length - currentWave.length : 0
 
-  const sorted = [...classified].sort((a, b) => {
-    const diff = phasePriority(a.phase) - phasePriority(b.phase)
-    if (diff !== 0) return diff
-    if (b.member.lastReadSeq !== a.member.lastReadSeq) {
-      return b.member.lastReadSeq - a.member.lastReadSeq
-    }
-    return a.index - b.index
-  })
+  const activeItems = sortParallelItems(
+    currentWave.filter((item) => item.phase === 'working' || item.phase === 'waiting')
+  )
+  const doneInWaveItems = sortParallelItems(
+    currentWave.filter((item) => item.phase !== 'working' && item.phase !== 'waiting')
+  )
 
-  const activeItems = sorted.filter((i) => i.phase === 'working' || i.phase === 'waiting')
-  const inactiveItems = sorted.filter((i) => i.phase !== 'working' && i.phase !== 'waiting')
-  const maxInactivePreview = 5
-  const visible = showAll
-    ? [...activeItems, ...inactiveItems]
-    : [...activeItems, ...inactiveItems.slice(0, maxInactivePreview)]
-  const hasHiddenToggle =
-    !options?.hideOverflowToggle && inactiveItems.length > maxInactivePreview
+  const activeCount = activeItems.length
+  const doneInWaveCount = doneInWaveItems.length
+  const workingCount = activeItems.filter((item) => item.phase === 'working').length
+  const waitingCount = activeItems.filter((item) => item.phase === 'waiting').length
   const totalAgents = rawSubagents.length
+
+  const isSynthesizingCollapsed =
+    isLive && activeCount === 0 && doneInWaveCount > 0 && !showCompletedInWave
+
+  let visible: ClassifiedParallelItem[]
+  let hasHistoryOverflowToggle = false
+
+  if (isLive) {
+    if (activeCount > 0) {
+      visible = showCompletedInWave ? [...activeItems, ...doneInWaveItems] : activeItems
+    } else if (doneInWaveCount > 0) {
+      visible = showCompletedInWave ? doneInWaveItems : []
+    } else {
+      visible = []
+    }
+  } else {
+    const maxInactivePreview = 5
+    visible = showAll
+      ? [...activeItems, ...doneInWaveItems]
+      : [...activeItems, ...doneInWaveItems.slice(0, maxInactivePreview)]
+    hasHistoryOverflowToggle =
+      !options?.hideOverflowToggle && doneInWaveItems.length > maxInactivePreview
+  }
 
   const orchName = orchestrator?.name || 'orchestrator'
   const orchModel = formatModelLabel(orchestrator?.model || '')
-  const countParts: string[] = []
-  if (workingCount > 0) countParts.push(`${workingCount} rodando`)
-  if (waitingCount > 0) countParts.push(`${waitingCount} aguardando`)
-  countParts.push(`${doneCount} done`)
-  const orchCountsText = totalAgents > 0 ? countParts.join(' · ') : '0 agentes'
+
+  let orchCountsText: string
+  if (isLive) {
+    if (activeCount > 0) {
+      const parts: string[] = []
+      if (workingCount > 0) parts.push(`${workingCount} rodando`)
+      if (waitingCount > 0) parts.push(`${waitingCount} aguardando`)
+      if (doneInWaveCount > 0) {
+        parts.push(
+          `${doneInWaveCount} ${doneInWaveCount === 1 ? 'concluído' : 'concluídos'} nesta rodada`
+        )
+      } else {
+        parts.push('aguardando entrega')
+      }
+      orchCountsText = parts.join(' · ')
+    } else if (doneInWaveCount > 0) {
+      orchCountsText = `Finalizando turno · ${doneInWaveCount}/${doneInWaveCount} ${doneInWaveCount === 1 ? 'entregue' : 'entregues'}`
+    } else {
+      orchCountsText =
+        orchestratorState === 'running'
+          ? 'Trabalhando na resposta'
+          : 'Nenhum subagente ativo agora'
+    }
+  } else {
+    const countParts: string[] = []
+    if (workingCount > 0) countParts.push(`${workingCount} rodando`)
+    if (waitingCount > 0) countParts.push(`${waitingCount} aguardando`)
+    countParts.push(`${doneInWaveCount} done`)
+    orchCountsText = totalAgents > 0 ? countParts.join(' · ') : '0 agentes'
+  }
+
+  const isOrchPulsing =
+    isLive && (workingCount > 0 || (activeCount === 0 && doneInWaveCount > 0 && orchestratorState === 'running'))
 
   const orchInner = [
     '<div class="compact-node-top">',
     `<span class="compact-node-avatar">${renderBeeAvatarSvg(orchName, 'coordinator', {
       size: 22,
-      activeDot: isLive && workingCount > 0
+      activeDot: isOrchPulsing
     })}</span>`,
     '<div class="compact-node-heading">',
     '<span class="compact-node-title">Orchestrator</span>',
@@ -1331,71 +1675,97 @@ export function renderParallelDiagramCompactHtml(
     '</div>'
   ].join('')
 
-  const cardsHtml =
-    visible.length === 0
-      ? '<div class="compact-flow-empty">Nenhum subagente paralelo registrado ainda</div>'
-      : visible
-          .map(({ member, phase }) => {
-            const isDone = phase === 'done'
-            const isWorking = phase === 'working'
-            const isWaiting = phase === 'waiting'
-            const statusLabel = formatCompactPhaseLabel(phase)
-            const dirBadgeHtml = isDone
-              ? '<span class="compact-dir-badge is-delivery">↑ entrega</span>'
-              : isWorking || isWaiting
-                ? '<span class="compact-dir-badge is-brief">↓ brief</span>'
-                : '<span class="compact-dir-badge is-neutral">↓ brief</span>'
+  let bodyHtml: string
+  if (isSynthesizingCollapsed) {
+    const entregaWord = doneInWaveCount === 1 ? 'entrega recebida' : 'entregas recebidas'
+    bodyHtml = `<div class="compact-wave-summary">✓ ${doneInWaveCount} ${entregaWord} · Orquestrador montando resposta</div>`
+  } else if (visible.length === 0) {
+    const emptyText =
+      olderHistoryCount > 0
+        ? 'Nenhum subagente ativo nesta rodada'
+        : 'Nenhum subagente paralelo registrado ainda'
+    bodyHtml = `<div class="compact-flow-empty">${escapeHtml(emptyText)}</div>`
+  } else {
+    bodyHtml = `<div class="compact-flow-list">${visible
+      .map(({ member, phase }) => {
+        const isDone = phase === 'done'
+        const isWorking = phase === 'working'
+        const isWaiting = phase === 'waiting'
+        const statusLabel = formatCompactPhaseLabel(phase)
+        const dirBadgeHtml = isDone
+          ? '<span class="compact-dir-badge is-delivery">↑ entrega</span>'
+          : isWorking || isWaiting
+            ? '<span class="compact-dir-badge is-brief">↓ brief</span>'
+            : '<span class="compact-dir-badge is-neutral">↓ brief</span>'
 
-            const rawBrief =
-              member.taskBrief?.trim() || getSafePlanTask(plan, member.name)
-            const briefText = rawBrief
-              ? summarizeBubbleText(rawBrief, 140)
-              : isDone
-                ? 'Tarefa concluída · entregue ao Orquestrador'
-                : 'Executando tarefa · isolado dos pares'
+        const rawBrief =
+          member.taskBrief?.trim() || getSafePlanTask(plan, member.name)
+        const briefText = rawBrief
+          ? summarizeBubbleText(rawBrief, 140)
+          : isDone
+            ? 'Tarefa concluída · entregue ao Orquestrador'
+            : 'Executando tarefa · isolado dos pares'
 
-            const modelLabel = formatModelLabel(member.model || '')
-            const roleTrim = (member.role || '').trim()
-            const roleLower = roleTrim.toLowerCase()
-            const hasSpecificRole =
-              Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
-            const handleLabel = hasSpecificRole ? `${roleTrim} · @${member.name}` : `@${member.name}`
+        const modelLabel = formatModelLabel(member.model || '')
+        const roleTrim = (member.role || '').trim()
+        const roleLower = roleTrim.toLowerCase()
+        const hasSpecificRole =
+          Boolean(roleLower) && roleLower !== 'worker' && roleLower !== 'subagent'
+        const handleLabel = hasSpecificRole ? `${roleTrim} · @${member.name}` : `@${member.name}`
 
-            const titleText = rawBrief ? `${member.name} — ${rawBrief}` : member.name
+        const titleText = rawBrief ? `${member.name} — ${rawBrief}` : member.name
 
-            return [
-              `<button type="button" class="compact-flow-node is-parallel is-${phase}" data-jump-member="${escapeHtml(member.name)}" title="${escapeHtml(titleText)}">`,
-              '<div class="compact-node-top">',
-              `<span class="compact-node-avatar">${renderBeeAvatarSvg(member.name, member.role || 'worker', {
-                size: 20,
-                retired: isDone,
-                activeDot: isLive && isWorking
-              })}</span>`,
-              dirBadgeHtml,
-              `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
-              '</div>',
-              `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
-              '<div class="compact-node-meta">',
-              `<span class="compact-node-handle" title="${escapeHtml(handleLabel)}">${escapeHtml(handleLabel)}</span>`,
-              modelLabel
-                ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>`
-                : '',
-              '</div>',
-              '</button>'
-            ].join('')
-          })
-          .join('')
+        return [
+          `<button type="button" class="compact-flow-node is-parallel is-${phase}" data-jump-member="${escapeHtml(member.name)}" title="${escapeHtml(titleText)}">`,
+          '<div class="compact-node-top">',
+          `<span class="compact-node-avatar">${renderBeeAvatarSvg(member.name, member.role || 'worker', {
+            size: 20,
+            retired: isDone,
+            activeDot: isLive && isWorking
+          })}</span>`,
+          dirBadgeHtml,
+          `<span class="fanout-status-badge is-${phase} compact-node-status">${statusLabel}</span>`,
+          '</div>',
+          `<div class="compact-node-brief">${escapeHtml(briefText)}</div>`,
+          '<div class="compact-node-meta">',
+          `<span class="compact-node-handle" title="${escapeHtml(handleLabel)}">${escapeHtml(handleLabel)}</span>`,
+          modelLabel
+            ? `<span class="model-badge" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel)}</span>`
+            : '',
+          '</div>',
+          '</button>'
+        ].join('')
+      })
+      .join('')}</div>`
+  }
 
-  const toggleBtnHtml = hasHiddenToggle
-    ? `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${showAll ? 'Mostrar menos' : `Mostrar todos (${totalAgents})`}</button>`
-    : ''
+  const footerControls: string[] = []
+  if (isLive) {
+    if (doneInWaveCount > 0) {
+      const waveLabel = showCompletedInWave
+        ? `Ocultar concluídos desta rodada (${doneInWaveCount})`
+        : `✓ ${doneInWaveCount} ${doneInWaveCount === 1 ? 'concluído' : 'concluídos'} nesta rodada (ver)`
+      footerControls.push(
+        `<button type="button" class="wave-pill-btn ${showCompletedInWave ? 'is-expanded' : ''}" data-toggle-wave-done="true" aria-pressed="${showCompletedInWave ? 'true' : 'false'}">${escapeHtml(waveLabel)}</button>`
+      )
+    }
+    if (olderHistoryCount > 0) {
+      footerControls.push(
+        `<button type="button" class="wave-history-link" data-open-agents="true">+ ${olderHistoryCount} de rodadas anteriores</button>`
+      )
+    }
+  } else if (hasHistoryOverflowToggle) {
+    footerControls.push(
+      `<button type="button" class="overview-show-all-btn" data-toggle-overview-parallel="true">${showAll ? 'Mostrar menos' : `Mostrar todos (${totalAgents})`}</button>`
+    )
+  }
 
   return [
     `<div class="compact-flow-root is-parallel" role="region" aria-label="Desenho compacto Parallel Fan-out com ${totalAgents} agentes independentes">`,
     orchestratorCardHtml,
     connectorHtml,
-    `<div class="compact-flow-list">${cardsHtml}</div>`,
-    toggleBtnHtml,
+    bodyHtml,
+    footerControls.length > 0 ? `<div class="wave-pills-bar">${footerControls.join('')}</div>` : '',
     '</div>'
   ].join('')
 }
@@ -1416,6 +1786,7 @@ export function renderSwarmCycleDiagramCompactHtml(
   options?: SwarmCompactDiagramOptions
 ): string {
   const isLive = Boolean(options?.isLive)
+  const showRetired = Boolean(options?.showRetired)
   const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
 
   // Scope strictly to Swarm members (never include parallel subagents in hybrid runs)
@@ -1463,6 +1834,11 @@ export function renderSwarmCycleDiagramCompactHtml(
     })
   }
 
+  const activeWorkers = workerList.filter((m) => isSwarmWorkerActive(m))
+  const retiredWorkers = workerList.filter((m) => !isSwarmWorkerActive(m))
+  const workerPool =
+    isLive && !showRetired && activeWorkers.length > 0 ? activeWorkers : workerList
+
   const coordResolved: SwarmMember = coordinatorMember ?? {
     name: 'coordinator',
     conversationId: '',
@@ -1485,7 +1861,7 @@ export function renderSwarmCycleDiagramCompactHtml(
   memberNameByLower.set('coordinator', coordId)
   memberNameByLower.set('orchestrator', coordId)
   memberNameByLower.set(coordId.toLowerCase(), coordId)
-  for (const w of workerList) {
+  for (const w of workerPool) {
     memberNameByLower.set(w.name.toLowerCase(), w.name)
   }
 
@@ -1589,7 +1965,7 @@ export function renderSwarmCycleDiagramCompactHtml(
   chips.sort((a, b) => b.lastSeq - a.lastSeq)
   const topChips = chips.slice(0, 3)
 
-  const rankedWorkers = workerList
+  const rankedWorkers = workerPool
     .map((member, index) => ({
       member,
       phase: classifyMemberPhase(member),
@@ -1599,6 +1975,9 @@ export function renderSwarmCycleDiagramCompactHtml(
     .sort((a, b) => {
       const pDiff = phasePriority(a.phase) - phasePriority(b.phase)
       if (pDiff !== 0) return pDiff
+      if (b.member.lastReadSeq !== a.member.lastReadSeq) {
+        return b.member.lastReadSeq - a.member.lastReadSeq
+      }
       if (b.activity !== a.activity) return b.activity - a.activity
       return a.index - b.index
     })
@@ -1713,6 +2092,11 @@ export function renderSwarmCycleDiagramCompactHtml(
           })
           .join('')}</div>`
 
+  const retiredToggleHtml =
+    isLive && activeWorkers.length > 0 && retiredWorkers.length > 0
+      ? `<div class="wave-pills-bar"><button type="button" class="wave-pill-btn ${showRetired ? 'is-expanded' : ''}" data-toggle-swarm-retired="true" aria-pressed="${showRetired ? 'true' : 'false'}">${escapeHtml(showRetired ? 'Ocultar aposentados' : `Mostrar aposentados (${retiredWorkers.length})`)}</button></div>`
+      : ''
+
   const legendHtml =
     '<div class="compact-flow-legend">⇄ debate em ciclo · agentes revisam entre si no mural</div>'
 
@@ -1722,6 +2106,7 @@ export function renderSwarmCycleDiagramCompactHtml(
     connectorHtml,
     muralBarHtml,
     workersHtml,
+    retiredToggleHtml,
     legendHtml,
     '</div>'
   ].join('')

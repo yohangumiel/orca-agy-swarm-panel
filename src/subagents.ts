@@ -20,11 +20,14 @@ import { resolveMemberTranscriptPath } from './transcript'
 
 export const TRANSCRIPT_HEAD_MAX_BYTES = 24 * 1024
 export const TRANSCRIPT_HEAD_CACHE_MAX_SIZE = 256
-export const DB_CACHE_ACTIVE_TTL_MS = 30_000
+export const DB_CACHE_ACTIVE_TTL_MS = 2_000
+export const DB_CACHE_IDLE_TTL_MS = 4_000
 export const MAX_TASK_BRIEF_CHARS = 140
 const MAX_SUBAGENT_ROWS = 200
 const DB_CACHE_MAX_SIZE = 64
 const MAX_CLEAN_TITLE_NAME_CHARS = 36
+const TURN_TIMESTAMP_TOLERANCE_MS = 2_000
+const FALLBACK_WAVE_WINDOW_MS = 5 * 60_000
 
 interface SqliteStatement {
   all(...params: unknown[]): unknown[]
@@ -45,6 +48,7 @@ interface ConversationSummaryRow {
   title: string
   preview: string
   lastModifiedMs: number
+  lastUserInputMs: number
   workspaceUris: string
   status: string
   agentName: string
@@ -83,6 +87,10 @@ interface TranscriptHeadCacheEntry {
 let sqliteCtorPromise: Promise<DatabaseSyncCtor | null> | null = null
 const dbCache = new Map<string, DbCacheEntry>()
 const transcriptHeadCache = new Map<string, TranscriptHeadCacheEntry>()
+
+export function invalidateSubagentDbCache(): void {
+  dbCache.clear()
+}
 
 export function clearSubagentCachesForTest(): void {
   dbCache.clear()
@@ -152,13 +160,14 @@ function parseDbTimestampMs(raw: unknown): number {
     }
     return 0
   }
-  const direct = Date.parse(trimmed)
-  if (Number.isFinite(direct) && direct > 0) {
-    return Math.round(direct)
+  if (/^\d{4}-\d{2}-\d{2}\s/.test(trimmed)) {
+    const normalized = trimmed.replace(/\s+/, 'T').replace(/(\.\d{3})\d+/, '$1')
+    const parsed = Date.parse(normalized)
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0
   }
-  const normalized = trimmed.replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1')
-  const parsed = Date.parse(normalized)
-  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0
+  const isoTrimmed = trimmed.replace(/(\.\d{3})\d+/, '$1')
+  const direct = Date.parse(isoTrimmed)
+  return Number.isFinite(direct) && direct > 0 ? Math.round(direct) : 0
 }
 
 function parseSummaryRow(raw: unknown): ConversationSummaryRow | null {
@@ -174,6 +183,7 @@ function parseSummaryRow(raw: unknown): ConversationSummaryRow | null {
     title: readString(raw, 'title') ?? '',
     preview: readString(raw, 'preview') ?? '',
     lastModifiedMs: parseDbTimestampMs(raw.last_modified_time),
+    lastUserInputMs: parseDbTimestampMs(raw.last_user_input_time),
     workspaceUris: readString(raw, 'workspace_uris') ?? '',
     status: (readString(raw, 'status') ?? '').trim(),
     agentName: (readString(raw, 'agent_name') ?? '').trim(),
@@ -185,6 +195,20 @@ function parseSummaryRow(raw: unknown): ConversationSummaryRow | null {
   }
 }
 
+function isRunningStatus(status: string): boolean {
+  const upper = status.trim().toUpperCase()
+  return (
+    upper === 'CASCADE_RUN_STATUS_RUNNING' ||
+    upper === 'CASCADE_RUN_STATUS_BUSY' ||
+    upper === 'CASCADE_RUN_STATUS_IN_PROGRESS' ||
+    upper === 'CASCADE_RUN_STATUS_WORKING' ||
+    upper === 'RUNNING' ||
+    upper === 'BUSY' ||
+    upper === 'IN_PROGRESS' ||
+    upper === 'WORKING'
+  )
+}
+
 export function mapSubagentPhase(row: {
   status: string
   killed: number
@@ -194,11 +218,7 @@ export function mapSubagentPhase(row: {
   if (row.killed === 1) {
     return { phase: 'killed', killed: true }
   }
-  if (
-    row.status === 'CASCADE_RUN_STATUS_RUNNING' ||
-    row.status === 'CASCADE_RUN_STATUS_BUSY' ||
-    row.notFullyIdle === 1
-  ) {
+  if (isRunningStatus(row.status) || row.notFullyIdle === 1) {
     return { phase: 'working', killed: false }
   }
   if (row.hasWaitingSteps === 1) {
@@ -726,22 +746,24 @@ async function queryConversationSummariesDb(
   childRows: ConversationSummaryRow[]
   parentRowsById: Map<string, ConversationSummaryRow>
 } | null> {
-  const [dbStat, walStat] = await Promise.all([
+  const [dbStat, walStat, shmStat] = await Promise.all([
     statFileMeta(dbPath),
-    statFileMeta(`${dbPath}-wal`)
+    statFileMeta(`${dbPath}-wal`),
+    statFileMeta(`${dbPath}-shm`)
   ])
   if (!dbStat) {
     dbCache.delete(dbPath)
     return null
   }
 
-  const signature = `${formatFileMetaSig(dbStat)}|${formatFileMetaSig(walStat)}`
+  const signature = `${formatFileMetaSig(dbStat)}|${formatFileMetaSig(walStat)}|${formatFileMetaSig(shmStat)}`
   const cached = dbCache.get(dbPath)
+  const ttlMs = cached?.hasActiveRows ? DB_CACHE_ACTIVE_TTL_MS : DB_CACHE_IDLE_TTL_MS
   const cacheStillFresh =
     cached !== undefined &&
     cached.signature === signature &&
-    (!cached.hasActiveRows ||
-      (nowMs >= cached.cachedAtMs && nowMs - cached.cachedAtMs <= DB_CACHE_ACTIVE_TTL_MS))
+    nowMs >= cached.cachedAtMs &&
+    nowMs - cached.cachedAtMs <= ttlMs
   if (cacheStillFresh) {
     return {
       childRows: cached.childRows,
@@ -784,6 +806,7 @@ async function queryConversationSummariesDb(
       colExpr('title', "''"),
       colExpr('preview', "''"),
       colExpr('last_modified_time', "''"),
+      colExpr('last_user_input_time', "''"),
       colExpr('workspace_uris', "''"),
       colExpr('status', "''"),
       colExpr('agent_name', "''"),
@@ -850,6 +873,10 @@ async function queryConversationSummariesDb(
         const parsed = parseSummaryRow(raw)
         if (parsed) {
           parentRowsById.set(parsed.conversationId, parsed)
+          const mapped = mapSubagentPhase(parsed)
+          if (!mapped.killed && (mapped.phase === 'working' || mapped.phase === 'waiting')) {
+            hasActiveRows = true
+          }
         }
       }
     }
@@ -994,6 +1021,61 @@ function isChildLiveActive(
   return childRow.lastModifiedMs > 0 && nowMs - childRow.lastModifiedMs <= activeStaleMs
 }
 
+function isParentLiveRunning(
+  parentRow: ConversationSummaryRow | undefined,
+  parentId: string,
+  correlation: SessionCorrelation,
+  nowMs: number,
+  activeStaleMs: number
+): boolean {
+  if (!parentRow || parentRow.killed === 1) {
+    return false
+  }
+  const runningSignal =
+    isRunningStatus(parentRow.status) ||
+    correlation.liveRunningSessionIds.has(parentId)
+  if (!runningSignal) {
+    return false
+  }
+  return parentRow.lastModifiedMs > 0 && nowMs - parentRow.lastModifiedMs <= activeStaleMs
+}
+
+function computeChildInCurrentTurn(params: {
+  child: ConversationSummaryRow
+  isLiveActive: boolean
+  parentLastUserInputMs: number
+  anyChildLiveActive: boolean
+  latestActiveChildMs: number
+  nowMs: number
+}): boolean | undefined {
+  const {
+    child,
+    isLiveActive,
+    parentLastUserInputMs,
+    anyChildLiveActive,
+    latestActiveChildMs,
+    nowMs
+  } = params
+
+  if (isLiveActive) {
+    return true
+  }
+  if (parentLastUserInputMs > 0) {
+    if (child.lastModifiedMs > 0) {
+      return child.lastModifiedMs >= parentLastUserInputMs - TURN_TIMESTAMP_TOLERANCE_MS
+    }
+    return false
+  }
+  if (anyChildLiveActive) {
+    if (child.lastModifiedMs > 0) {
+      const referenceMs = latestActiveChildMs > 0 ? latestActiveChildMs : nowMs
+      return child.lastModifiedMs >= referenceMs - FALLBACK_WAVE_WINDOW_MS
+    }
+    return false
+  }
+  return undefined
+}
+
 export async function discoverParallelRuns(params: {
   roots: readonly BrainRootConfig[]
   bySwarmId: Map<string, DiscoveredSwarmRecord>
@@ -1055,6 +1137,15 @@ export async function discoverParallelRuns(params: {
       }
 
       const parentRow = queryResult.parentRowsById.get(parentId)
+      const parentLastUserInputMs =
+        parentRow && parentRow.lastUserInputMs > 0 ? parentRow.lastUserInputMs : 0
+      const parentIsRunning = isParentLiveRunning(
+        parentRow,
+        parentId,
+        correlation,
+        nowMs,
+        activeStaleMs
+      )
       const parentWorkspacePath = parentRow
         ? extractPrimaryWorkspacePath(parentRow.workspaceUris)
         : null
@@ -1093,17 +1184,31 @@ export async function discoverParallelRuns(params: {
           extraChildRows.map((c) => readTranscriptHeadInfo(root.path, c.conversationId))
         )
 
+        const extraChildStates = extraChildRows.map((child) => {
+          const mapped = mapSubagentPhase(child)
+          const liveActive = isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)
+          return { child, mapped, liveActive }
+        })
+        let hasLiveAddedSubagent = false
+        let latestActiveAddedMs = 0
+        for (const state of extraChildStates) {
+          if (state.liveActive) {
+            hasLiveAddedSubagent = true
+            if (state.child.lastModifiedMs > latestActiveAddedMs) {
+              latestActiveAddedMs = state.child.lastModifiedMs
+            }
+          }
+        }
+
         const addedMembers: SwarmMember[] = []
         let maxAddedUpdatedAtMs = 0
-        let hasLiveAddedSubagent = false
         let addedHasOpenSession = false
         let addedMatchesWorkspace = false
         let maxAddedEventAtMs = 0
 
-        for (let i = 0; i < extraChildRows.length; i += 1) {
-          const child = extraChildRows[i]
+        for (let i = 0; i < extraChildStates.length; i += 1) {
+          const { child, mapped, liveActive } = extraChildStates[i]
           const head = headInfos[i]
-          const mapped = mapSubagentPhase(child)
           const childWorkspacePath =
             extractPrimaryWorkspacePath(child.workspaceUris) ?? parentWorkspacePath
           const taskBrief =
@@ -1112,6 +1217,14 @@ export async function discoverParallelRuns(params: {
             child.agentName && child.agentName.toLowerCase() !== 'coordinator'
               ? child.agentName
               : 'subagent'
+          const inCurrentTurn = computeChildInCurrentTurn({
+            child,
+            isLiveActive: liveActive,
+            parentLastUserInputMs,
+            anyChildLiveActive: hasLiveAddedSubagent,
+            latestActiveChildMs: latestActiveAddedMs,
+            nowMs
+          })
 
           const member: SwarmMember = {
             name: assignedNames.get(child.conversationId) ?? `subagent-${i + 1}`,
@@ -1126,15 +1239,14 @@ export async function discoverParallelRuns(params: {
             lastReadSeq: 0,
             killed: mapped.killed,
             memberOrigin: 'parallel',
-            ...(taskBrief ? { taskBrief } : {})
+            ...(taskBrief ? { taskBrief } : {}),
+            ...(child.lastModifiedMs > 0 ? { updatedAtMs: child.lastModifiedMs } : {}),
+            ...(inCurrentTurn !== undefined ? { inCurrentTurn } : {})
           }
           addedMembers.push(member)
 
           if (child.lastModifiedMs > maxAddedUpdatedAtMs) {
             maxAddedUpdatedAtMs = child.lastModifiedMs
-          }
-          if (isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)) {
-            hasLiveAddedSubagent = true
           }
           if (correlation.focusedSessionIds.has(child.conversationId)) {
             addedMatchesWorkspace = true
@@ -1165,7 +1277,24 @@ export async function discoverParallelRuns(params: {
           (m) => !m.killed && (m.phase === 'working' || m.phase === 'waiting' || m.phase === 'running')
         ).length
         const updatedAtMs = Math.max(existing.detail.updatedAtMs, maxAddedUpdatedAtMs)
-        const isActive = existing.detail.isActive || hasLiveAddedSubagent
+        const hasCurrentTurnAddedChildren = addedMembers.some((m) => m.inCurrentTurn === true)
+        const parentSynthesizing =
+          !hasLiveAddedSubagent && hasCurrentTurnAddedChildren && parentIsRunning
+        const isActive = existing.detail.isActive || hasLiveAddedSubagent || parentSynthesizing
+        const hasExistingActiveWorker = existing.detail.members.some(
+          (m) =>
+            m.role !== 'coordinator' &&
+            !m.killed &&
+            (m.phase === 'working' || m.phase === 'waiting' || m.phase === 'running')
+        )
+        let orchestratorState: 'running' | 'waiting' | 'idle'
+        if (hasLiveAddedSubagent || (existing.detail.isActive && hasExistingActiveWorker)) {
+          orchestratorState = 'waiting'
+        } else if (parentSynthesizing || (existing.detail.isActive && parentIsRunning)) {
+          orchestratorState = 'running'
+        } else {
+          orchestratorState = 'idle'
+        }
         const hasOpenSession =
           existing.hasOpenSession || hasLiveAddedSubagent || addedHasOpenSession
         const matchesWorkspace = existing.detail.matchesWorkspace || addedMatchesWorkspace
@@ -1201,7 +1330,9 @@ export async function discoverParallelRuns(params: {
           isActive,
           matchesWorkspace,
           plan: updatedPlan,
-          members: mergedMembers
+          members: mergedMembers,
+          ...(parentLastUserInputMs > 0 ? { lastUserInputAtMs: parentLastUserInputMs } : {}),
+          orchestratorState
         }
 
         bySwarmId.set(parentId, {
@@ -1223,16 +1354,30 @@ export async function discoverParallelRuns(params: {
         ...childRows.map((c) => readTranscriptHeadInfo(root.path, c.conversationId))
       ])
 
+      const childStates = childRows.map((child) => {
+        const mapped = mapSubagentPhase(child)
+        const liveActive = isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)
+        return { child, mapped, liveActive }
+      })
+      let anyChildLiveActive = false
+      let latestActiveChildMs = 0
+      for (const state of childStates) {
+        if (state.liveActive) {
+          anyChildLiveActive = true
+          if (state.child.lastModifiedMs > latestActiveChildMs) {
+            latestActiveChildMs = state.child.lastModifiedMs
+          }
+        }
+      }
+
       const childMembers: SwarmMember[] = []
       let maxUpdatedAtMs = parentRow?.lastModifiedMs ?? 0
       let minCreatedAtMs = parentRow && parentRow.lastModifiedMs > 0 ? parentRow.lastModifiedMs : 0
-      let anyChildLiveActive = false
       let firstChildWorkspacePath: string | null = null
 
-      for (let i = 0; i < childRows.length; i += 1) {
-        const child = childRows[i]
+      for (let i = 0; i < childStates.length; i += 1) {
+        const { child, mapped, liveActive } = childStates[i]
         const head = childHeads[i]
-        const mapped = mapSubagentPhase(child)
         const childWorkspacePath =
           extractPrimaryWorkspacePath(child.workspaceUris) ?? parentWorkspacePath
         if (!firstChildWorkspacePath && childWorkspacePath) {
@@ -1244,6 +1389,14 @@ export async function discoverParallelRuns(params: {
           child.agentName && child.agentName.toLowerCase() !== 'coordinator'
             ? child.agentName
             : 'subagent'
+        const inCurrentTurn = computeChildInCurrentTurn({
+          child,
+          isLiveActive: liveActive,
+          parentLastUserInputMs,
+          anyChildLiveActive,
+          latestActiveChildMs,
+          nowMs
+        })
 
         childMembers.push({
           name: assignedNames.get(child.conversationId) ?? `subagent-${i + 1}`,
@@ -1258,7 +1411,9 @@ export async function discoverParallelRuns(params: {
           lastReadSeq: 0,
           killed: mapped.killed,
           memberOrigin: 'parallel',
-          ...(taskBrief ? { taskBrief } : {})
+          ...(taskBrief ? { taskBrief } : {}),
+          ...(child.lastModifiedMs > 0 ? { updatedAtMs: child.lastModifiedMs } : {}),
+          ...(inCurrentTurn !== undefined ? { inCurrentTurn } : {})
         })
 
         if (child.lastModifiedMs > maxUpdatedAtMs) {
@@ -1269,9 +1424,6 @@ export async function discoverParallelRuns(params: {
           (minCreatedAtMs === 0 || child.lastModifiedMs < minCreatedAtMs)
         ) {
           minCreatedAtMs = child.lastModifiedMs
-        }
-        if (isChildLiveActive(child, mapped, correlation, nowMs, activeStaleMs)) {
-          anyChildLiveActive = true
         }
       }
 
@@ -1294,7 +1446,10 @@ export async function discoverParallelRuns(params: {
         waitSince: 0,
         lastReadSeq: 0,
         killed: parentMapped.killed,
-        memberOrigin: 'parallel'
+        memberOrigin: 'parallel',
+        ...(parentRow && parentRow.lastModifiedMs > 0
+          ? { updatedAtMs: parentRow.lastModifiedMs }
+          : {})
       }
 
       const members: SwarmMember[] = [orchestratorMember, ...childMembers]
@@ -1338,7 +1493,18 @@ export async function discoverParallelRuns(params: {
       }
 
       const matchesWorkspace = matchedBySession || matchedByPath
-      const isActive = anyChildLiveActive
+      const hasCurrentTurnChildren = childMembers.some((m) => m.inCurrentTurn === true)
+      const parentSynthesizing =
+        !anyChildLiveActive && hasCurrentTurnChildren && parentIsRunning
+      let orchestratorState: 'running' | 'waiting' | 'idle'
+      if (anyChildLiveActive) {
+        orchestratorState = 'waiting'
+      } else if (parentSynthesizing) {
+        orchestratorState = 'running'
+      } else {
+        orchestratorState = 'idle'
+      }
+      const isActive = anyChildLiveActive || parentSynthesizing
       const createdAt = minCreatedAtMs > 0 ? new Date(minCreatedAtMs).toISOString() : null
 
       const plan: SwarmPlan = {
@@ -1379,7 +1545,9 @@ export async function discoverParallelRuns(params: {
         totalMessageCount: 0,
         messagesTruncated: false,
         narrator: null,
-        screenshots: []
+        screenshots: [],
+        ...(parentLastUserInputMs > 0 ? { lastUserInputAtMs: parentLastUserInputMs } : {}),
+        orchestratorState
       }
 
       const record: DiscoveredSwarmRecord = {

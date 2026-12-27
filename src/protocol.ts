@@ -37,6 +37,8 @@ export interface SwarmMember {
   killed: boolean
   taskBrief?: string
   memberOrigin?: OrchestrationRunKind
+  updatedAtMs?: number
+  inCurrentTurn?: boolean
 }
 
 export interface BoardMessage {
@@ -97,6 +99,8 @@ export interface SwarmDetail {
   messagesTruncated: boolean
   narrator: NarratorSummary | null
   screenshots: SwarmScreenshotRef[]
+  lastUserInputAtMs?: number
+  orchestratorState?: 'running' | 'waiting' | 'idle'
 }
 
 export interface SwarmPanelSnapshot {

@@ -1,4 +1,4 @@
-# AgY Swarm Panel (`v0.9.0`)
+# AgY Swarm Panel (`v0.10.0`)
 
 Live Google Antigravity (**AgY**) monitor for **`Swarm`** discussions (`/swarm`), independent **`Parallel`** subagents (`invoke_subagent`), and **`Solo`** chat state inside [Orca](https://www.onorca.dev)'s right sidebar — unified in a single clean, minimalist panel modeled on the native Antigravity Swarm Board.
 
@@ -6,6 +6,11 @@ Live Google Antigravity (**AgY**) monitor for **`Swarm`** discussions (`/swarm`)
 
 ## Features
 
+- **"Working Now" Active-First Diagrams & Clean Turn Reset (`v0.10.0`)**: Keeps `Overview`, `Fan-out`, and `Solo` laser-focused on agents actively working in the current turn while preserving full history one click away:
+  - **Active-Only Parallel Wave + Expandable Pill**: While live, renders only currently `working`/`waiting` subagents of the current turn (`inCurrentTurn !== false`) — when 5 finish and 1 is still running, you see 1 crisp card plus a clickable **`✓ 5 concluídos nesta rodada (ver)`** pill (and `+ N de rodadas anteriores` linking to `Agents`). Once all wave subagents deliver and the Orchestrator is synthesizing the final answer, shows a clean **`✓ N entregas recebidas · Orquestrador montando resposta`** status block. Multi-row panoramic SVGs route row-2+ arrows through dedicated inter-column gutters without overlapping text or pills.
+  - **Active-Only Swarm Ring & Uncluttered Single-Arc Cycle**: While live, hides retired/killed workers by default behind a **`Mostrar aposentados (N)`** toggle. Bidirectional exchanges between any pair `{A, B}` merge into a **single outward-curved double-headed arc (`⇄`)** (max 6 most recent pairs) with collision-free labels that stay clear of the central `MURAL · N POSTS` box and agent cards.
+  - **Clean Solo Ready State & Explicit History Mode**: When the turn returns to you (`activeSwarm === null`), the header shows **`AgY Swarm · Solo · Pronto`** with **`Turno com você`** and a **`Histórico recente`** section below. Opening a past run displays an explicit **`Histórico · Rodada encerrada`** banner with **`← Voltar ao vivo`**.
+  - **Smart Live Hybrid Switcher**: In hybrid sessions, `[ ⇄ Swarm | ⑂ Parallel ]` reports active counts (`2 ativos`, `1 rodando`) and automatically focuses whichever layer is actually working now, keeping wide `Overview` clean without dumping historical agent lists beneath the live diagram.
 - **Responsive Architecture Diagrams + Panoramic Zoom Modal (`v0.9.0`)**: Opening the panel (`Alt+S`) adapts seamlessly from narrow `219px` right sidebars up to wide panels, making the active orchestration mode unmistakably legible at any width:
   - **Crisp HTML+SVG Compact Diagrams (`< 440px`)**: In narrow sidebars (e.g. `219px`), switches automatically via `ResizeObserver` to native HTML agent cards (sharp `11–12px` Orca typography) connected by pure SVG directional arrows — eliminating microscopic scaled SVG text and removing duplicated agent lists below `Overview`.
   - **Full Panoramic SVG Diagrams (`>= 440px`) & Expandable Zoom Modal (`⤢`)**: Preserves the full `640px` panoramic SVG architecture diagrams at wider widths and adds a discreet **`⤢`** button in the diagram header (`Overview`, `Fan-out`, and `Solo`) to inspect the full panoramic SVG inside a horizontally scrollable modal with clickable nodes and `#seq` pills (`Esc` or backdrop closes).
