@@ -8,8 +8,8 @@
     "name": "437204933",
     "url": "https://github.com/437204933"
   },
-  "repository": "https://github.com/437204933/orca-agy-swarm-panel",
-  "homepage": "https://github.com/437204933/orca-agy-swarm-panel",
+  "repository": "https://github.com/yohangumiel/orca-agy-swarm-panel",
+  "homepage": "https://github.com/yohangumiel/orca-agy-swarm-panel",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.274"
