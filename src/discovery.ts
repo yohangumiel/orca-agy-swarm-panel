@@ -9,10 +9,12 @@ import type {
   SwarmDetail,
   SwarmMember,
   SwarmPlan,
+  SwarmScreenshotRef,
   SwarmSourceKind,
   SwarmSummaryItem
 } from './protocol'
 import {
+  extractBoardScreenshots,
   isRecord,
   parseBoardJsonl,
   parseMembersJson,
@@ -24,6 +26,7 @@ import {
 
 export const MAX_RECENT_SWARMS = 20
 export const DEFAULT_ACTIVE_STALE_MS = 30 * 60 * 1000
+export const RECENTLY_FINISHED_WINDOW_MS = 15 * 60 * 1000
 const DISCOVERY_CONCURRENCY = 12
 const CANONICAL_PATH_CACHE_TTL_MS = 30_000
 const CANONICAL_PATH_CACHE_MAX_SIZE = 512
@@ -46,6 +49,7 @@ export interface ParsedSwarmCacheEntry {
   totalMessageCount: number
   messagesTruncated: boolean
   narrator: NarratorSummary | null
+  screenshots: SwarmScreenshotRef[]
   totalWorkerCount: number
   activeWorkerCount: number
   allKilled: boolean
@@ -79,6 +83,7 @@ export interface FocusedWorkspaceInfo {
 export interface SessionCorrelation {
   focusedSessionIds: Set<string>
   liveRunningSessionIds: Set<string>
+  openAgentSessionIds?: Set<string>
   lastEventAtBySession: Map<string, number>
   warnings: string[]
 }
@@ -88,6 +93,7 @@ export interface DiscoveredSwarmRecord {
   swarmMetaDir: string
   viewDir: string
   lastEventAtMs: number
+  hasOpenSession: boolean
   detail: SwarmDetail
   summary: SwarmSummaryItem
 }
@@ -516,6 +522,7 @@ export async function collectSessionCorrelation(
 ): Promise<SessionCorrelation> {
   const focusedSessionIds = new Set<string>()
   const liveRunningSessionIds = new Set<string>()
+  const openAgentSessionIds = new Set<string>()
   const lastEventAtBySession = new Map<string, number>()
   const hostStateTsBySession = new Map<string, number>()
   const warnings: string[] = []
@@ -553,6 +560,7 @@ export async function collectSessionCorrelation(
           workspaceId !== null && (agentWorkspaceId === null || agentWorkspaceId === workspaceId)
         if (matchesFocusedAgent) {
           focusedSessionIds.add(sessionId)
+          openAgentSessionIds.add(sessionId)
         }
         if (
           typeof agent.stateStartedAt === 'number' &&
@@ -648,7 +656,13 @@ export async function collectSessionCorrelation(
     }
   }
 
-  return { focusedSessionIds, liveRunningSessionIds, lastEventAtBySession, warnings }
+  return {
+    focusedSessionIds,
+    liveRunningSessionIds,
+    openAgentSessionIds,
+    lastEventAtBySession,
+    warnings
+  }
 }
 
 interface FileStatMeta {
@@ -715,10 +729,17 @@ function buildDiscoveredRecordFromEntry(
 ): DiscoveredSwarmRecord {
   let matchedBySession = false
   let hasLiveSession = false
+  let hasOpenSession = false
   let lastEventAtMs = 0
   for (const id of entry.candidateIds) {
     if (correlation.focusedSessionIds.has(id)) {
       matchedBySession = true
+      if (
+        correlation.liveRunningSessionIds.has(id) ||
+        Boolean(correlation.openAgentSessionIds?.has(id))
+      ) {
+        hasOpenSession = true
+      }
     }
     if (correlation.liveRunningSessionIds.has(id)) {
       hasLiveSession = true
@@ -772,7 +793,8 @@ function buildDiscoveredRecordFromEntry(
     messages: entry.messages,
     totalMessageCount: entry.totalMessageCount,
     messagesTruncated: entry.messagesTruncated,
-    narrator: entry.narrator
+    narrator: entry.narrator,
+    screenshots: entry.screenshots
   }
 
   return {
@@ -780,6 +802,7 @@ function buildDiscoveredRecordFromEntry(
     swarmMetaDir: entry.swarmMetaDir,
     viewDir: entry.viewDir,
     lastEventAtMs,
+    hasOpenSession,
     detail,
     summary
   }
@@ -868,6 +891,7 @@ async function parseSwarmCandidate(
   const parsedBoard = boardText
     ? parseBoardJsonl(boardText)
     : { messages: [], totalMessageCount: 0, messagesTruncated: false, skippedLines: 0 }
+  const screenshots = extractBoardScreenshots(parsedBoard.messages)
   const narrator = viewText ? parseNarratorViewJson(viewText) : null
 
   const mtimes = [
@@ -930,6 +954,7 @@ async function parseSwarmCandidate(
     totalMessageCount: parsedBoard.totalMessageCount,
     messagesTruncated: parsedBoard.messagesTruncated,
     narrator,
+    screenshots,
     totalWorkerCount,
     activeWorkerCount,
     allKilled,

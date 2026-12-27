@@ -14,6 +14,7 @@ import type { MemberPhase, SwarmPanelSnapshot } from './protocol'
 import {
   classifyBoardMessageKind,
   enforceSnapshotBudget,
+  extractBoardScreenshots,
   isRecord,
   MAX_INLINE_BOARD_MESSAGES,
   MAX_SINGLE_MESSAGE_CHARS,
@@ -376,8 +377,11 @@ describe('parser: defensive parsing & snapshot budget', () => {
           headline: 'Huge',
           summary: 'Summary',
           raw: { extra: 'z'.repeat(4000) }
-        }
+        },
+        screenshots: []
       },
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
       recentSwarms: [],
       warnings: []
     }
@@ -1384,8 +1388,11 @@ describe('worker: integration with mountWorker & mockHost', () => {
         messages: [],
         totalMessageCount: 0,
         messagesTruncated: false,
-        narrator: { headline: 'H'.repeat(500), summary: 'S'.repeat(5000) }
+        narrator: { headline: 'H'.repeat(500), summary: 'S'.repeat(5000) },
+        screenshots: []
       },
+      isRecentlyFinished: false,
+      showOtherWorkspaces: false,
       recentSwarms: [],
       warnings: Array.from({ length: 50 }, (_, i) => `Warning ${i}: ` + 'W'.repeat(2000))
     }
@@ -2362,5 +2369,691 @@ describe('worker: integration with mountWorker & mockHost', () => {
 
     assert.deepEqual(w.refusals, [])
     await w.deactivate()
+  })
+
+  test('v0.3.0: keepFinishedSwarmVisible keeps recently finished or open-session swarm visible, supports dismiss, and respects false', async () => {
+    const tmpRoot = await createTempDir('agy-v3-sticky-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'WorkspaceA')
+    const workspaceBDir = path.join(tmpRoot, 'WorkspaceB')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(workspaceBDir, { recursive: true })
+
+    const nowMs = Date.UTC(2026, 11, 27, 12, 0, 0)
+
+    // 1. Recently finished swarm (5 min ago < 15 min) in WorkspaceA.
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-recent-done',
+      title: 'Recently Done Swarm',
+      mtimeMs: nowMs - 5 * 60 * 1000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-recent-done',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        worker1: {
+          conversation_id: 'conv-rd-1',
+          role: 'worker',
+          phase: 'KILLED',
+          killed: true
+        }
+      }
+    })
+
+    // 2. Old finished swarm (2 hours ago > 15 min, no open session) in WorkspaceB.
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId: 'swarm-old-done',
+      title: 'Old Done Swarm',
+      mtimeMs: nowMs - 2 * 60 * 60 * 1000,
+      members: {
+        coordinator: {
+          conversation_id: 'swarm-old-done',
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceBDir,
+          killed: false
+        },
+        worker1: {
+          conversation_id: 'conv-od-1',
+          role: 'worker',
+          phase: 'KILLED',
+          killed: true
+        }
+      }
+    })
+
+    const cliCalls: string[] = []
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async (cmd, args) => {
+        cliCalls.push(`${cmd} ${args.join(' ')}`)
+        return { exitCode: 0, stdout: '', stderr: '' }
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: true,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        keepFinishedSwarmVisible: true,
+        showOtherWorkspaces: false,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'WorkspaceA',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-a',
+              kind: 'folder',
+              name: 'WorkspaceA',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            },
+            {
+              id: 'ws-b',
+              kind: 'folder',
+              name: 'WorkspaceB',
+              path: workspaceBDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // Recently finished swarm (<15min) stays visible with isRecentlyFinished=true, activeSwarmId=null.
+    const snap1 = await w.request('swarm.getState')
+    assert.equal(snap1.activeSwarmId, null)
+    assert.equal(snap1.activeSwarm?.swarmId, 'swarm-recent-done')
+    assert.equal(snap1.isRecentlyFinished, true)
+    assert.equal(snap1.showOtherWorkspaces, false)
+    assert.equal(cliCalls.length, 0, 'recently finished swarm must NOT trigger auto-open')
+    const sbCalls = host.callsOf('statusBar.update')
+    assert.deepEqual(sbCalls[sbCalls.length - 1], { id: 'swarm-status', visible: false })
+
+    // Dismissing sticky with swarmId: '' returns empty state.
+    const dismissedSnap = await w.request('swarm.select', { swarmId: '' })
+    assert.equal(dismissedSnap.activeSwarmId, null)
+    assert.equal(dismissedSnap.activeSwarm, null)
+    assert.equal(dismissedSnap.isRecentlyFinished, false)
+
+    // Subsequent refresh keeps sticky dismissed.
+    const stillDismissed = await w.request('swarm.refresh')
+    assert.equal(stillDismissed.activeSwarm, null)
+    assert.equal(stillDismissed.isRecentlyFinished, false)
+
+    // Normal Auto (swarmId: null) restores sticky behavior.
+    const autoRestored = await w.request('swarm.select', { swarmId: null })
+    assert.equal(autoRestored.activeSwarm?.swarmId, 'swarm-recent-done')
+    assert.equal(autoRestored.isRecentlyFinished, true)
+
+    // Switching to WorkspaceB with only an old (>15min) finished swarm & no open session -> empty state.
+    await w.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-b',
+        branch: 'main',
+        displayName: 'WorkspaceB',
+        terminals: []
+      }
+    })
+    const oldSnap = await w.request('swarm.getState')
+    assert.equal(oldSnap.activeSwarmId, null)
+    assert.equal(oldSnap.activeSwarm, null)
+    assert.equal(oldSnap.isRecentlyFinished, false)
+
+    // If that old finished swarm still has an open agent session in WorkspaceB (state='done'), keep it visible.
+    host.respond('agents.list', {
+      agents: [
+        {
+          terminalId: 'term-old-open',
+          title: 'AgY',
+          agent: 'antigravity',
+          state: 'done',
+          stateStartedAt: nowMs - 2 * 60 * 60 * 1000,
+          sessionId: 'swarm-old-done'
+        }
+      ]
+    })
+    const openSessionSnap = await w.request('swarm.refresh')
+    assert.equal(openSessionSnap.activeSwarmId, null)
+    assert.equal(openSessionSnap.activeSwarm?.swarmId, 'swarm-old-done')
+    assert.equal(openSessionSnap.isRecentlyFinished, true)
+
+    await w.deactivate()
+
+    // With keepFinishedSwarmVisible: false and showOtherWorkspaces: true -> no sticky, setting reflected.
+    const hostOff = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        keepFinishedSwarmVisible: false,
+        showOtherWorkspaces: true,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-a',
+          branch: 'main',
+          displayName: 'WorkspaceA',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-a',
+              kind: 'folder',
+              name: 'WorkspaceA',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const wOff = await mountWorker(worker, { host: hostOff })
+    const snapOff = await wOff.request('swarm.getState')
+    assert.equal(snapOff.activeSwarmId, null)
+    assert.equal(snapOff.activeSwarm, null)
+    assert.equal(snapOff.isRecentlyFinished, false)
+    assert.equal(snapOff.showOtherWorkspaces, true)
+    await wOff.deactivate()
+  })
+
+  test('v0.3.0: extractBoardScreenshots and secure swarm.getScreenshot handler', async () => {
+    const tmpRoot = await createTempDir('agy-v3-screenshots-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const siblingDir = path.join(tmpRoot, 'brain2')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(siblingDir, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    // Unit-test extractBoardScreenshots: captions, default basenames, dedup by (seq, path), cap to 20.
+    const parsedMany = parseBoardJsonl(
+      Array.from({ length: 25 }, (_, i) =>
+        JSON.stringify({
+          seq: i + 1,
+          agent: 'ui-worker',
+          text:
+            i === 0
+              ? `Screenshot: /brain/s1/shot-1.png | First shot\nScreenshot: /brain/s1/shot-1.png | Duplicate same seq\nScreenshot: C:\\brain\\s1\\win-shot.png`
+              : `Step ${i + 1}\nScreenshot: /brain/s1/shot-${i + 1}.png | Caption ${i + 1}`,
+          time: `2026-12-27 12:${String(i).padStart(2, '0')}:00`
+        })
+      ).join('\n')
+    )
+    const extracted = extractBoardScreenshots(parsedMany.messages)
+    assert.equal(extracted.length, 20, 'must cap screenshots to last 20')
+    assert.equal(extracted[extracted.length - 1]?.path, '/brain/s1/shot-25.png')
+    assert.equal(extracted[extracted.length - 1]?.caption, 'Caption 25')
+
+    const parsedBasic = parseBoardJsonl(
+      [
+        JSON.stringify({
+          seq: 1,
+          agent: 'ui-worker',
+          text: 'Screenshot: /brain/s1/a.png | Login view\nScreenshot: /brain/s1/a.png | Ignored dup\nScreenshot: C:\\brain\\s1\\b.webp',
+          time: '2026-12-27 12:00:00'
+        })
+      ].join('\n')
+    )
+    const basicShots = extractBoardScreenshots(parsedBasic.messages)
+    assert.equal(basicShots.length, 2)
+    assert.deepEqual(basicShots[0], {
+      seq: 1,
+      agent: 'ui-worker',
+      path: '/brain/s1/a.png',
+      caption: 'Login view',
+      time: '2026-12-27 12:00:00'
+    })
+    assert.deepEqual(basicShots[1], {
+      seq: 1,
+      agent: 'ui-worker',
+      path: 'C:\\brain\\s1\\b.webp',
+      caption: 'b.webp',
+      time: '2026-12-27 12:00:00'
+    })
+
+    // Integration test with swarm.getScreenshot.
+    const nowMs = Date.UTC(2026, 11, 27, 13, 0, 0)
+    const validPngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d
+    ])
+    const swarmId = 'swarm-shots-1'
+    const shotDir = path.join(brainRoot, swarmId, 'artifacts')
+    await mkdir(shotDir, { recursive: true })
+    const validPngPath = path.join(shotDir, 'panel-ok.png')
+    const disallowedTxtPath = path.join(shotDir, 'notes.txt')
+    const oversizedPngPath = path.join(shotDir, 'too-big.png')
+    const outsideSiblingPng = path.join(siblingDir, 'escape.png')
+    const outsideParentPng = path.join(tmpRoot, 'parent-escape.png')
+
+    await writeFile(validPngPath, validPngBytes)
+    await writeFile(disallowedTxtPath, 'plain text secret', 'utf8')
+    await writeFile(oversizedPngPath, Buffer.alloc(worker.MAX_SCREENSHOT_BYTES + 16, 0x41))
+    await writeFile(outsideSiblingPng, validPngBytes)
+    await writeFile(outsideParentPng, validPngBytes)
+
+    await writeSwarmFixture({
+      brainRoot,
+      swarmId,
+      title: 'Screenshot Swarm',
+      mtimeMs: nowMs - 1000,
+      members: {
+        worker1: {
+          conversation_id: 'conv-shot-1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      },
+      boardLines: [
+        JSON.stringify({
+          seq: 1,
+          agent: 'worker1',
+          text: [
+            'Captured UI',
+            `Screenshot: ${validPngPath} | Panel OK`,
+            `Screenshot: ${path.join(brainRoot, '..', 'parent-escape.png')} | Traversal`,
+            `Screenshot: ${outsideSiblingPng} | Sibling`,
+            `Screenshot: ${disallowedTxtPath} | Disallowed`,
+            `Screenshot: ${oversizedPngPath} | Oversized`
+          ].join('\n'),
+          time: '2026-12-27 13:00:00'
+        })
+      ]
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => nowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-shot',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-shot',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    const snap = await w.request('swarm.getState')
+    assert.equal(snap.activeSwarm?.screenshots.length, 5)
+    assert.equal(snap.activeSwarm?.screenshots[0]?.caption, 'Panel OK')
+
+    // 0. Unregistered path not referenced in board.jsonl -> blocked before filesystem access.
+    const unregRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: path.join(shotDir, 'unregistered.png')
+    })
+    assert.equal(unregRes.dataUrl, null)
+    assert.match(unregRes.error ?? '', /not referenced/i)
+
+    // 1. Valid PNG inside brainRoot -> data URL returned.
+    const okRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: validPngPath
+    })
+    assert.equal(okRes.error, null)
+    assert.equal(okRes.mimeType, 'image/png')
+    assert.equal(okRes.dataUrl, `data:image/png;base64,${validPngBytes.toString('base64')}`)
+
+    // 2. Path traversal via .. -> blocked.
+    const traversalRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: path.join(brainRoot, '..', 'parent-escape.png')
+    })
+    assert.equal(traversalRes.dataUrl, null)
+    assert.match(traversalRes.error ?? '', /outside/i)
+
+    // 3. Sibling prefix directory (/brain2 vs /brain) -> blocked.
+    const siblingRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: outsideSiblingPng
+    })
+    assert.equal(siblingRes.dataUrl, null)
+    assert.match(siblingRes.error ?? '', /outside/i)
+
+    // 4. Disallowed extension (.txt) inside brainRoot -> blocked.
+    const txtRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: disallowedTxtPath
+    })
+    assert.equal(txtRes.dataUrl, null)
+    assert.match(txtRes.error ?? '', /unsupported/i)
+
+    // 5. File > 2 MiB inside brainRoot -> blocked.
+    const bigRes = await w.request('swarm.getScreenshot', {
+      swarmId,
+      path: oversizedPngPath
+    })
+    assert.equal(bigRes.dataUrl, null)
+    assert.match(bigRes.error ?? '', /2 MiB/i)
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+  })
+
+  test('v0.3.0: notifications.show skips cold boot, notifies once on stall/escalate/finished, and respects notifyOnSwarmEvents=false', async () => {
+    const tmpRoot = await createTempDir('agy-v3-notify-')
+    const brainRoot = path.join(tmpRoot, 'brain')
+    const workspaceDir = path.join(tmpRoot, 'Repo')
+    await mkdir(brainRoot, { recursive: true })
+    await mkdir(workspaceDir, { recursive: true })
+
+    let currentNowMs = Date.UTC(2026, 11, 27, 14, 0, 0)
+    const swarmId = 'swarm-notify-1'
+    const swarmDir = await writeSwarmFixture({
+      brainRoot,
+      swarmId,
+      title: 'Notify Swarm',
+      mtimeMs: currentNowMs - 2000,
+      members: {
+        coordinator: {
+          conversation_id: swarmId,
+          role: 'coordinator',
+          phase: 'RUNNING',
+          wake_mode: 'mentions',
+          workspace: workspaceDir,
+          killed: false
+        },
+        worker1: {
+          conversation_id: 'conv-n1',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      },
+      boardLines: [
+        // Pre-existing stall present at cold boot must NOT fire a notification.
+        JSON.stringify({
+          seq: 1,
+          agent: 'monitor',
+          kind: 'stall',
+          text: '@coordinator [stall] Historical boot stall',
+          time: '2026-12-27 13:59:00'
+        })
+      ]
+    })
+
+    worker.configureWorkerRuntimeForTest({
+      brainRoots: [{ source: 'acp', path: brainRoot }],
+      now: () => currentNowMs,
+      disablePolling: true,
+      disableWatchers: true,
+      cliRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' })
+    })
+
+    const host = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: true,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-n1',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-n1',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'notifications.show': { delivered: true }
+      }
+    })
+
+    const w = await mountWorker(worker, { host })
+    // 1. Cold boot -> zero notifications!
+    assert.equal(host.callsOf('notifications.show').length, 0)
+
+    // Even an immediate refresh with no changes -> still zero notifications!
+    await w.request('swarm.refresh')
+    assert.equal(host.callsOf('notifications.show').length, 0)
+
+    // 2. Append a new stall and a new escalate message -> one notification each.
+    currentNowMs += 5000
+    const metaDir = path.join(swarmDir, '.system_generated', 'swarm')
+    const longEscalation = 'Need architectural decision: ' + 'E'.repeat(180)
+    await writeFile(
+      path.join(metaDir, 'board.jsonl'),
+      [
+        JSON.stringify({
+          seq: 1,
+          agent: 'monitor',
+          kind: 'stall',
+          text: '@coordinator [stall] Historical boot stall',
+          time: '2026-12-27 13:59:00'
+        }),
+        JSON.stringify({
+          seq: 2,
+          agent: 'monitor',
+          kind: 'stall',
+          text: '@coordinator [stall] Worker1 stuck for 6m',
+          time: '2026-12-27 14:00:05'
+        }),
+        JSON.stringify({
+          seq: 3,
+          agent: 'worker1',
+          kind: 'escalate',
+          text: longEscalation,
+          time: '2026-12-27 14:00:06'
+        })
+      ].join('\n'),
+      'utf8'
+    )
+    await w.request('swarm.refresh')
+    const notifAfterMsgs = host.callsOf('notifications.show')
+    assert.equal(notifAfterMsgs.length, 2)
+    assert.deepEqual(notifAfterMsgs[0], {
+      title: 'AgY Swarm · Stall',
+      body: 'Notify Swarm — monitor: @coordinator [stall] Worker1 stuck for 6m'
+    })
+    assert.ok(isRecord(notifAfterMsgs[1]))
+    assert.equal(notifAfterMsgs[1].title, 'AgY Swarm · Escalation')
+    const escBody = String(notifAfterMsgs[1].body)
+    assert.ok(escBody.startsWith('Notify Swarm — worker1: '))
+    assert.ok(escBody.slice('Notify Swarm — worker1: '.length).length <= 140)
+
+    // Deduplicated on subsequent refresh.
+    await w.request('swarm.refresh')
+    assert.equal(host.callsOf('notifications.show').length, 2)
+
+    // 3. Transition active -> finished (all workers killed) -> one Finished notification.
+    currentNowMs += 5000
+    await writeFile(
+      path.join(metaDir, 'members.json'),
+      JSON.stringify({
+        title: 'Notify Swarm',
+        members: {
+          coordinator: {
+            conversation_id: swarmId,
+            role: 'coordinator',
+            phase: 'RUNNING',
+            wake_mode: 'mentions',
+            workspace: workspaceDir,
+            killed: false
+          },
+          worker1: {
+            conversation_id: 'conv-n1',
+            role: 'worker',
+            phase: 'KILLED',
+            killed: true
+          }
+        }
+      }),
+      'utf8'
+    )
+    await w.request('swarm.refresh')
+    const notifAfterDone = host.callsOf('notifications.show')
+    assert.equal(notifAfterDone.length, 3)
+    assert.deepEqual(notifAfterDone[2], {
+      title: 'AgY Swarm · Finished',
+      body: 'Notify Swarm (1 workers, 3 msgs)'
+    })
+
+    // Deduplicated on subsequent refresh.
+    await w.request('swarm.refresh')
+    assert.equal(host.callsOf('notifications.show').length, 3)
+
+    assert.deepEqual(w.refusals, [])
+    await w.deactivate()
+
+    // 4. With notifyOnSwarmEvents: false -> never calls notifications.show.
+    const quietSwarmId = 'swarm-notify-off'
+    const quietDir = await writeSwarmFixture({
+      brainRoot,
+      swarmId: quietSwarmId,
+      title: 'Quiet Notify Swarm',
+      mtimeMs: currentNowMs,
+      members: {
+        worker1: {
+          conversation_id: 'conv-q-off',
+          role: 'worker',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+          workspace: workspaceDir,
+          killed: false
+        }
+      },
+      boardLines: []
+    })
+
+    const hostQuiet = mockHost({
+      settings: {
+        autoOpenOnSwarmStart: false,
+        hideStatusBarWhenInactive: true,
+        pollIntervalMs: 2000,
+        notifyOnSwarmEvents: false,
+        extraBrainPaths: ''
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-n1',
+          branch: 'main',
+          displayName: 'Repo',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-n1',
+              kind: 'folder',
+              name: 'Repo',
+              path: workspaceDir,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'agents.list': { agents: [] },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'notifications.show': { delivered: true }
+      }
+    })
+
+    const wQuiet = await mountWorker(worker, { host: hostQuiet })
+    await writeFile(
+      path.join(quietDir, '.system_generated', 'swarm', 'board.jsonl'),
+      JSON.stringify({
+        seq: 1,
+        agent: 'monitor',
+        kind: 'stall',
+        text: '@coordinator [stall] Should not notify',
+        time: '2026-12-27 14:01:00'
+      }),
+      'utf8'
+    )
+    await wQuiet.request('swarm.refresh')
+    assert.equal(hostQuiet.callsOf('notifications.show').length, 0)
+
+    await wQuiet.deactivate()
   })
 })

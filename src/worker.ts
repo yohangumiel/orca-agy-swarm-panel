@@ -1,17 +1,20 @@
 import { execFile } from 'node:child_process'
 import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type {
   MemberTranscriptResponse,
+  ScreenshotDataResponse,
   SwarmPanelSnapshot
 } from './protocol'
 import {
   collectSessionCorrelation,
   DEFAULT_ACTIVE_STALE_MS,
   discoverSwarms,
+  RECENTLY_FINISHED_WINDOW_MS,
   resolveBrainRootsAsync,
   resolveFocusedWorkspace,
   resolveOrcaUserDataPath,
@@ -25,9 +28,12 @@ import {
   isRecord,
   MAX_SNAPSHOT_BYTES,
   readNonEmptyString,
+  safeDecodePath,
   safeJsonParse
 } from './parser'
 import { getMemberTranscript } from './transcript'
+
+export { RECENTLY_FINISHED_WINDOW_MS }
 
 export const PLUGIN_ID = 'agy-swarm-panel'
 export const FALLBACK_PLUGIN_KEY = 'local.agy-swarm-panel'
@@ -46,11 +52,25 @@ export const AUTO_OPENED_SWARM_IDS_STORAGE_KEY = 'autoOpenedSwarmIds'
 export const MAX_PERSISTED_AUTO_OPENED_IDS = 50
 export const AUTO_OPEN_MAX_ATTEMPTS = 3
 export const AUTO_OPEN_BASE_BACKOFF_MS = 5_000
+export const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
+const MAX_NOTIFIED_KEYS = 200
+const MAX_NOTIFICATION_SUMMARY_CHARS = 140
+
+const ALLOWED_SCREENSHOT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+}
 
 export interface PluginSettings {
   autoOpenOnSwarmStart: boolean
   hideStatusBarWhenInactive: boolean
   pollIntervalMs: number
+  keepFinishedSwarmVisible: boolean
+  showOtherWorkspaces: boolean
+  notifyOnSwarmEvents: boolean
   extraBrainPaths: string
 }
 
@@ -99,6 +119,12 @@ export function parsePluginSettings(raw: Record<string, JsonValue> | undefined):
   const hideStatusBarWhenInactive =
     typeof raw?.hideStatusBarWhenInactive === 'boolean' ? raw.hideStatusBarWhenInactive : true
   const pollIntervalMs = clampPollIntervalMs(raw?.pollIntervalMs)
+  const keepFinishedSwarmVisible =
+    typeof raw?.keepFinishedSwarmVisible === 'boolean' ? raw.keepFinishedSwarmVisible : true
+  const showOtherWorkspaces =
+    typeof raw?.showOtherWorkspaces === 'boolean' ? raw.showOtherWorkspaces : false
+  const notifyOnSwarmEvents =
+    typeof raw?.notifyOnSwarmEvents === 'boolean' ? raw.notifyOnSwarmEvents : true
   const extraBrainPaths =
     typeof raw?.extraBrainPaths === 'string' ? raw.extraBrainPaths : ''
 
@@ -106,6 +132,9 @@ export function parsePluginSettings(raw: Record<string, JsonValue> | undefined):
     autoOpenOnSwarmStart,
     hideStatusBarWhenInactive,
     pollIntervalMs,
+    keepFinishedSwarmVisible,
+    showOtherWorkspaces,
+    notifyOnSwarmEvents,
     extraBrainPaths
   }
 }
@@ -293,6 +322,10 @@ interface WorkerRuntime {
   recentAgentEvents: RecentAgentStatusEvent[]
   selectionMode: 'auto' | 'manual'
   selectedSwarmId: string | null
+  dismissedFinishedSwarmId: string | null
+  hasCompletedInitialRefresh: boolean
+  prevActiveSwarmIds: Set<string>
+  notifiedKeys: Set<string>
   lastDiscoveredSwarms: DiscoveredSwarmRecord[]
   lastSnapshot: SwarmPanelSnapshot
   lastSnapshotFingerprint: string
@@ -310,7 +343,7 @@ interface WorkerRuntime {
 
 let activeRuntime: WorkerRuntime | null = null
 
-function createEmptySnapshot(nowMs: number): SwarmPanelSnapshot {
+function createEmptySnapshot(nowMs: number, showOtherWorkspaces = false): SwarmPanelSnapshot {
   return {
     generatedAt: nowMs,
     workspace: { workspaceId: null, displayName: null, branch: null, path: null },
@@ -318,6 +351,8 @@ function createEmptySnapshot(nowMs: number): SwarmPanelSnapshot {
     selectedSwarmId: null,
     activeSwarmId: null,
     activeSwarm: null,
+    isRecentlyFinished: false,
+    showOtherWorkspaces,
     recentSwarms: [],
     warnings: []
   }
@@ -353,6 +388,150 @@ function pickActiveSwarmForWorkspace(
   swarms: readonly DiscoveredSwarmRecord[]
 ): DiscoveredSwarmRecord | null {
   return swarms.find((item) => item.summary.isActive && item.summary.matchesWorkspace) ?? null
+}
+
+function pickRecentlyFinishedSwarmForWorkspace(
+  swarms: readonly DiscoveredSwarmRecord[],
+  nowMs: number
+): DiscoveredSwarmRecord | null {
+  return (
+    swarms.find(
+      (item) =>
+        !item.summary.isActive &&
+        item.summary.matchesWorkspace &&
+        (item.hasOpenSession ||
+          (item.summary.updatedAtMs > 0 &&
+            nowMs - item.summary.updatedAtMs <= RECENTLY_FINISHED_WINDOW_MS))
+    ) ?? null
+  )
+}
+
+function rememberNotifiedKey(
+  rt: WorkerRuntime,
+  key: string,
+  activeSwarmIds?: ReadonlySet<string>
+): boolean {
+  if (rt.notifiedKeys.has(key)) {
+    return false
+  }
+  rt.notifiedKeys.add(key)
+  if (rt.notifiedKeys.size > MAX_NOTIFIED_KEYS) {
+    // Prefer pruning keys for swarms that are no longer active so active swarm
+    // messages never get evicted and re-notified on the next poll.
+    if (activeSwarmIds && activeSwarmIds.size > 0) {
+      for (const existing of rt.notifiedKeys) {
+        if (rt.notifiedKeys.size <= MAX_NOTIFIED_KEYS) break
+        const parts = existing.split(':')
+        const keySwarmId = parts[1]
+        if (keySwarmId && !activeSwarmIds.has(keySwarmId)) {
+          rt.notifiedKeys.delete(existing)
+        }
+      }
+    }
+    const hardCap = Math.max(MAX_NOTIFIED_KEYS, 1000)
+    while (rt.notifiedKeys.size > hardCap) {
+      const oldest = rt.notifiedKeys.values().next().value
+      if (oldest === undefined) {
+        break
+      }
+      rt.notifiedKeys.delete(oldest)
+    }
+  }
+  return true
+}
+
+function formatNotificationSummary(text: string): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= MAX_NOTIFICATION_SUMMARY_CHARS) {
+    return collapsed
+  }
+  return `${collapsed.slice(0, MAX_NOTIFICATION_SUMMARY_CHARS - 1)}…`
+}
+
+function dispatchNotification(rt: WorkerRuntime, title: string, body: string): void {
+  void rt.orca.host
+    .call('notifications.show', { title, body })
+    .catch((err: unknown) => {
+      if (!rt.disposed) {
+        rt.orca.log(
+          `notifications.show failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    })
+}
+
+function processSwarmNotifications(
+  rt: WorkerRuntime,
+  swarms: readonly DiscoveredSwarmRecord[]
+): void {
+  // Cold boot: seed baseline state without emitting notifications for historical events.
+  if (!rt.hasCompletedInitialRefresh) {
+    rt.prevActiveSwarmIds.clear()
+    for (const record of swarms) {
+      if (record.summary.isActive) {
+        rt.prevActiveSwarmIds.add(record.summary.swarmId)
+        for (const msg of record.detail.messages) {
+          if (msg.kind === 'stall' || msg.kind === 'escalate') {
+            rememberNotifiedKey(rt, `msg:${record.summary.swarmId}:${msg.kind}:${msg.seq}`)
+          }
+        }
+      }
+    }
+    rt.hasCompletedInitialRefresh = true
+    return
+  }
+
+  const canNotify =
+    !rt.disposed &&
+    rt.settings.notifyOnSwarmEvents &&
+    rt.orca.host.has('notifications.show')
+
+  const nextActiveSwarmIds = new Set<string>()
+  for (const record of swarms) {
+    if (record.summary.isActive) {
+      nextActiveSwarmIds.add(record.summary.swarmId)
+    }
+  }
+
+  for (const record of swarms) {
+    const swarmId = record.summary.swarmId
+    const nowActive = record.summary.isActive
+    const wasActive = rt.prevActiveSwarmIds.has(swarmId)
+
+    if (nowActive) {
+      for (const msg of record.detail.messages) {
+        if (msg.kind !== 'stall' && msg.kind !== 'escalate') {
+          continue
+        }
+        const key = `msg:${swarmId}:${msg.kind}:${msg.seq}`
+        if (!rememberNotifiedKey(rt, key, nextActiveSwarmIds) || !canNotify) {
+          continue
+        }
+        const title = msg.kind === 'stall' ? 'AgY Swarm · Stall' : 'AgY Swarm · Escalation'
+        const summary = formatNotificationSummary(msg.text)
+        const body = `${record.summary.title} — ${msg.agent}: ${summary}`
+        dispatchNotification(rt, title, body)
+      }
+    } else if (wasActive) {
+      const workers = record.detail.members.filter((m) => m.role !== 'coordinator')
+      const workersEnded =
+        workers.length > 0
+          ? workers.every((m) => m.killed || m.phase === 'killed' || m.phase === 'stopped')
+          : record.detail.members.length > 0 &&
+            record.detail.members.every((m) => m.killed || m.phase === 'killed' || m.phase === 'stopped')
+      if (!workersEnded) {
+        continue
+      }
+      const key = `done:${swarmId}`
+      if (rememberNotifiedKey(rt, key, nextActiveSwarmIds) && canNotify) {
+        const title = 'AgY Swarm · Finished'
+        const body = `${record.summary.title} (${record.summary.totalWorkerCount} workers, ${record.detail.totalMessageCount} msgs)`
+        dispatchNotification(rt, title, body)
+      }
+    }
+  }
+
+  rt.prevActiveSwarmIds = nextActiveSwarmIds
 }
 
 function truncateStatusBarField(value: string, maxChars: number): string {
@@ -450,7 +629,8 @@ async function updateStatusBar(
 }
 
 async function openSwarmPanelViaCli(
-  rt: WorkerRuntime
+  rt: WorkerRuntime,
+  panelId: 'swarm' | 'stage' = 'swarm'
 ): Promise<{ opened: boolean; pluginKey: string; error?: string }> {
   const orcaCli = resolveOrcaCliCommand()
   const runner = runtimeOverrides.cliRunner ?? defaultCliRunner
@@ -472,7 +652,7 @@ async function openSwarmPanelViaCli(
   }
 
   try {
-    const res = await runner(orcaCli, ['plugin', 'open', validatedKey, '--panel', 'swarm'])
+    const res = await runner(orcaCli, ['plugin', 'open', validatedKey, '--panel', panelId])
     if (res.exitCode !== 0) {
       const errMsg = res.stderr.trim() || `exit code ${res.exitCode}`
       rt.orca.log(`Auto/command open panel failed (${validatedKey}): ${errMsg}`)
@@ -774,6 +954,8 @@ async function performRefresh(
   const activeSwarmId = activeSwarmRecord ? activeSwarmRecord.summary.swarmId : null
 
   let selectedRecord: DiscoveredSwarmRecord | null = null
+  let isRecentlyFinished = false
+
   if (rt.selectionMode === 'manual' && rt.selectedSwarmId) {
     selectedRecord =
       discovery.swarms.find((item) => item.summary.swarmId === rt.selectedSwarmId) ?? null
@@ -783,8 +965,32 @@ async function performRefresh(
     }
   }
   if (rt.selectionMode === 'auto') {
-    selectedRecord = activeSwarmRecord
-    rt.selectedSwarmId = activeSwarmId
+    if (activeSwarmRecord) {
+      selectedRecord = activeSwarmRecord
+      rt.selectedSwarmId = activeSwarmId
+      isRecentlyFinished = false
+      if (rt.dismissedFinishedSwarmId === activeSwarmId) {
+        rt.dismissedFinishedSwarmId = null
+      }
+    } else if (rt.settings.keepFinishedSwarmVisible) {
+      const recentCandidate = pickRecentlyFinishedSwarmForWorkspace(discovery.swarms, nowMs)
+      if (
+        recentCandidate &&
+        rt.dismissedFinishedSwarmId !== recentCandidate.summary.swarmId
+      ) {
+        selectedRecord = recentCandidate
+        rt.selectedSwarmId = recentCandidate.summary.swarmId
+        isRecentlyFinished = true
+      } else {
+        selectedRecord = null
+        rt.selectedSwarmId = null
+        isRecentlyFinished = false
+      }
+    } else {
+      selectedRecord = null
+      rt.selectedSwarmId = null
+      isRecentlyFinished = false
+    }
   }
 
   const recentSwarms = [...discovery.recentSwarms]
@@ -812,6 +1018,8 @@ async function performRefresh(
     selectedSwarmId: selectedRecord ? selectedRecord.summary.swarmId : null,
     activeSwarmId,
     activeSwarm: selectedRecord ? selectedRecord.detail : null,
+    isRecentlyFinished,
+    showOtherWorkspaces: rt.settings.showOtherWorkspaces,
     recentSwarms,
     warnings
   }
@@ -823,6 +1031,7 @@ async function performRefresh(
   rt.lastSnapshot = snapshot
   rt.lastSnapshotFingerprint = fingerprint
 
+  processSwarmNotifications(rt, discovery.swarms)
   syncFileWatchers(rt, roots, discovery.swarms, selectedRecord)
   await updateStatusBar(rt, activeSwarmRecord)
 
@@ -979,6 +1188,186 @@ async function handleGetMemberTranscript(
   })
 }
 
+function isPathStrictlyInsideRoot(
+  targetReal: string,
+  rootReal: string,
+  platform: NodeJS.Platform
+): boolean {
+  const normTarget = path.normalize(targetReal)
+  const normRoot = path.normalize(rootReal)
+  const foldCase = platform === 'win32' || platform === 'darwin'
+  const t = foldCase ? normTarget.toLowerCase() : normTarget
+  const r = foldCase ? normRoot.toLowerCase() : normRoot
+  const sep = platform === 'win32' ? '\\' : '/'
+  const prefix = r.endsWith(sep) ? r : `${r}${sep}`
+  return t.length > prefix.length && t.startsWith(prefix)
+}
+
+async function handleGetScreenshot(
+  rt: WorkerRuntime,
+  input: { swarmId: string; path: string }
+): Promise<ScreenshotDataResponse> {
+  const swarmId = typeof input?.swarmId === 'string' ? input.swarmId.trim() : ''
+  const rawPath = typeof input?.path === 'string' ? input.path.trim() : ''
+  if (!swarmId || !rawPath) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Missing swarmId or screenshot path.'
+    }
+  }
+
+  let swarmRecord = rt.lastDiscoveredSwarms.find((item) => item.summary.swarmId === swarmId)
+  if (!swarmRecord) {
+    await refreshState(rt, { postIfChanged: false })
+    swarmRecord = rt.lastDiscoveredSwarms.find((item) => item.summary.swarmId === swarmId)
+  }
+
+  if (!swarmRecord) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: `Swarm not found: ${swarmId}`
+    }
+  }
+
+  const isRegisteredScreenshot = swarmRecord.detail.screenshots.some((item) => item.path === rawPath)
+  if (!isRegisteredScreenshot) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Screenshot is not referenced in this swarm board.'
+    }
+  }
+
+  const decodedPath = safeDecodePath(rawPath)
+  if (!decodedPath) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Invalid screenshot path.'
+    }
+  }
+
+  const platform = runtimeOverrides.platform ?? process.platform
+
+  let brainRootReal: string
+  try {
+    brainRootReal = await realpath(swarmRecord.detail.brainRoot)
+  } catch {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Swarm brain root directory is unavailable.'
+    }
+  }
+
+  const candidatePath = path.isAbsolute(decodedPath)
+    ? decodedPath
+    : path.resolve(swarmRecord.swarmDir, decodedPath)
+
+  let targetReal: string
+  try {
+    targetReal = await realpath(candidatePath)
+  } catch {
+    if (!isPathStrictlyInsideRoot(path.resolve(candidatePath), brainRootReal, platform)) {
+      return {
+        swarmId,
+        path: rawPath,
+        mimeType: null,
+        dataUrl: null,
+        error: 'Screenshot path is outside the swarm brain directory.'
+      }
+    }
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Screenshot file not found.'
+    }
+  }
+
+  if (!isPathStrictlyInsideRoot(targetReal, brainRootReal, platform)) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: 'Screenshot path is outside the swarm brain directory.'
+    }
+  }
+
+  const ext = path.extname(targetReal).toLowerCase()
+  const mimeType = ALLOWED_SCREENSHOT_MIME[ext] ?? null
+  if (!mimeType) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: `Unsupported screenshot format (${ext || 'unknown'}). Allowed: .png, .jpg, .jpeg, .webp, .gif.`
+    }
+  }
+
+  try {
+    const fileStat = await stat(targetReal)
+    if (!fileStat.isFile()) {
+      return {
+        swarmId,
+        path: rawPath,
+        mimeType: null,
+        dataUrl: null,
+        error: 'Screenshot path is not a regular file.'
+      }
+    }
+    if (fileStat.size > MAX_SCREENSHOT_BYTES) {
+      return {
+        swarmId,
+        path: rawPath,
+        mimeType: null,
+        dataUrl: null,
+        error: `Screenshot file exceeds the 2 MiB size limit (${fileStat.size} bytes).`
+      }
+    }
+    const buf = await readFile(targetReal)
+    if (buf.byteLength > MAX_SCREENSHOT_BYTES) {
+      return {
+        swarmId,
+        path: rawPath,
+        mimeType: null,
+        dataUrl: null,
+        error: `Screenshot file exceeds the 2 MiB size limit (${buf.byteLength} bytes).`
+      }
+    }
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType,
+      dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+      error: null
+    }
+  } catch (err: unknown) {
+    return {
+      swarmId,
+      path: rawPath,
+      mimeType: null,
+      dataUrl: null,
+      error: `Failed to read screenshot: ${err instanceof Error ? err.message : String(err)}`
+    }
+  }
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Ensure clean state if re-activated without prior deactivate.
   if (activeRuntime) {
@@ -997,6 +1386,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     recentAgentEvents: [],
     selectionMode: 'auto',
     selectedSwarmId: null,
+    dismissedFinishedSwarmId: null,
+    hasCompletedInitialRefresh: false,
+    prevActiveSwarmIds: new Set(),
+    notifiedKeys: new Set(),
     lastDiscoveredSwarms: [],
     lastSnapshot: createEmptySnapshot(getNowMs()),
     lastSnapshotFingerprint: '',
@@ -1040,12 +1433,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   rt.disposables.push(
     orca.panels.handle('swarm.select', async (input) => {
-      if (typeof input?.swarmId === 'string' && input.swarmId.trim().length > 0) {
+      const rawId = input?.swarmId
+      if (rawId === '' || rawId === '__clear__') {
+        const stickyId =
+          rt.lastSnapshot.isRecentlyFinished && rt.lastSnapshot.selectedSwarmId
+            ? rt.lastSnapshot.selectedSwarmId
+            : pickRecentlyFinishedSwarmForWorkspace(rt.lastDiscoveredSwarms, getNowMs())?.summary
+                .swarmId ?? null
+        rt.dismissedFinishedSwarmId = stickyId
+        rt.selectionMode = 'auto'
+        rt.selectedSwarmId = null
+      } else if (typeof rawId === 'string' && rawId.trim().length > 0) {
         rt.selectionMode = 'manual'
-        rt.selectedSwarmId = input.swarmId.trim()
+        rt.selectedSwarmId = rawId.trim()
       } else {
         rt.selectionMode = 'auto'
         rt.selectedSwarmId = null
+        rt.dismissedFinishedSwarmId = null
       }
       return refreshState(rt, { postIfChanged: true, forcePost: true })
     })
@@ -1063,10 +1467,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   )
 
+  rt.disposables.push(
+    orca.panels.handle('swarm.getScreenshot', async (input) => {
+      return handleGetScreenshot(rt, input)
+    })
+  )
+
+  rt.disposables.push(
+    orca.panels.handle('swarm.openStage', async () => {
+      return openSwarmPanelViaCli(rt, 'stage')
+    })
+  )
+
   // Commands
   rt.disposables.push(
     orca.commands.register('agySwarm.openPanel', async () => {
-      return openSwarmPanelViaCli(rt)
+      return openSwarmPanelViaCli(rt, 'swarm')
+    })
+  )
+
+  rt.disposables.push(
+    orca.commands.register('agySwarm.openStage', async () => {
+      return openSwarmPanelViaCli(rt, 'stage')
     })
   )
 
@@ -1086,6 +1508,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (prevId !== nextId) {
         rt.selectionMode = 'auto'
         rt.selectedSwarmId = null
+        rt.dismissedFinishedSwarmId = null
       }
       await refreshState(rt, { postIfChanged: true })
     })
@@ -1160,6 +1583,8 @@ export function deactivate(): void {
   rt.autoOpenInFlight.clear()
   rt.autoOpenFailures.clear()
   rt.discoveryCache.clear()
+  rt.prevActiveSwarmIds.clear()
+  rt.notifiedKeys.clear()
 
   for (const disposable of rt.disposables) {
     try {

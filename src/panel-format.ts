@@ -5,6 +5,7 @@ import type {
   SwarmMember,
   SwarmPlan,
   SwarmSourceKind,
+  SwarmSummaryItem,
   TranscriptStep
 } from './protocol'
 
@@ -81,6 +82,10 @@ export interface HandoffGraph {
   nodes: HandoffGraphNode[]
   edges: HandoffGraphEdge[]
   recentHandoffs: HandoffEvent[]
+  minSeq: number | null
+  maxSeq: number | null
+  activeMaxSeq: number | null
+  latestMessage: BoardMessage | null
 }
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
@@ -831,16 +836,39 @@ export function formatTranscriptPlainText(
     .join('\n\n')
 }
 
+/** Filters historical swarms by case-insensitive match against title, source, or swarmId. */
+export function filterSwarmHistory(
+  swarms: readonly SwarmSummaryItem[],
+  query: string
+): SwarmSummaryItem[] {
+  const normalized = query.trim().toLowerCase()
+  if (!normalized) {
+    return [...swarms]
+  }
+  return swarms.filter((item) => {
+    const sourceBadge = formatSourceBadge(item.source).toLowerCase()
+    return (
+      item.title.toLowerCase().includes(normalized) ||
+      item.source.toLowerCase().includes(normalized) ||
+      sourceBadge.includes(normalized) ||
+      item.swarmId.toLowerCase().includes(normalized)
+    )
+  })
+}
+
 const BROADCAST_TARGETS = new Set(['all', 'everyone', 'swarm', 'here'])
 
 /**
  * Builds a compact topology & handoff graph from Swarm members and board messages.
  * Places the coordinator at the center and workers in a ring around it, with directed
  * `@mention` edges counting interactions and highlighting the latest handoff.
+ * When `maxSeq` is provided, only messages with `msg.seq <= maxSeq` are included in edges,
+ * node sent/received counts, `isLatest`, and `recentHandoffs` (enabling interactive replay).
  */
 export function buildHandoffGraph(
   members: readonly SwarmMember[],
-  messages: readonly BoardMessage[]
+  messages: readonly BoardMessage[],
+  maxSeq?: number
 ): HandoffGraph {
   const width = 280
   const height = 180
@@ -849,7 +877,18 @@ export function buildHandoffGraph(
   const rx = 100
   const ry = 60
 
-  const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
+  const allSortedMessages = [...messages].sort((a, b) => a.seq - b.seq)
+  const minSeq = allSortedMessages.length > 0 ? allSortedMessages[0].seq : null
+  const totalMaxSeq =
+    allSortedMessages.length > 0 ? allSortedMessages[allSortedMessages.length - 1].seq : null
+  const hasCutoff = typeof maxSeq === 'number' && Number.isFinite(maxSeq)
+  const visibleMessages = hasCutoff
+    ? allSortedMessages.filter((msg) => msg.seq <= maxSeq)
+    : allSortedMessages
+  const latestMessage =
+    visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null
+  const activeMaxSeq = latestMessage ? latestMessage.seq : null
+
   const coordinatorMember =
     members.find((m) => m.role === 'coordinator') ??
     members.find((m) => m.name === 'coordinator') ??
@@ -861,7 +900,7 @@ export function buildHandoffGraph(
 
   const hasVirtualCoordinator =
     !coordinatorMember &&
-    sortedMessages.some(
+    allSortedMessages.some(
       (msg) => msg.agent === 'coordinator' || msg.mentions.includes('coordinator')
     )
 
@@ -933,7 +972,7 @@ export function buildHandoffGraph(
   const edgeMap = new Map<string, HandoffGraphEdge>()
   const handoffEvents: HandoffEvent[] = []
 
-  for (const msg of sortedMessages) {
+  for (const msg of visibleMessages) {
     const fromNode = nodeById.get(msg.agent)
     if (!fromNode || msg.mentions.length === 0) {
       continue
@@ -995,6 +1034,10 @@ export function buildHandoffGraph(
     height,
     nodes,
     edges,
-    recentHandoffs: handoffEvents.slice(-3).reverse()
+    recentHandoffs: handoffEvents.slice(-3).reverse(),
+    minSeq,
+    maxSeq: totalMaxSeq,
+    activeMaxSeq,
+    latestMessage
   }
 }

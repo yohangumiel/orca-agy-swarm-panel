@@ -53,6 +53,14 @@ export interface NarratorSummary {
   raw?: Record<string, unknown>
 }
 
+export interface SwarmScreenshotRef {
+  seq: number
+  agent: string
+  path: string
+  caption: string
+  time: string
+}
+
 export interface SwarmSummaryItem {
   swarmId: string
   title: string
@@ -82,6 +90,7 @@ export interface SwarmDetail {
   totalMessageCount: number
   messagesTruncated: boolean
   narrator: NarratorSummary | null
+  screenshots: SwarmScreenshotRef[]
 }
 
 export interface SwarmPanelSnapshot {
@@ -96,8 +105,18 @@ export interface SwarmPanelSnapshot {
   selectedSwarmId: string | null
   activeSwarmId: string | null
   activeSwarm: SwarmDetail | null
+  isRecentlyFinished: boolean
+  showOtherWorkspaces: boolean
   recentSwarms: SwarmSummaryItem[]
   warnings: string[]
+}
+
+export interface ScreenshotDataResponse {
+  swarmId: string
+  path: string
+  mimeType: string | null
+  dataUrl: string | null
+  error: string | null
 }
 
 export interface TranscriptStep {
@@ -139,6 +158,13 @@ declare module 'orca' {
     'swarm.getMemberTranscript': {
       input: { swarmId: string; memberName: string; limit?: number }
       output: MemberTranscriptResponse
+    }
+    'swarm.getScreenshot': {
+      input: { swarmId: string; path: string }
+      output: ScreenshotDataResponse
+    }
+    'swarm.openStage': {
+      output: { opened: boolean; pluginKey: string; error?: string }
     }
   }
 

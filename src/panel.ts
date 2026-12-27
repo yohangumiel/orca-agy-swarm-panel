@@ -5,6 +5,7 @@ import type {
   SwarmDetail,
   SwarmMember,
   SwarmPanelSnapshot,
+  SwarmScreenshotRef,
   SwarmSummaryItem,
   TranscriptStep
 } from './protocol'
@@ -15,6 +16,7 @@ import {
   decodeWorkspaceBasename,
   escapeHtml,
   filterBoardMessages,
+  filterSwarmHistory,
   formatBoardPlainText,
   formatModelLabel,
   formatRelativeTime,
@@ -28,7 +30,7 @@ import {
   renderBoardMarkdownHtml,
   safeDecodeUriComponent
 } from './panel-format'
-import type { HandoffGraphNode } from './panel-format'
+import type { HandoffGraph, HandoffGraphNode } from './panel-format'
 
 type PanelTab = 'overview' | 'members' | 'board'
 type MemberPhaseFilter = 'all' | 'working' | 'waiting' | 'done'
@@ -43,6 +45,19 @@ interface TranscriptCacheEntry {
   lastFetchedUpdatedAtMs: number
 }
 
+interface ScreenshotCacheEntry {
+  swarmId: string
+  path: string
+  loading: boolean
+  dataUrl: string | null
+  error: string | null
+}
+
+interface LightboxScreenshotState {
+  swarmId: string
+  item: SwarmScreenshotRef
+}
+
 interface PanelUiState {
   snapshot: SwarmPanelSnapshot | null
   initialLoading: boolean
@@ -53,6 +68,8 @@ interface PanelUiState {
   filterAgent: string
   filterKind: BoardKindFilter
   searchQuery: string
+  historySearchQuery: string
+  showOtherWorkspacesOverride: boolean
   membersSearchQuery: string
   membersPhaseFilter: MemberPhaseFilter
   autoScroll: boolean
@@ -60,10 +77,14 @@ interface PanelUiState {
   expandedMember: string | null
   expandedMsgSeqs: Set<number>
   topologyCollapsed: boolean
+  replayStepIndex: number | null
+  replayPlaying: boolean
+  lightboxScreenshot: LightboxScreenshotState | null
   showTranscriptThinking: boolean
   transcriptExpanded: boolean
   copiedFeedback: boolean
   transcriptCopiedFeedback: boolean
+  lastWorkspaceKey: string
   lastRenderedSwarmId: string | null
   lastRenderedBoardTailSeq: number
   lastTabCountsSignature: string
@@ -78,6 +99,7 @@ interface PanelUiState {
   lastKindChipsSignature: string
   lastBoardListSignature: string
   transcripts: Map<string, TranscriptCacheEntry>
+  screenshots: Map<string, ScreenshotCacheEntry>
 }
 
 interface PanelDomRefs {
@@ -87,11 +109,13 @@ interface PanelDomRefs {
   sourceBadge: HTMLElement
   scopeBadge: HTMLElement
   titleEl: HTMLElement
+  stageBtn: HTMLButtonElement
   refreshBtn: HTMLButtonElement
   chatPillsRow: HTMLElement
   selectorRow: HTMLElement
   swarmSelect: HTMLSelectElement
   returnLiveBtn: HTMLButtonElement
+  dismissFinishedBtn: HTMLButtonElement
   tabsBar: HTMLElement
   tabOverviewBtn: HTMLButtonElement
   tabMembersBtn: HTMLButtonElement
@@ -103,6 +127,10 @@ interface PanelDomRefs {
   loadingView: HTMLElement
   errorView: HTMLElement
   emptyView: HTMLElement
+  emptyHero: HTMLElement
+  emptySearchWrap: HTMLElement
+  emptySearchInput: HTMLInputElement
+  emptyList: HTMLElement
   overviewView: HTMLElement
   membersView: HTMLElement
   membersControls: HTMLElement
@@ -119,6 +147,7 @@ interface PanelDomRefs {
   boardChips: HTMLElement
   boardList: HTMLElement
   boardNewMsgBtn: HTMLButtonElement
+  lightbox: HTMLElement
 }
 
 const TAB_ORDER: readonly PanelTab[] = ['overview', 'members', 'board']
@@ -132,6 +161,9 @@ const MEMBER_PHASE_OPTIONS: readonly { id: MemberPhaseFilter; label: string }[] 
 
 const SVG_REFRESH =
   '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 3.5v3.25h-3.25"/><path d="M2.5 12.5V9.25h3.25"/><path d="M3.3 6.2a5 5 0 0 1 8.5-1.7l1.7 1.7"/><path d="M12.7 9.8a5 5 0 0 1-8.5 1.7L2.5 9.8"/></svg>'
+
+const SVG_STAGE =
+  '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="10" height="7" rx="1.8"/><path d="M8 2v2.5"/><circle cx="6.2" cy="8" r="0.8" fill="currentColor" stroke="none"/><circle cx="9.8" cy="8" r="0.8" fill="currentColor" stroke="none"/><path d="M5.5 13.5h5"/></svg>'
 
 const SVG_COPY =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v6.5a1 1 0 0 0 1 1h.5"/></svg>'
@@ -256,6 +288,12 @@ select:focus-visible,
   background: var(--agy-success-bg);
   color: var(--agy-success-fg);
   border-color: var(--agy-success-border);
+}
+
+.status-pill.is-finished {
+  background: var(--agy-info-bg);
+  color: var(--agy-info-fg);
+  border-color: var(--agy-info-border);
 }
 
 .status-pill .dot {
@@ -408,6 +446,12 @@ select:focus-visible,
 
 .icon-btn.is-spinning svg {
   animation: spin 0.9s linear infinite;
+}
+
+.stage-btn {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 7px;
 }
 
 .selector-row {
@@ -713,6 +757,33 @@ select:focus-visible,
   color: var(--orca-muted-foreground, #9ca3af);
 }
 
+.empty-search-wrap {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.empty-footer-toggle {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.empty-footer-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 8px;
+  border-radius: var(--orca-radius, 6px);
+  font-size: 11px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.empty-footer-btn:hover {
+  color: var(--orca-foreground);
+  background: var(--orca-accent, rgba(128, 128, 128, 0.14));
+}
+
 /* Overview */
 .view-stack {
   display: flex;
@@ -969,6 +1040,220 @@ select:focus-visible,
   font-size: 10px;
   color: var(--orca-muted-foreground, #9ca3af);
   flex-shrink: 0;
+}
+
+.topo-replay-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  background: var(--orca-background, rgba(0, 0, 0, 0.14));
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.18));
+}
+
+.topo-replay-slider {
+  flex: 1;
+  min-width: 44px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--orca-primary, #3b82f6);
+  cursor: pointer;
+}
+
+.topo-replay-label {
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.topo-replay-caption {
+  font-size: 10.5px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  padding: 4px 7px;
+  border-radius: calc(var(--orca-radius, 6px) - 2px);
+  background: var(--orca-background, rgba(128, 128, 128, 0.08));
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.16));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Screenshots Timeline & Lightbox */
+.screenshots-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.screenshots-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+@media (max-width: 260px) {
+  .screenshots-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.screenshot-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.2));
+  background: var(--orca-background, rgba(0, 0, 0, 0.14));
+  overflow: hidden;
+  min-width: 0;
+}
+
+.screenshot-thumb-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 92px;
+  padding: 0;
+  border: none;
+  border-bottom: 1px solid var(--orca-border, rgba(128, 128, 128, 0.16));
+  background: var(--orca-muted, rgba(128, 128, 128, 0.12));
+  overflow: hidden;
+}
+
+.screenshot-thumb-btn:hover {
+  filter: brightness(1.06);
+}
+
+.screenshot-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.screenshot-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px;
+  font-size: 10px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  text-align: center;
+}
+
+.screenshot-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  min-width: 0;
+}
+
+.screenshot-agent {
+  font-weight: 600;
+  color: var(--orca-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.screenshot-caption {
+  padding: 0 6px 6px;
+  font-size: 10.5px;
+  color: var(--orca-muted-foreground, #9ca3af);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+
+.lightbox-dialog {
+  width: 100%;
+  max-width: 720px;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--orca-radius, 6px);
+  border: 1px solid var(--orca-border, rgba(128, 128, 128, 0.35));
+  background: var(--orca-background, #111318);
+  color: var(--orca-foreground, #e5e7eb);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  overflow: hidden;
+}
+
+.lightbox-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--orca-border, rgba(128, 128, 128, 0.22));
+  min-width: 0;
+}
+
+.lightbox-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--orca-muted-foreground, #9ca3af);
+}
+
+.lightbox-body {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  overflow: auto;
+}
+
+.lightbox-img {
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: calc(var(--orca-radius, 6px) - 2px);
+  display: block;
+}
+
+.lightbox-caption {
+  padding: 8px 10px;
+  border-top: 1px solid var(--orca-border, rgba(128, 128, 128, 0.22));
+  font-size: 11.5px;
+  color: var(--orca-foreground);
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 259px) {
@@ -1712,6 +1997,16 @@ function transcriptKey(swarmId: string, memberName: string): string {
   return `${swarmId}::${memberName}`
 }
 
+function screenshotKey(swarmId: string, imgPath: string): string {
+  return `${swarmId}::${imgPath}`
+}
+
+function isSafeImageDataUrl(url: string | null | undefined): url is string {
+  if (typeof url !== 'string') return false
+  const trimmed = url.trim()
+  return /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)
+}
+
 function kindBadgeClass(kind: BoardMessage['kind']): string {
   switch (kind) {
     case 'done':
@@ -1820,12 +2115,14 @@ function buildShellDom(): PanelDomRefs {
         <span class="source-badge is-hidden" data-ref="sourceBadge"></span>
         <span class="scope-badge is-hidden" data-ref="scopeBadge" title="This Swarm belongs to another workspace">Other WS</span>
         <div class="header-title" data-ref="titleEl">AgY Swarm</div>
+        <button type="button" class="icon-btn stage-btn" data-ref="stageBtn" title="Open Swarm Stage (live agents room)" aria-label="Open Swarm Stage">${SVG_STAGE}<span>Stage</span></button>
         <button type="button" class="icon-btn" data-ref="refreshBtn" title="Refresh Swarm state" aria-label="Refresh">${SVG_REFRESH}</button>
       </div>
       <div class="chat-pills-row is-hidden" data-ref="chatPillsRow" role="group" aria-label="Workspace chat Swarms"></div>
       <div class="selector-row is-hidden" data-ref="selectorRow">
         <select class="swarm-select" data-ref="swarmSelect" aria-label="Select Swarm"></select>
         <button type="button" class="pill-btn is-hidden" data-ref="returnLiveBtn" title="Return to active workspace Swarm">Auto</button>
+        <button type="button" class="pill-btn is-hidden" data-ref="dismissFinishedBtn" title="Dismiss finished Swarm and return to history">History</button>
       </div>
       <nav class="tabs-bar is-hidden" data-ref="tabsBar" role="tablist" aria-label="Swarm views">
         <button type="button" class="tab-btn is-active" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">Overview</button>
@@ -1847,7 +2144,13 @@ function buildShellDom(): PanelDomRefs {
         <div class="skeleton-block" style="height: 92px;"></div>
       </section>
       <section class="is-hidden" data-ref="errorView"></section>
-      <section class="is-hidden view-stack" data-ref="emptyView"></section>
+      <section class="is-hidden view-stack" data-ref="emptyView">
+        <div data-ref="emptyHero"></div>
+        <div class="empty-search-wrap is-hidden" data-ref="emptySearchWrap">
+          <input type="search" class="search-input" data-ref="emptySearchInput" placeholder="Filter Swarms by title, source, or ID..." aria-label="Filter historical Swarms" />
+        </div>
+        <div class="view-stack" data-ref="emptyList"></div>
+      </section>
       <section class="is-hidden view-stack" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-ref="overviewView"></section>
       <section class="is-hidden view-stack" id="panel-members" role="tabpanel" aria-labelledby="tab-members" data-ref="membersView">
         <div class="board-controls" data-ref="membersControls">
@@ -1872,6 +2175,7 @@ function buildShellDom(): PanelDomRefs {
         <button type="button" class="new-msgs-btn is-hidden" data-ref="boardNewMsgBtn"></button>
       </section>
     </main>
+    <div class="lightbox-backdrop is-hidden" data-ref="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview"></div>
   `
 
   document.body.appendChild(root)
@@ -1915,11 +2219,13 @@ function buildShellDom(): PanelDomRefs {
     sourceBadge: requireEl('[data-ref="sourceBadge"]'),
     scopeBadge: requireEl('[data-ref="scopeBadge"]'),
     titleEl: requireEl('[data-ref="titleEl"]'),
+    stageBtn: requireBtn('[data-ref="stageBtn"]'),
     refreshBtn: requireBtn('[data-ref="refreshBtn"]'),
     chatPillsRow: requireEl('[data-ref="chatPillsRow"]'),
     selectorRow: requireEl('[data-ref="selectorRow"]'),
     swarmSelect: requireSelect('[data-ref="swarmSelect"]'),
     returnLiveBtn: requireBtn('[data-ref="returnLiveBtn"]'),
+    dismissFinishedBtn: requireBtn('[data-ref="dismissFinishedBtn"]'),
     tabsBar: requireEl('[data-ref="tabsBar"]'),
     tabOverviewBtn: requireBtn('[data-tab="overview"]'),
     tabMembersBtn: requireBtn('[data-tab="members"]'),
@@ -1931,6 +2237,10 @@ function buildShellDom(): PanelDomRefs {
     loadingView: requireEl('[data-ref="loadingView"]'),
     errorView: requireEl('[data-ref="errorView"]'),
     emptyView: requireEl('[data-ref="emptyView"]'),
+    emptyHero: requireEl('[data-ref="emptyHero"]'),
+    emptySearchWrap: requireEl('[data-ref="emptySearchWrap"]'),
+    emptySearchInput: requireInput('[data-ref="emptySearchInput"]'),
+    emptyList: requireEl('[data-ref="emptyList"]'),
     overviewView: requireEl('[data-ref="overviewView"]'),
     membersView: requireEl('[data-ref="membersView"]'),
     membersControls: requireEl('[data-ref="membersControls"]'),
@@ -1946,7 +2256,8 @@ function buildShellDom(): PanelDomRefs {
     boardKindChips: requireEl('[data-ref="boardKindChips"]'),
     boardChips: requireEl('[data-ref="boardChips"]'),
     boardList: requireEl('[data-ref="boardList"]'),
-    boardNewMsgBtn: requireBtn('[data-ref="boardNewMsgBtn"]')
+    boardNewMsgBtn: requireBtn('[data-ref="boardNewMsgBtn"]'),
+    lightbox: requireEl('[data-ref="lightbox"]')
   }
 }
 
@@ -1962,6 +2273,8 @@ function initPanel(): void {
     filterAgent: 'all',
     filterKind: 'all',
     searchQuery: '',
+    historySearchQuery: '',
+    showOtherWorkspacesOverride: false,
     membersSearchQuery: '',
     membersPhaseFilter: 'all',
     autoScroll: true,
@@ -1969,10 +2282,14 @@ function initPanel(): void {
     expandedMember: null,
     expandedMsgSeqs: new Set(),
     topologyCollapsed: false,
+    replayStepIndex: null,
+    replayPlaying: false,
+    lightboxScreenshot: null,
     showTranscriptThinking: true,
     transcriptExpanded: false,
     copiedFeedback: false,
     transcriptCopiedFeedback: false,
+    lastWorkspaceKey: '',
     lastRenderedSwarmId: null,
     lastRenderedBoardTailSeq: 0,
     lastTabCountsSignature: '',
@@ -1986,13 +2303,16 @@ function initPanel(): void {
     lastChipsSignature: '',
     lastKindChipsSignature: '',
     lastBoardListSignature: '',
-    transcripts: new Map()
+    transcripts: new Map(),
+    screenshots: new Map()
   }
 
   const inFlightTranscripts = new Set<string>()
+  const inFlightScreenshots = new Set<string>()
   let copyTimer: ReturnType<typeof setTimeout> | null = null
   let transcriptCopyTimer: ReturnType<typeof setTimeout> | null = null
   let flashTimer: ReturnType<typeof setTimeout> | null = null
+  let replayTimer: ReturnType<typeof setInterval> | null = null
 
   // Boot theme detection
   const rootEl = document.documentElement
@@ -2030,8 +2350,29 @@ function initPanel(): void {
     return dom.tabBoardBtn
   }
 
+  const stopReplay = (updateDom = false): void => {
+    if (replayTimer !== null) {
+      clearInterval(replayTimer)
+      replayTimer = null
+    }
+    const wasPlaying = state.replayPlaying
+    state.replayPlaying = false
+    if (updateDom && wasPlaying && state.snapshot?.activeSwarm) {
+      updateTopologyReplayInPlace(state.snapshot.activeSwarm)
+    }
+  }
+
+  const closeLightbox = (): void => {
+    if (!state.lightboxScreenshot) return
+    state.lightboxScreenshot = null
+    renderLightbox()
+  }
+
   const setActiveTab = (tab: PanelTab, focusTabBtn = false): void => {
     const changed = state.activeTab !== tab
+    if (changed && tab !== 'overview') {
+      stopReplay(false)
+    }
     state.activeTab = tab
     if (changed) {
       render()
@@ -2042,6 +2383,10 @@ function initPanel(): void {
   }
 
   const resetSwarmScopedUi = (): void => {
+    stopReplay(false)
+    state.replayStepIndex = null
+    closeLightbox()
+    state.screenshots.clear()
     state.expandedMember = null
     state.expandedMsgSeqs.clear()
     state.filterAgent = 'all'
@@ -2065,6 +2410,14 @@ function initPanel(): void {
   const applySnapshot = (next: SwarmPanelSnapshot, clearError = true): void => {
     const prevSwarmId = state.snapshot?.activeSwarm?.swarmId ?? null
     const nextSwarmId = next.activeSwarm?.swarmId ?? null
+    const nextWsKey = next.workspace.workspaceId || next.workspace.path || ''
+    if (state.lastWorkspaceKey && nextWsKey && state.lastWorkspaceKey !== nextWsKey) {
+      state.historySearchQuery = ''
+      dom.emptySearchInput.value = ''
+    }
+    if (nextWsKey) {
+      state.lastWorkspaceKey = nextWsKey
+    }
 
     state.snapshot = next
     state.initialLoading = false
@@ -2342,7 +2695,99 @@ function initPanel(): void {
     }, 1500)
   }
 
+  const fetchScreenshot = async (
+    swarmId: string,
+    imgPath: string,
+    force = false
+  ): Promise<void> => {
+    const key = screenshotKey(swarmId, imgPath)
+    if (inFlightScreenshots.has(key)) {
+      return
+    }
+    if (!force && state.screenshots.has(key)) {
+      return
+    }
+    inFlightScreenshots.add(key)
+
+    state.screenshots.set(key, {
+      swarmId,
+      path: imgPath,
+      loading: true,
+      dataUrl: null,
+      error: null
+    })
+    while (state.screenshots.size > 20) {
+      const oldestKey = state.screenshots.keys().next().value
+      if (oldestKey === undefined || oldestKey === key) break
+      state.screenshots.delete(oldestKey)
+    }
+    updateScreenshotsInPlace(imgPath)
+    if (state.lightboxScreenshot?.swarmId === swarmId && state.lightboxScreenshot.item.path === imgPath) {
+      renderLightbox()
+    }
+
+    try {
+      const res = await orca.plugin.request('swarm.getScreenshot', {
+        swarmId,
+        path: imgPath
+      })
+      const safeUrl = isSafeImageDataUrl(res.dataUrl) ? res.dataUrl.trim() : null
+      state.screenshots.set(key, {
+        swarmId,
+        path: imgPath,
+        loading: false,
+        dataUrl: safeUrl,
+        error: res.error || (safeUrl ? null : 'Preview unavailable')
+      })
+    } catch (err) {
+      state.screenshots.set(key, {
+        swarmId,
+        path: imgPath,
+        loading: false,
+        dataUrl: null,
+        error: getErrorMessage(err)
+      })
+    } finally {
+      inFlightScreenshots.delete(key)
+      updateScreenshotsInPlace(imgPath)
+      if (state.lightboxScreenshot?.swarmId === swarmId && state.lightboxScreenshot.item.path === imgPath) {
+        renderLightbox()
+      }
+    }
+  }
+
+  const ensureScreenshotsLoaded = (swarm: SwarmDetail): void => {
+    const screenshots = swarm.screenshots ?? []
+    for (const item of screenshots) {
+      const key = screenshotKey(swarm.swarmId, item.path)
+      if (!state.screenshots.has(key) && !inFlightScreenshots.has(key)) {
+        void fetchScreenshot(swarm.swarmId, item.path)
+      }
+    }
+  }
+
+  const shouldShowOtherWorkspaces = (snap: SwarmPanelSnapshot): boolean =>
+    Boolean(snap.showOtherWorkspaces || state.showOtherWorkspacesOverride)
+
   // Wire static shell events once
+  dom.stageBtn.addEventListener('click', () => {
+    void (async () => {
+      dom.stageBtn.disabled = true
+      try {
+        const res = await orca.plugin.request('swarm.openStage')
+        if (!res.opened && res.error) {
+          state.error = res.error
+          render()
+        }
+      } catch (err) {
+        state.error = getErrorMessage(err)
+        render()
+      } finally {
+        dom.stageBtn.disabled = false
+      }
+    })()
+  })
+
   dom.refreshBtn.addEventListener('click', () => {
     void requestRefresh()
   })
@@ -2354,6 +2799,50 @@ function initPanel(): void {
 
   dom.returnLiveBtn.addEventListener('click', () => {
     void requestSelectSwarm(null)
+  })
+
+  dom.dismissFinishedBtn.addEventListener('click', () => {
+    void requestSelectSwarm('')
+  })
+
+  dom.emptySearchInput.addEventListener('input', () => {
+    state.historySearchQuery = dom.emptySearchInput.value
+    if (state.snapshot) {
+      renderEmpty(state.snapshot)
+    }
+  })
+
+  dom.lightbox.addEventListener('click', (event) => {
+    const target = event.target
+    if (target === dom.lightbox) {
+      closeLightbox()
+      return
+    }
+    if (!(target instanceof Element)) return
+    if (target.closest('[data-close-lightbox]')) {
+      closeLightbox()
+      return
+    }
+    const seqEl = target.closest('.tok-seq')
+    if (seqEl instanceof HTMLElement && seqEl.dataset.seq) {
+      const seq = Number.parseInt(seqEl.dataset.seq, 10)
+      if (Number.isSafeInteger(seq) && seq > 0) {
+        closeLightbox()
+        jumpToBoardSeq(seq)
+      }
+      return
+    }
+    const retryBtn = target.closest('[data-retry-screenshot]')
+    if (retryBtn instanceof HTMLElement && retryBtn.dataset.retryScreenshot && state.lightboxScreenshot) {
+      void fetchScreenshot(state.lightboxScreenshot.swarmId, retryBtn.dataset.retryScreenshot, true)
+    }
+  })
+
+  window.addEventListener('pagehide', () => {
+    stopReplay(false)
+  })
+  window.addEventListener('beforeunload', () => {
+    stopReplay(false)
   })
 
   dom.chatPillsRow.addEventListener('click', (event) => {
@@ -2402,6 +2891,20 @@ function initPanel(): void {
       (target instanceof HTMLElement && target.isContentEditable)
 
     if (event.key === 'Escape') {
+      if (state.lightboxScreenshot) {
+        event.preventDefault()
+        closeLightbox()
+        return
+      }
+      if (!state.snapshot?.activeSwarm && state.historySearchQuery) {
+        event.preventDefault()
+        state.historySearchQuery = ''
+        dom.emptySearchInput.value = ''
+        if (state.snapshot) {
+          renderEmpty(state.snapshot)
+        }
+        return
+      }
       if (state.activeTab === 'board') {
         const hadFilters =
           Boolean(state.searchQuery) ||
@@ -2613,6 +3116,11 @@ function initPanel(): void {
       void requestSelectSwarm(item.dataset.selectSwarm)
       return
     }
+    if (target.closest('[data-action="toggle-other-workspaces"]')) {
+      state.showOtherWorkspacesOverride = !state.showOtherWorkspacesOverride
+      render()
+      return
+    }
     const retry = target.closest('[data-action="refresh"]')
     if (retry instanceof HTMLElement) {
       void requestRefresh()
@@ -2635,11 +3143,91 @@ function initPanel(): void {
     }
   })
 
+  const startOrToggleReplay = (): void => {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const sorted = [...swarm.messages].sort((a, b) => a.seq - b.seq)
+    if (sorted.length < 2) return
+
+    if (state.replayPlaying) {
+      stopReplay(true)
+      return
+    }
+
+    const lastIdx = sorted.length - 1
+    if (state.replayStepIndex === null || state.replayStepIndex >= lastIdx) {
+      state.replayStepIndex = 0
+    }
+    state.replayPlaying = true
+    updateTopologyReplayInPlace(swarm)
+
+    replayTimer = setInterval(() => {
+      const currentSwarm = state.snapshot?.activeSwarm
+      if (!currentSwarm || state.activeTab !== 'overview' || state.topologyCollapsed) {
+        stopReplay(false)
+        return
+      }
+      const msgs = [...currentSwarm.messages].sort((a, b) => a.seq - b.seq)
+      if (msgs.length < 2) {
+        stopReplay(false)
+        return
+      }
+      const nextIdx = (state.replayStepIndex ?? 0) + 1
+      if (nextIdx >= msgs.length - 1) {
+        state.replayStepIndex = null
+        stopReplay(false)
+        updateTopologyReplayInPlace(currentSwarm)
+      } else {
+        state.replayStepIndex = nextIdx
+        updateTopologyReplayInPlace(currentSwarm)
+      }
+    }, 700)
+  }
+
   const handleOverviewActivation = (target: Element): void => {
     if (target.closest('[data-toggle-topology]')) {
       state.topologyCollapsed = !state.topologyCollapsed
+      if (state.topologyCollapsed) {
+        stopReplay(false)
+      }
       const swarm = state.snapshot?.activeSwarm
       if (swarm) renderOverview(swarm)
+      return
+    }
+
+    if (target.closest('[data-topo-play]')) {
+      startOrToggleReplay()
+      return
+    }
+
+    if (target.closest('[data-topo-live]')) {
+      stopReplay(false)
+      state.replayStepIndex = null
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) updateTopologyReplayInPlace(swarm)
+      return
+    }
+
+    const retryShot = target.closest('[data-retry-screenshot]')
+    if (retryShot instanceof HTMLElement && retryShot.dataset.retryScreenshot) {
+      const swarm = state.snapshot?.activeSwarm
+      if (swarm) {
+        void fetchScreenshot(swarm.swarmId, retryShot.dataset.retryScreenshot, true)
+      }
+      return
+    }
+
+    const openShot = target.closest('[data-open-screenshot]')
+    if (openShot instanceof HTMLElement && openShot.dataset.openScreenshot) {
+      const swarm = state.snapshot?.activeSwarm
+      const idx = Number.parseInt(openShot.dataset.openScreenshot, 10)
+      const screenshots = swarm?.screenshots ?? []
+      if (swarm && Number.isSafeInteger(idx) && idx >= 0 && idx < screenshots.length) {
+        const item = screenshots[idx]
+        state.lightboxScreenshot = { swarmId: swarm.swarmId, item }
+        renderLightbox()
+        void fetchScreenshot(swarm.swarmId, item.path)
+      }
       return
     }
 
@@ -2718,6 +3306,21 @@ function initPanel(): void {
     handleOverviewActivation(target)
   })
 
+  dom.overviewView.addEventListener('input', (event) => {
+    const target = event.target
+    if (!(target instanceof HTMLInputElement) || !target.matches('[data-topo-slider]')) return
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm) return
+    const sorted = [...swarm.messages].sort((a, b) => a.seq - b.seq)
+    if (sorted.length < 2) return
+    const idx = Number.parseInt(target.value, 10)
+    if (!Number.isSafeInteger(idx)) return
+    stopReplay(false)
+    const clamped = Math.max(0, Math.min(sorted.length - 1, idx))
+    state.replayStepIndex = clamped >= sorted.length - 1 ? null : clamped
+    updateTopologyReplayInPlace(swarm)
+  })
+
   dom.overviewView.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return
     const target = event.target
@@ -2728,6 +3331,31 @@ function initPanel(): void {
     }
   })
 
+  function getSelectorSwarms(snap: SwarmPanelSnapshot): SwarmSummaryItem[] {
+    const showOthers = shouldShowOtherWorkspaces(snap)
+    const items: SwarmSummaryItem[] = showOthers
+      ? [...snap.recentSwarms]
+      : snap.recentSwarms.filter((item) => item.matchesWorkspace)
+
+    if (snap.activeSwarm && !items.some((item) => item.swarmId === snap.activeSwarm?.swarmId)) {
+      const active = snap.activeSwarm
+      items.unshift({
+        swarmId: active.swarmId,
+        title: active.title,
+        source: active.source,
+        brainRoot: active.brainRoot,
+        createdAt: active.createdAt,
+        updatedAtMs: active.updatedAtMs,
+        isActive: active.isActive,
+        matchesWorkspace: active.matchesWorkspace,
+        activeWorkerCount: active.members.filter((m) => isMemberWorking(m)).length,
+        totalWorkerCount: active.members.length,
+        messageCount: active.totalMessageCount
+      })
+    }
+    return items
+  }
+
   function renderHeaderControls(): void {
     dom.refreshBtn.disabled = state.refreshing
     dom.refreshBtn.classList.toggle('is-spinning', state.refreshing)
@@ -2737,47 +3365,68 @@ function initPanel(): void {
     const statusTextEl = dom.statusPill.querySelector('[data-ref="statusText"]')
 
     if (state.initialLoading && !snap) {
-      dom.statusPill.classList.remove('is-live')
+      dom.statusPill.classList.remove('is-live', 'is-finished')
       if (statusTextEl) statusTextEl.textContent = 'Loading'
       dom.sourceBadge.classList.add('is-hidden')
       dom.scopeBadge.classList.add('is-hidden')
       dom.titleEl.textContent = 'AgY Swarm'
       dom.chatPillsRow.classList.add('is-hidden')
       dom.selectorRow.classList.add('is-hidden')
+      dom.returnLiveBtn.classList.add('is-hidden')
+      dom.dismissFinishedBtn.classList.add('is-hidden')
       dom.tabsBar.classList.add('is-hidden')
       return
     }
 
     if (!snap) {
-      dom.statusPill.classList.remove('is-live')
+      dom.statusPill.classList.remove('is-live', 'is-finished')
       if (statusTextEl) statusTextEl.textContent = 'Error'
       dom.sourceBadge.classList.add('is-hidden')
       dom.scopeBadge.classList.add('is-hidden')
       dom.titleEl.textContent = 'AgY Swarm'
       dom.chatPillsRow.classList.add('is-hidden')
       dom.selectorRow.classList.add('is-hidden')
+      dom.returnLiveBtn.classList.add('is-hidden')
+      dom.dismissFinishedBtn.classList.add('is-hidden')
       dom.tabsBar.classList.add('is-hidden')
       return
     }
 
-    const recent = snap.recentSwarms
-    const showSelector = recent.length > 0 || active !== null
+    const selectorItems = getSelectorSwarms(snap)
+    const isFinished = Boolean(active && !active.isActive && snap.isRecentlyFinished)
+    const showReturnLive = Boolean(
+      active &&
+        snap.selectionMode === 'manual' &&
+        snap.activeSwarmId &&
+        snap.activeSwarmId !== active.swarmId
+    )
+    const showDismissFinished = isFinished
+    const showSelector =
+      selectorItems.length >= 2 ||
+      showReturnLive ||
+      showDismissFinished ||
+      (active !== null && snap.selectionMode === 'manual')
+
     dom.selectorRow.classList.toggle('is-hidden', !showSelector)
 
     if (active) {
       dom.statusPill.classList.toggle('is-live', active.isActive)
-      if (statusTextEl) statusTextEl.textContent = active.isActive ? 'Live' : 'Historical'
+      dom.statusPill.classList.toggle('is-finished', isFinished)
+      if (statusTextEl) {
+        statusTextEl.textContent = active.isActive
+          ? 'Live'
+          : isFinished
+            ? 'Finished'
+            : 'Historical'
+      }
       dom.sourceBadge.textContent = formatSourceBadge(active.source)
       dom.sourceBadge.classList.remove('is-hidden')
       dom.scopeBadge.classList.toggle('is-hidden', active.matchesWorkspace)
       dom.titleEl.textContent = active.title || active.swarmId
       dom.titleEl.title = active.title || active.swarmId
 
-      const showReturnLive =
-        snap.selectionMode === 'manual' &&
-        Boolean(snap.activeSwarmId) &&
-        snap.activeSwarmId !== active.swarmId
       dom.returnLiveBtn.classList.toggle('is-hidden', !showReturnLive)
+      dom.dismissFinishedBtn.classList.toggle('is-hidden', !showDismissFinished)
 
       dom.tabsBar.classList.remove('is-hidden')
       for (const tab of TAB_ORDER) {
@@ -2795,7 +3444,7 @@ function initPanel(): void {
         dom.tabBoardCount.textContent = `(${active.totalMessageCount})`
       }
     } else {
-      dom.statusPill.classList.remove('is-live')
+      dom.statusPill.classList.remove('is-live', 'is-finished')
       if (statusTextEl) statusTextEl.textContent = 'Idle'
       dom.sourceBadge.classList.add('is-hidden')
       dom.scopeBadge.classList.add('is-hidden')
@@ -2804,13 +3453,14 @@ function initPanel(): void {
         : 'AgY Swarm'
       dom.titleEl.title = dom.titleEl.textContent
       dom.returnLiveBtn.classList.add('is-hidden')
+      dom.dismissFinishedBtn.classList.add('is-hidden')
       dom.tabsBar.classList.add('is-hidden')
     }
 
     renderChatPills(snap)
 
     if (showSelector) {
-      syncSwarmSelector(snap)
+      syncSwarmSelector(snap, selectorItems)
     }
   }
 
@@ -2888,31 +3538,16 @@ function initPanel(): void {
       .join('')
   }
 
-  function syncSwarmSelector(snap: SwarmPanelSnapshot): void {
+  function syncSwarmSelector(snap: SwarmPanelSnapshot, items: readonly SwarmSummaryItem[]): void {
     const selectedValue = snap.selectionMode === 'manual' ? snap.selectedSwarmId ?? '' : ''
-    const items: SwarmSummaryItem[] = [...snap.recentSwarms]
-
-    if (snap.activeSwarm && !items.some((item) => item.swarmId === snap.activeSwarm?.swarmId)) {
-      const active = snap.activeSwarm
-      items.unshift({
-        swarmId: active.swarmId,
-        title: active.title,
-        source: active.source,
-        brainRoot: active.brainRoot,
-        createdAt: active.createdAt,
-        updatedAtMs: active.updatedAtMs,
-        isActive: active.isActive,
-        matchesWorkspace: active.matchesWorkspace,
-        activeWorkerCount: active.members.filter((m) => isMemberWorking(m)).length,
-        totalWorkerCount: active.members.length,
-        messageCount: active.totalMessageCount
-      })
-    }
+    const showOthers = shouldShowOtherWorkspaces(snap)
 
     const signature = [
       selectedValue,
       snap.selectionMode,
       snap.activeSwarmId ?? '',
+      snap.isRecentlyFinished ? '1' : '0',
+      showOthers ? '1' : '0',
       ...items.map(
         (item) =>
           `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}`
@@ -2932,7 +3567,9 @@ function initPanel(): void {
     autoOpt.value = ''
     autoOpt.textContent = snap.activeSwarmId
       ? 'Auto (Active Workspace Swarm)'
-      : 'Auto (No Active Swarm)'
+      : snap.isRecentlyFinished
+        ? 'Auto (Recently Finished Swarm)'
+        : 'Auto (No Active Swarm)'
     dom.swarmSelect.appendChild(autoOpt)
 
     const buildOption = (item: SwarmSummaryItem): HTMLOptionElement => {
@@ -3020,8 +3657,26 @@ function initPanel(): void {
   }
 
   function renderEmpty(snap: SwarmPanelSnapshot): void {
+    const showOthers = shouldShowOtherWorkspaces(snap)
+    const wsSwarms = snap.recentSwarms.filter((item) => item.matchesWorkspace)
+    const otherSwarms = snap.recentSwarms.filter((item) => !item.matchesWorkspace)
+    const visiblePoolCount = showOthers ? wsSwarms.length + otherSwarms.length : wsSwarms.length
+    const hasSearchQuery = state.historySearchQuery.trim().length > 0
+    const showSearch = visiblePoolCount >= 4 || hasSearchQuery
+
+    dom.emptySearchWrap.classList.toggle('is-hidden', !showSearch)
+    if (
+      dom.emptySearchInput.value !== state.historySearchQuery &&
+      document.activeElement !== dom.emptySearchInput
+    ) {
+      dom.emptySearchInput.value = state.historySearchQuery
+    }
+
     const sig = [
       snap.workspace.displayName ?? '',
+      snap.showOtherWorkspaces ? '1' : '0',
+      state.showOtherWorkspacesOverride ? '1' : '0',
+      state.historySearchQuery,
       ...snap.recentSwarms.map(
         (item) =>
           `${item.swarmId}:${item.title}:${item.isActive ? 1 : 0}:${item.matchesWorkspace ? 1 : 0}:${item.activeWorkerCount}/${item.totalWorkerCount}:${item.messageCount}:${item.updatedAtMs}`
@@ -3034,10 +3689,26 @@ function initPanel(): void {
     state.lastEmptySignature = sig
 
     const wsName = snap.workspace.displayName ? ` in “${escapeHtml(snap.workspace.displayName)}”` : ''
+    const hasVisibleSwarms = visiblePoolCount > 0
 
-    const otherLive = snap.recentSwarms.filter((item) => item.isActive && !item.matchesWorkspace)
-    const workspacePast = snap.recentSwarms.filter((item) => !item.isActive && item.matchesWorkspace)
-    const otherPast = snap.recentSwarms.filter((item) => !item.isActive && !item.matchesWorkspace)
+    const heroTitle = hasVisibleSwarms ? 'No Active AgY Swarm' : 'No AgY Swarm'
+    const heroDesc = hasVisibleSwarms
+      ? `No running AgY Swarm matched${wsName}. Start one with <code>/swarm</code> or pick a Swarm below.`
+      : `No AgY Swarm found${wsName || ' in this workspace'}. Start one with <code>/swarm</code>.`
+
+    dom.emptyHero.innerHTML = `
+      <div class="card state-card">
+        <div class="state-icon">${SVG_SWARM}</div>
+        <h2 class="state-title">${heroTitle}</h2>
+        <p class="state-desc">${heroDesc}</p>
+        <button type="button" class="pill-btn" data-action="refresh">Refresh</button>
+      </div>
+    `
+
+    const filteredWs = filterSwarmHistory(wsSwarms, state.historySearchQuery)
+    const filteredOther = showOthers ? filterSwarmHistory(otherSwarms, state.historySearchQuery) : []
+    const otherLive = filteredOther.filter((item) => item.isActive)
+    const otherPast = filteredOther.filter((item) => !item.isActive)
 
     const crossWsHtml =
       otherLive.length > 0
@@ -3054,13 +3725,13 @@ function initPanel(): void {
         `
         : ''
 
-    const wsPastHtml =
-      workspacePast.length > 0
+    const wsListHtml =
+      filteredWs.length > 0
         ? `
           <div>
-            <div class="section-heading"><span>This Workspace (${workspacePast.length})</span></div>
+            <div class="section-heading"><span>This Workspace (${filteredWs.length})</span></div>
             <div class="recent-list">
-              ${workspacePast.map((item) => renderRecentSwarmCard(item)).join('')}
+              ${filteredWs.map((item) => renderRecentSwarmCard(item)).join('')}
             </div>
           </div>
         `
@@ -3078,23 +3749,23 @@ function initPanel(): void {
         `
         : ''
 
-    const hasAnyRecent = otherLive.length > 0 || workspacePast.length > 0 || otherPast.length > 0
-    const emptyRecentFallback = !hasAnyRecent
-      ? '<div class="muted-note" style="text-align:center;">No historical AgY Swarms discovered yet.</div>'
-      : ''
+    const noMatchesHtml =
+      hasSearchQuery && filteredWs.length === 0 && filteredOther.length === 0
+        ? `<div class="muted-note" style="text-align:center;">No Swarms match “${escapeHtml(state.historySearchQuery.trim())}”.</div>`
+        : ''
 
-    dom.emptyView.innerHTML = `
-      <div class="card state-card">
-        <div class="state-icon">${SVG_SWARM}</div>
-        <h2 class="state-title">No Active AgY Swarm</h2>
-        <p class="state-desc">No running AgY Swarm was matched${wsName}. Start one with <code>/swarm</code> or pick a Swarm below.</p>
-        <button type="button" class="pill-btn" data-action="refresh">Refresh</button>
-      </div>
-      ${crossWsHtml}
-      ${wsPastHtml}
-      ${otherPastHtml}
-      ${emptyRecentFallback}
-    `
+    const otherToggleHtml =
+      !snap.showOtherWorkspaces && otherSwarms.length > 0
+        ? `
+          <div class="empty-footer-toggle">
+            <button type="button" class="empty-footer-btn" data-action="toggle-other-workspaces">
+              ${state.showOtherWorkspacesOverride ? 'Hide other workspaces' : `Show other workspaces (${otherSwarms.length})`}
+            </button>
+          </div>
+        `
+        : ''
+
+    dom.emptyList.innerHTML = `${crossWsHtml}${wsListHtml}${otherPastHtml}${noMatchesHtml}${otherToggleHtml}`
   }
 
   function renderErrorState(message: string): void {
@@ -3107,27 +3778,40 @@ function initPanel(): void {
     `
   }
 
-  function renderTopologyCard(swarm: SwarmDetail): string {
-    const graph = buildHandoffGraph(swarm.members, swarm.messages)
-    if (graph.nodes.length === 0) {
-      return ''
+  function resolveReplayGraphState(swarm: SwarmDetail): {
+    sortedMsgs: BoardMessage[]
+    hasReplay: boolean
+    isPinnedLive: boolean
+    effectiveIdx: number
+    currentSeq: number | null
+    lastSeq: number | null
+    graph: HandoffGraph
+  } {
+    const sortedMsgs = [...swarm.messages].sort((a, b) => a.seq - b.seq)
+    const hasReplay = sortedMsgs.length >= 2
+    const lastIdx = sortedMsgs.length - 1
+    const isPinnedLive = !hasReplay || state.replayStepIndex === null
+    const effectiveIdx = hasReplay
+      ? isPinnedLive
+        ? lastIdx
+        : Math.max(0, Math.min(lastIdx, state.replayStepIndex ?? lastIdx))
+      : Math.max(0, lastIdx)
+    const cutoffSeq = hasReplay && !isPinnedLive ? sortedMsgs[effectiveIdx].seq : undefined
+    const graph = buildHandoffGraph(swarm.members, sortedMsgs, cutoffSeq)
+    const currentSeq = sortedMsgs.length > 0 ? sortedMsgs[effectiveIdx].seq : null
+    const lastSeq = sortedMsgs.length > 0 ? sortedMsgs[lastIdx].seq : null
+    return {
+      sortedMsgs,
+      hasReplay,
+      isPinnedLive,
+      effectiveIdx,
+      currentSeq,
+      lastSeq,
+      graph
     }
+  }
 
-    const collapsed = state.topologyCollapsed
-    const edgeCount = graph.edges.reduce((sum, e) => sum + e.count, 0)
-    const summaryLabel = `${graph.nodes.length} nodes · ${edgeCount} handoff${edgeCount === 1 ? '' : 's'}`
-
-    if (collapsed) {
-      return `
-        <div class="card topo-card">
-          <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="false">
-            <span>Topology &amp; Handoffs</span>
-            <span>${escapeHtml(summaryLabel)} ▸</span>
-          </button>
-        </div>
-      `
-    }
-
+  function buildTopologySvgHtml(graph: HandoffGraph): string {
     const nodeById = new Map(graph.nodes.map((n) => [n.id, n]))
     const edgeKeySet = new Set(graph.edges.map((e) => `${e.from}->${e.to}`))
 
@@ -3181,60 +3865,311 @@ function initPanel(): void {
       })
       .join('')
 
-    const recentHtml =
-      graph.recentHandoffs.length > 0
-        ? `
-          <div class="topo-handoffs-list">
-            ${graph.recentHandoffs
-              .map((h) => {
-                const filterTarget = h.to === 'coordinator' && h.from !== 'coordinator' ? h.from : h.to
-                return `
-                  <button
-                    type="button"
-                    class="topo-handoff-btn"
-                    data-topo-filter="${escapeHtml(filterTarget)}"
-                    data-topo-seq="${h.seq}"
-                    title="Inspect ${escapeHtml(h.from)} → ${escapeHtml(h.to)} (#${h.seq}) on Board"
-                  >
-                    <span class="topo-handoff-route">${escapeHtml(h.from)} → ${escapeHtml(h.to)}</span>
-                    <span class="topo-handoff-seq">#${h.seq}</span>
-                  </button>
-                `
-              })
-              .join('')}
-          </div>
-        `
-        : '<div class="muted-note">No @mention handoffs recorded yet.</div>'
-
     return `
-      <div class="card topo-card">
-        <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="true">
-          <span>Topology &amp; Handoffs</span>
-          <span>${escapeHtml(summaryLabel)} ▾</span>
-        </button>
-        <div class="topo-svg-wrap">
-          <svg class="topo-svg" viewBox="0 0 ${graph.width} ${graph.height}" role="img" aria-label="Swarm topology and mention handoffs">
-            <defs>
-              <marker id="agy-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-muted-foreground, #9ca3af)" />
-              </marker>
-              <marker id="agy-arrow-latest" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-                <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-primary, #3b82f6)" />
-              </marker>
-            </defs>
-            ${edgesSvg}
-            ${nodesSvg}
-          </svg>
-        </div>
-        ${recentHtml}
+      <svg class="topo-svg" viewBox="0 0 ${graph.width} ${graph.height}" role="img" aria-label="Swarm topology and mention handoffs">
+        <defs>
+          <marker id="agy-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-muted-foreground, #9ca3af)" />
+          </marker>
+          <marker id="agy-arrow-latest" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--orca-primary, #3b82f6)" />
+          </marker>
+        </defs>
+        ${edgesSvg}
+        ${nodesSvg}
+      </svg>
+    `
+  }
+
+  function buildTopologyHandoffsHtml(graph: HandoffGraph): string {
+    if (graph.recentHandoffs.length === 0) {
+      return '<div class="muted-note">No @mention handoffs recorded up to this step.</div>'
+    }
+    return `
+      <div class="topo-handoffs-list">
+        ${graph.recentHandoffs
+          .map((h) => {
+            const filterTarget = h.to === 'coordinator' && h.from !== 'coordinator' ? h.from : h.to
+            return `
+              <button
+                type="button"
+                class="topo-handoff-btn"
+                data-topo-filter="${escapeHtml(filterTarget)}"
+                data-topo-seq="${h.seq}"
+                title="Inspect ${escapeHtml(h.from)} → ${escapeHtml(h.to)} (#${h.seq}) on Board"
+              >
+                <span class="topo-handoff-route">${escapeHtml(h.from)} → ${escapeHtml(h.to)}</span>
+                <span class="topo-handoff-seq">#${h.seq}</span>
+              </button>
+            `
+          })
+          .join('')}
       </div>
     `
+  }
+
+  function buildTopologyCaptionHtml(graph: HandoffGraph, isPinnedLive: boolean): string {
+    if (isPinnedLive || !graph.latestMessage) {
+      return ''
+    }
+    const msg = graph.latestMessage
+    const firstLine = msg.text.replace(/\s+/g, ' ').trim()
+    const preview = truncateLabel(firstLine, 72)
+    return `#${msg.seq} · ${escapeHtml(msg.agent)}${msg.kind !== 'message' ? ` (${escapeHtml(msg.kind)})` : ''}${preview ? `: ${escapeHtml(preview)}` : ''}`
+  }
+
+  function updateTopologyReplayInPlace(swarm: SwarmDetail): void {
+    const card = dom.overviewView.querySelector('[data-topo-card]')
+    if (!(card instanceof HTMLElement)) {
+      return
+    }
+    const { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, currentSeq, lastSeq, graph } =
+      resolveReplayGraphState(swarm)
+    const edgeCount = graph.edges.reduce((sum, e) => sum + e.count, 0)
+    const summaryLabel = `${graph.nodes.length} nodes · ${edgeCount} handoff${edgeCount === 1 ? '' : 's'}`
+
+    const summaryEl = card.querySelector('[data-topo-summary]')
+    if (summaryEl) {
+      summaryEl.textContent = `${summaryLabel} ▾`
+    }
+
+    const svgHost = card.querySelector('[data-topo-svg-host]')
+    if (svgHost) {
+      svgHost.innerHTML = buildTopologySvgHtml(graph)
+    }
+
+    const handoffsHost = card.querySelector('[data-topo-handoffs-host]')
+    if (handoffsHost) {
+      handoffsHost.innerHTML = buildTopologyHandoffsHtml(graph)
+    }
+
+    const captionEl = card.querySelector('[data-topo-caption]')
+    if (captionEl instanceof HTMLElement) {
+      const captionHtml = buildTopologyCaptionHtml(graph, isPinnedLive)
+      captionEl.innerHTML = captionHtml
+      captionEl.classList.toggle('is-hidden', !captionHtml)
+    }
+
+    if (hasReplay) {
+      const playBtn = card.querySelector('[data-topo-play]')
+      if (playBtn instanceof HTMLButtonElement) {
+        playBtn.textContent = state.replayPlaying ? 'Pause' : 'Play'
+        playBtn.setAttribute('aria-pressed', state.replayPlaying ? 'true' : 'false')
+      }
+
+      const slider = card.querySelector('[data-topo-slider]')
+      if (slider instanceof HTMLInputElement) {
+        slider.max = String(sortedMsgs.length - 1)
+        if (document.activeElement !== slider || state.replayPlaying || isPinnedLive) {
+          slider.value = String(effectiveIdx)
+        }
+      }
+
+      const stepLabel = card.querySelector('[data-topo-step-label]')
+      if (stepLabel && currentSeq !== null && lastSeq !== null) {
+        stepLabel.textContent = `#${currentSeq} / #${lastSeq}`
+      }
+
+      const liveBtn = card.querySelector('[data-topo-live]')
+      if (liveBtn instanceof HTMLButtonElement) {
+        liveBtn.setAttribute('aria-pressed', isPinnedLive ? 'true' : 'false')
+      }
+    }
+  }
+
+  function renderTopologyCard(swarm: SwarmDetail): string {
+    const { sortedMsgs, hasReplay, isPinnedLive, effectiveIdx, currentSeq, lastSeq, graph } =
+      resolveReplayGraphState(swarm)
+    if (graph.nodes.length === 0) {
+      return ''
+    }
+
+    const collapsed = state.topologyCollapsed
+    const edgeCount = graph.edges.reduce((sum, e) => sum + e.count, 0)
+    const summaryLabel = `${graph.nodes.length} nodes · ${edgeCount} handoff${edgeCount === 1 ? '' : 's'}`
+
+    if (collapsed) {
+      return `
+        <div class="card topo-card" data-topo-card="true">
+          <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="false">
+            <span>Topology &amp; Handoffs</span>
+            <span data-topo-summary>${escapeHtml(summaryLabel)} ▸</span>
+          </button>
+        </div>
+      `
+    }
+
+    const replayBarHtml =
+      hasReplay && currentSeq !== null && lastSeq !== null
+        ? `
+          <div class="topo-replay-bar">
+            <button type="button" class="mini-btn" data-topo-play="true" aria-pressed="${state.replayPlaying ? 'true' : 'false'}" title="Play or pause handoff replay">${state.replayPlaying ? 'Pause' : 'Play'}</button>
+            <input
+              type="range"
+              class="topo-replay-slider"
+              data-topo-slider="true"
+              min="0"
+              max="${sortedMsgs.length - 1}"
+              step="1"
+              value="${effectiveIdx}"
+              aria-label="Replay Swarm handoffs"
+            />
+            <span class="topo-replay-label" data-topo-step-label="true">#${currentSeq} / #${lastSeq}</span>
+            <button type="button" class="mini-btn" data-topo-live="true" aria-pressed="${isPinnedLive ? 'true' : 'false'}" title="Jump to latest handoff">Live</button>
+          </div>
+        `
+        : ''
+
+    const captionHtml = buildTopologyCaptionHtml(graph, isPinnedLive)
+
+    return `
+      <div class="card topo-card" data-topo-card="true">
+        <button type="button" class="topo-toggle-btn" data-toggle-topology="true" aria-expanded="true">
+          <span>Topology &amp; Handoffs</span>
+          <span data-topo-summary>${escapeHtml(summaryLabel)} ▾</span>
+        </button>
+        ${replayBarHtml}
+        <div class="topo-replay-caption ${captionHtml ? '' : 'is-hidden'}" data-topo-caption="true">${captionHtml}</div>
+        <div class="topo-svg-wrap" data-topo-svg-host="true">
+          ${buildTopologySvgHtml(graph)}
+        </div>
+        <div data-topo-handoffs-host="true">
+          ${buildTopologyHandoffsHtml(graph)}
+        </div>
+      </div>
+    `
+  }
+
+  function buildScreenshotMediaHtml(swarmId: string, item: { seq: number; path: string; caption: string }): string {
+    const entry = state.screenshots.get(screenshotKey(swarmId, item.path))
+    if (!entry || entry.loading) {
+      return '<div class="skeleton-block" style="width:100%;height:100%;border-radius:0;"></div>'
+    }
+    if (entry.dataUrl && isSafeImageDataUrl(entry.dataUrl)) {
+      return `<img class="screenshot-thumb" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(item.caption || `Screenshot #${item.seq}`)}" />`
+    }
+    return `
+      <div class="screenshot-placeholder">
+        <span>${escapeHtml(entry.error || 'Preview unavailable')}</span>
+        <span class="link-btn" data-retry-screenshot="${escapeHtml(item.path)}">Retry</span>
+      </div>
+    `
+  }
+
+  function buildScreenshotsGridHtml(swarm: SwarmDetail): string {
+    const screenshots = swarm.screenshots ?? []
+    return screenshots
+      .map((item, idx) => {
+        const mediaHtml = buildScreenshotMediaHtml(swarm.swarmId, item)
+
+        const relTime = item.time ? formatRelativeTime(item.time) : ''
+        const captionHtml = item.caption
+          ? `<div class="screenshot-caption" title="${escapeHtml(item.caption)}">${escapeHtml(item.caption)}</div>`
+          : ''
+
+        return `
+          <div class="screenshot-tile">
+            <button type="button" class="screenshot-thumb-btn" data-open-screenshot="${idx}" title="Inspect screenshot #${item.seq}">
+              ${mediaHtml}
+            </button>
+            <div class="screenshot-meta">
+              <button type="button" class="tok-seq" data-seq="${item.seq}" title="Jump to #${item.seq} on Board">#${item.seq}</button>
+              <span class="screenshot-agent" title="${escapeHtml(item.agent)}">${escapeHtml(item.agent)}</span>
+              ${relTime ? `<span style="margin-left:auto;">${escapeHtml(relTime)}</span>` : ''}
+            </div>
+            ${captionHtml}
+          </div>
+        `
+      })
+      .join('')
+  }
+
+  function renderScreenshotsCard(swarm: SwarmDetail): string {
+    const screenshots = swarm.screenshots ?? []
+    if (screenshots.length === 0) {
+      return ''
+    }
+    return `
+      <div class="card screenshots-card" data-screenshots-card="true">
+        <div class="section-heading" style="margin-bottom:0;">
+          <span>Screenshots Timeline</span>
+          <span>${screenshots.length}</span>
+        </div>
+        <div class="screenshots-grid" data-screenshots-grid="true">
+          ${buildScreenshotsGridHtml(swarm)}
+        </div>
+      </div>
+    `
+  }
+
+  function updateScreenshotsInPlace(targetPath?: string): void {
+    const swarm = state.snapshot?.activeSwarm
+    if (!swarm || state.activeTab !== 'overview') return
+    const grid = dom.overviewView.querySelector('[data-screenshots-grid]')
+    if (!(grid instanceof HTMLElement)) return
+    if (targetPath) {
+      const screenshots = swarm.screenshots ?? []
+      let updatedAny = false
+      for (let idx = 0; idx < screenshots.length; idx += 1) {
+        const item = screenshots[idx]
+        if (item.path !== targetPath) continue
+        const btn = grid.querySelector(`[data-open-screenshot="${idx}"]`)
+        if (btn instanceof HTMLElement) {
+          btn.innerHTML = buildScreenshotMediaHtml(swarm.swarmId, item)
+          updatedAny = true
+        }
+      }
+      if (updatedAny) return
+    }
+    grid.innerHTML = buildScreenshotsGridHtml(swarm)
+  }
+
+  function renderLightbox(): void {
+    const lb = state.lightboxScreenshot
+    if (!lb) {
+      dom.lightbox.classList.add('is-hidden')
+      dom.lightbox.innerHTML = ''
+      return
+    }
+    const { swarmId, item } = lb
+    const entry = state.screenshots.get(screenshotKey(swarmId, item.path))
+    let bodyHtml = ''
+    if (!entry || entry.loading) {
+      bodyHtml = '<div class="skeleton-block" style="width:260px;height:180px;"></div>'
+    } else if (entry.dataUrl && isSafeImageDataUrl(entry.dataUrl)) {
+      bodyHtml = `<img class="lightbox-img" src="${escapeHtml(entry.dataUrl)}" alt="${escapeHtml(item.caption || `Screenshot #${item.seq}`)}" />`
+    } else {
+      bodyHtml = `
+        <div class="screenshot-placeholder">
+          <span>${escapeHtml(entry.error || 'Unable to load screenshot')}</span>
+          <button type="button" class="pill-btn" data-retry-screenshot="${escapeHtml(item.path)}">Retry</button>
+        </div>
+      `
+    }
+
+    const relTime = item.time ? formatRelativeTime(item.time) : ''
+    dom.lightbox.innerHTML = `
+      <div class="lightbox-dialog">
+        <div class="lightbox-head">
+          <div class="lightbox-meta">
+            <button type="button" class="tok-seq" data-seq="${item.seq}" title="Jump to #${item.seq} on Board">#${item.seq}</button>
+            <span class="screenshot-agent">${escapeHtml(item.agent)}</span>
+            ${relTime ? `<span>· ${escapeHtml(relTime)}</span>` : ''}
+          </div>
+          <button type="button" class="icon-btn" data-close-lightbox="true" aria-label="Close screenshot preview" title="Close (Esc)">×</button>
+        </div>
+        <div class="lightbox-body">${bodyHtml}</div>
+        ${item.caption ? `<div class="lightbox-caption">${escapeHtml(item.caption)}</div>` : ''}
+      </div>
+    `
+    dom.lightbox.classList.remove('is-hidden')
   }
 
   function renderOverview(swarm: SwarmDetail): void {
     const highlights = swarm.messages.slice(-3).reverse()
     const escalateMsgs = swarm.messages.filter((m) => m.kind === 'escalate')
     const stallMsgs = swarm.messages.filter((m) => m.kind === 'stall')
+    const screenshots = swarm.screenshots ?? []
 
     const expandedHighlights = highlights
       .filter((m) => state.expandedMsgSeqs.has(m.seq))
@@ -3256,12 +4191,16 @@ function initPanel(): void {
       escalateMsgs.map((m) => m.seq).join(','),
       stallMsgs.map((m) => m.seq).join(','),
       swarm.messages.map((m) => `${m.seq}:${m.agent}:${m.mentions.join(',')}`).join(';'),
+      screenshots.map((s) => `${s.seq}:${s.agent}:${s.path}:${s.caption}:${s.time}`).join(';'),
       highlights.map((m) => `${m.seq}:${m.kind}:${m.text.length}:${m.time}`).join(';'),
       expandedHighlights,
       state.topologyCollapsed ? '1' : '0'
     ].join('|')
 
     if (sig === state.lastOverviewSignature) {
+      if (screenshots.length > 0) {
+        ensureScreenshotsLoaded(swarm)
+      }
       return
     }
     state.lastOverviewSignature = sig
@@ -3387,6 +4326,8 @@ function initPanel(): void {
         `
         : ''
 
+    const screenshotsHtml = renderScreenshotsCard(swarm)
+
     const highlightsHtml = `
       <div>
         <div class="section-heading">
@@ -3401,7 +4342,11 @@ function initPanel(): void {
       </div>
     `
 
-    dom.overviewView.innerHTML = `${alertsHtml}${goalHtml}${metricsHtml}${topologyHtml}${threadsHtml}${narratorHtml}${highlightsHtml}`
+    dom.overviewView.innerHTML = `${alertsHtml}${goalHtml}${metricsHtml}${topologyHtml}${threadsHtml}${narratorHtml}${screenshotsHtml}${highlightsHtml}`
+
+    if (screenshots.length > 0) {
+      ensureScreenshotsLoaded(swarm)
+    }
   }
 
   function renderMembersPhasePills(members: readonly SwarmMember[]): void {

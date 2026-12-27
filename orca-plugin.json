@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Live Google Antigravity (AgY) Swarm monitor in Orca's right sidebar with Overview, Members, Live Transcript, and Board.",
   "author": {
     "name": "437204933",
@@ -28,6 +28,9 @@
       "kind": "history:read"
     },
     {
+      "kind": "notifications:show"
+    },
+    {
       "kind": "settings:own"
     },
     {
@@ -46,6 +49,13 @@
         },
         "entry": "src/panel.ts",
         "ui": "html"
+      },
+      {
+        "id": "stage",
+        "title": "Swarm Stage",
+        "icon": "bot",
+        "entry": "src/stage.ts",
+        "ui": "html"
       }
     ],
     "statusBarItems": [
@@ -61,6 +71,11 @@
       {
         "id": "agySwarm.openPanel",
         "title": "AgY Swarm: Open Panel",
+        "when": "global"
+      },
+      {
+        "id": "agySwarm.openStage",
+        "title": "AgY Swarm: Open Stage (Live Room)",
         "when": "global"
       },
       {
@@ -107,6 +122,27 @@
         "default": 2000,
         "minimum": 1000,
         "maximum": 15000
+      },
+      {
+        "key": "keepFinishedSwarmVisible",
+        "title": "Keep Recently Finished Swarm Open",
+        "description": "Keep the current workspace's just-finished Swarm open (while its session stays open or within 15 minutes) instead of immediately switching to the empty state.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showOtherWorkspaces",
+        "title": "Show Other Workspaces",
+        "description": "Include Swarms from other workspaces in the history list and selector dropdown. Off by default so the panel stays focused on the active workspace.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "notifyOnSwarmEvents",
+        "title": "Desktop Notifications for Swarm Events",
+        "description": "Show a desktop notification when an active Swarm reports a stall, escalation, or finishes all workers.",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "extraBrainPaths",

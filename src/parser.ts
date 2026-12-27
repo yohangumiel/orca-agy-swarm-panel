@@ -6,12 +6,14 @@ import type {
   SwarmMember,
   SwarmPanelSnapshot,
   SwarmPlan,
-  SwarmPlanThread
+  SwarmPlanThread,
+  SwarmScreenshotRef
 } from './protocol'
 
 export const MAX_INLINE_BOARD_MESSAGES = 120
 export const MAX_SINGLE_MESSAGE_CHARS = 4000
 export const MAX_SNAPSHOT_BYTES = 175 * 1024
+export const MAX_SCREENSHOT_ITEMS = 20
 
 export interface ParsedSwarmMeta {
   swarmId: string
@@ -475,6 +477,64 @@ export function parseBoardJsonl(
   }
 }
 
+function screenshotBasename(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '')
+  const idx = normalized.lastIndexOf('/')
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized
+}
+
+export function extractBoardScreenshots(
+  messages: readonly BoardMessage[],
+  maxItems: number = MAX_SCREENSHOT_ITEMS
+): SwarmScreenshotRef[] {
+  if (maxItems <= 0) {
+    return []
+  }
+
+  const results: SwarmScreenshotRef[] = []
+  const seen = new Set<string>()
+  const lineWithCaptionRe = /^\s*Screenshot:\s*(.+?)\s*\|\s*(.+?)\s*$/gm
+  const lineAnyRe = /^\s*Screenshot:\s*(.+)$/gm
+
+  for (const msg of messages) {
+    if (!msg.text || !msg.text.includes('Screenshot:')) {
+      continue
+    }
+    lineAnyRe.lastIndex = 0
+    let match: RegExpExecArray | null = lineAnyRe.exec(msg.text)
+    while (match !== null) {
+      const fullLine = match[0] ?? ''
+      const rawBody = (match[1] ?? '').trim()
+      lineWithCaptionRe.lastIndex = 0
+      const pipeMatch = lineWithCaptionRe.exec(fullLine)
+
+      const screenshotPath = (pipeMatch ? (pipeMatch[1] ?? '') : rawBody).trim()
+      if (screenshotPath.length > 0) {
+        const dedupKey = `${msg.seq}\0${screenshotPath}`
+        if (!seen.has(dedupKey)) {
+          seen.add(dedupKey)
+          const rawCaption = pipeMatch ? (pipeMatch[2] ?? '').trim() : ''
+          const caption = rawCaption.length > 0 ? rawCaption : screenshotBasename(screenshotPath)
+          results.push({
+            seq: msg.seq,
+            agent: msg.agent,
+            path: screenshotPath,
+            caption,
+            time: msg.time
+          })
+        }
+      }
+
+      match = lineAnyRe.exec(msg.text)
+    }
+  }
+
+  if (results.length > maxItems) {
+    return results.slice(results.length - maxItems)
+  }
+  return results
+}
+
 export function parseNarratorViewJson(raw: string): NarratorSummary | null {
   const parsed = safeJsonParse(raw)
   if (!isRecord(parsed)) {
@@ -551,9 +611,12 @@ export function enforceSnapshotBudget(
             mentions: [...m.mentions],
             seqRefs: [...m.seqRefs]
           })),
-          narrator: snapshot.activeSwarm.narrator ? { ...snapshot.activeSwarm.narrator } : null
+          narrator: snapshot.activeSwarm.narrator ? { ...snapshot.activeSwarm.narrator } : null,
+          screenshots: snapshot.activeSwarm.screenshots.map((s) => ({ ...s }))
         }
       : null,
+    isRecentlyFinished: snapshot.isRecentlyFinished,
+    showOtherWorkspaces: snapshot.showOtherWorkspaces,
     recentSwarms: snapshot.recentSwarms.map((item) => ({ ...item })),
     warnings: [...snapshot.warnings]
   }
@@ -607,6 +670,16 @@ export function enforceSnapshotBudget(
     }
   }
 
+  if (cloned.activeSwarm && cloned.activeSwarm.screenshots.length > 0) {
+    cloned.activeSwarm.screenshots = cloned.activeSwarm.screenshots.map((s) => ({
+      ...s,
+      caption: truncateString(s.caption, 200)
+    }))
+    if (measureJsonBytes(cloned) < maxBytes) {
+      return cloned
+    }
+  }
+
   // Step 4: Trim warnings and recentSwarms if still over budget.
   for (let i = 0; i < cloned.warnings.length; i += 1) {
     cloned.warnings[i] = truncateString(cloned.warnings[i] ?? '', 160)
@@ -623,6 +696,13 @@ export function enforceSnapshotBudget(
 
   // Step 5 (last-resort hard trim): drop remaining optional/heavy fields to strictly stay under maxBytes.
   if (cloned.activeSwarm) {
+    while (cloned.activeSwarm.screenshots.length > 0 && measureJsonBytes(cloned) >= maxBytes) {
+      const drop = Math.max(1, Math.floor(cloned.activeSwarm.screenshots.length / 2))
+      cloned.activeSwarm.screenshots = cloned.activeSwarm.screenshots.slice(drop)
+    }
+    if (measureJsonBytes(cloned) < maxBytes) {
+      return cloned
+    }
     if (cloned.activeSwarm.narrator !== null) {
       cloned.activeSwarm.narrator = null
       if (measureJsonBytes(cloned) < maxBytes) {

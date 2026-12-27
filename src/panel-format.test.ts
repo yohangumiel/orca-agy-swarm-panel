@@ -1,11 +1,18 @@
 import { assert, describe, test } from 'orca/testing'
-import type { BoardMessage, SwarmMember, SwarmPlan, TranscriptStep } from './protocol'
+import type {
+  BoardMessage,
+  SwarmMember,
+  SwarmPlan,
+  SwarmSummaryItem,
+  TranscriptStep
+} from './protocol'
 import {
   buildHandoffGraph,
   computePhaseProgress,
   decodeWorkspaceBasename,
   escapeHtml,
   filterBoardMessages,
+  filterSwarmHistory,
   formatBoardPlainText,
   formatModelLabel,
   formatRelativeTime,
@@ -476,5 +483,124 @@ describe('buildHandoffGraph', () => {
     assert.deepEqual(graph.nodes, [])
     assert.deepEqual(graph.edges, [])
     assert.deepEqual(graph.recentHandoffs, [])
+    assert.equal(graph.minSeq, null)
+    assert.equal(graph.maxSeq, null)
+    assert.equal(graph.activeMaxSeq, null)
+    assert.equal(graph.latestMessage, null)
+  })
+
+  test('supports progressive replay filtering via maxSeq with accurate edges, counts, isLatest, and step metadata', () => {
+    const members: SwarmMember[] = [
+      makeMember({ name: 'coordinator', role: 'coordinator', phase: 'waiting' }),
+      makeMember({ name: 'worker-a', role: 'worker', phase: 'working' }),
+      makeMember({ name: 'worker-b', role: 'worker', phase: 'stopped' })
+    ]
+    const messages: BoardMessage[] = [
+      makeMessage({ seq: 1, agent: 'coordinator', kind: 'brief', text: 'Kickoff @worker-a', mentions: ['worker-a'] }),
+      makeMessage({ seq: 2, agent: 'coordinator', kind: 'brief', text: 'Sync @worker-a @worker-b', mentions: ['worker-a', 'worker-b'] }),
+      makeMessage({ seq: 3, agent: 'worker-a', kind: 'done', text: 'Done @coordinator', mentions: ['coordinator'] }),
+      makeMessage({ seq: 4, agent: 'worker-b', kind: 'done', text: 'Final @coordinator', mentions: ['coordinator'] })
+    ]
+
+    // Step #1: only coordinator -> worker-a exists and is latest
+    const step1 = buildHandoffGraph(members, messages, 1)
+    assert.equal(step1.minSeq, 1)
+    assert.equal(step1.maxSeq, 4)
+    assert.equal(step1.activeMaxSeq, 1)
+    assert.equal(step1.latestMessage?.seq, 1)
+    assert.equal(step1.edges.length, 1)
+    assert.equal(step1.edges[0].from, 'coordinator')
+    assert.equal(step1.edges[0].to, 'worker-a')
+    assert.equal(step1.edges[0].count, 1)
+    assert.equal(step1.edges[0].isLatest, true)
+    assert.equal(step1.nodes.find((n) => n.id === 'coordinator')?.sentCount, 1)
+    assert.equal(step1.nodes.find((n) => n.id === 'worker-b')?.receivedCount, 0)
+    assert.deepEqual(
+      step1.recentHandoffs.map((h) => `${h.from}->${h.to}#${h.seq}`),
+      ['coordinator->worker-a#1']
+    )
+
+    // Step #2: coordinator -> worker-a count=2 (not latest), coordinator -> worker-b count=1 (latest)
+    const step2 = buildHandoffGraph(members, messages, 2)
+    assert.equal(step2.activeMaxSeq, 2)
+    assert.equal(step2.latestMessage?.seq, 2)
+    assert.equal(step2.edges.length, 2)
+    const edgeA = step2.edges.find((e) => e.from === 'coordinator' && e.to === 'worker-a')
+    const edgeB = step2.edges.find((e) => e.from === 'coordinator' && e.to === 'worker-b')
+    assert.equal(edgeA?.count, 2)
+    assert.equal(edgeA?.isLatest, false)
+    assert.equal(edgeB?.count, 1)
+    assert.equal(edgeB?.isLatest, true)
+    assert.equal(step2.nodes.find((n) => n.id === 'coordinator')?.sentCount, 3)
+
+    // Step #3: worker-a -> coordinator becomes latest; step #4 not included yet
+    const step3 = buildHandoffGraph(members, messages, 3)
+    assert.equal(step3.activeMaxSeq, 3)
+    assert.equal(step3.latestMessage?.seq, 3)
+    assert.equal(step3.edges.length, 3)
+    assert.equal(step3.edges.find((e) => e.isLatest)?.from, 'worker-a')
+    assert.equal(step3.edges.find((e) => e.isLatest)?.to, 'coordinator')
+    assert.equal(step3.edges.some((e) => e.from === 'worker-b'), false)
+
+    // Cutoff before minSeq yields zero edges and null activeMaxSeq/latestMessage while keeping nodes stable
+    const step0 = buildHandoffGraph(members, messages, 0)
+    assert.equal(step0.minSeq, 1)
+    assert.equal(step0.maxSeq, 4)
+    assert.equal(step0.activeMaxSeq, null)
+    assert.equal(step0.latestMessage, null)
+    assert.equal(step0.nodes.length, 3)
+    assert.deepEqual(step0.edges, [])
+    assert.deepEqual(step0.recentHandoffs, [])
+  })
+})
+
+describe('filterSwarmHistory', () => {
+  function makeSummary(overrides: Partial<SwarmSummaryItem> = {}): SwarmSummaryItem {
+    return {
+      swarmId: 'swarm-alpha-001',
+      title: 'Refactor auth middleware',
+      source: 'acp',
+      brainRoot: '/tmp/brain',
+      createdAt: '2026-12-01T10:00:00Z',
+      updatedAtMs: Date.UTC(2026, 11, 2, 12, 0, 0),
+      isActive: false,
+      matchesWorkspace: true,
+      activeWorkerCount: 0,
+      totalWorkerCount: 3,
+      messageCount: 14,
+      ...overrides
+    }
+  }
+
+  const history: SwarmSummaryItem[] = [
+    makeSummary({ swarmId: 'swarm-alpha-001', title: 'Refactor auth middleware', source: 'acp' }),
+    makeSummary({ swarmId: 'swarm-beta-002', title: 'Audit SQL migrations', source: 'cli' }),
+    makeSummary({ swarmId: 'conv-99ff12', title: 'Polish dark mode contrast', source: 'app' }),
+    makeSummary({ swarmId: 'extra-job-7', title: 'Benchmark parser throughput', source: 'extra' })
+  ]
+
+  test('returns all items for empty or whitespace query', () => {
+    assert.equal(filterSwarmHistory(history, '').length, 4)
+    assert.equal(filterSwarmHistory(history, '   ').length, 4)
+  })
+
+  test('filters case-insensitively by title, source, and swarmId', () => {
+    assert.deepEqual(
+      filterSwarmHistory(history, 'AUTH').map((i) => i.swarmId),
+      ['swarm-alpha-001']
+    )
+    assert.deepEqual(
+      filterSwarmHistory(history, 'CLI').map((i) => i.swarmId),
+      ['swarm-beta-002']
+    )
+    assert.deepEqual(
+      filterSwarmHistory(history, '99ff12').map((i) => i.swarmId),
+      ['conv-99ff12']
+    )
+    assert.deepEqual(
+      filterSwarmHistory(history, 'extra').map((i) => i.swarmId),
+      ['extra-job-7']
+    )
+    assert.deepEqual(filterSwarmHistory(history, 'nonexistent-xyz'), [])
   })
 })
