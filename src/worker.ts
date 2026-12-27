@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
 import { existsSync, watch, type FSWatcher } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -12,6 +14,7 @@ import {
   discoverSwarms,
   resolveBrainRoots,
   resolveFocusedWorkspace,
+  resolveOrcaUserDataPath,
   type BrainRootConfig,
   type DiscoveredSwarmRecord,
   type FocusedWorkspaceInfo,
@@ -124,13 +127,24 @@ const defaultCliRunner: CliRunner = (command, args) =>
 export function resolveOrcaCliCommand(options?: {
   env?: NodeJS.ProcessEnv
   exists?: (p: string) => boolean
+  homeDir?: string
+  platform?: NodeJS.Platform
 }): string {
   const env = options?.env ?? runtimeOverrides.env ?? process.env
   const exists = options?.exists ?? existsSync
+  const homeDir = options?.homeDir ?? runtimeOverrides.homeDir ?? os.homedir()
+  const platform = options?.platform ?? runtimeOverrides.platform ?? process.platform
 
   const fromEnv = env.ORCA_CLI_COMMAND?.trim()
   if (fromEnv) {
     return fromEnv
+  }
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || path.join(homeDir, 'AppData', 'Local')
+    const winCli = path.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+    if (exists(winCli)) {
+      return winCli
+    }
   }
   if (exists(DEFAULT_ORCA_MAC_CLI)) {
     return DEFAULT_ORCA_MAC_CLI
@@ -486,6 +500,19 @@ function syncFileWatchers(
   }
 
   const desiredDirs = new Set<string>()
+  if (!runtimeOverrides.brainRoots) {
+    const agySessionsDir = path.join(
+      resolveOrcaUserDataPath({
+        env: runtimeOverrides.env,
+        homeDir: runtimeOverrides.homeDir,
+        platform: runtimeOverrides.platform
+      }),
+      'agy-sessions'
+    )
+    if (existsSync(agySessionsDir)) {
+      desiredDirs.add(agySessionsDir)
+    }
+  }
   for (const root of roots) {
     if (existsSync(root.path)) {
       desiredDirs.add(root.path)

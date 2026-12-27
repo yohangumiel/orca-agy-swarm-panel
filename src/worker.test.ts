@@ -137,11 +137,11 @@ describe('discovery: resolveBrainRoots', () => {
     assert.deepEqual(
       macRoots.map((r) => [r.source, r.path]),
       [
-        ['acp', '/Users/alice/Library/Application Support/orca/antigravity-agy-chat/antigravity-acp/brain'],
-        ['cli', '/Users/alice/.gemini/antigravity-cli/brain'],
-        ['app', '/Users/alice/.gemini/antigravity/brain'],
-        ['extra', '/Users/alice/custom/brain-a'],
-        ['extra', '/opt/brain-b']
+        ['acp', path.join('/Users/alice', 'Library', 'Application Support', 'orca', 'antigravity-agy-chat', 'antigravity-acp', 'brain')],
+        ['cli', path.join('/Users/alice', '.gemini', 'antigravity-cli', 'brain')],
+        ['app', path.join('/Users/alice', '.gemini', 'antigravity', 'brain')],
+        ['extra', path.resolve(path.join('/Users/alice', 'custom', 'brain-a'))],
+        ['extra', path.resolve('/opt/brain-b')]
       ]
     )
 
@@ -155,9 +155,9 @@ describe('discovery: resolveBrainRoots', () => {
     })
     assert.equal(
       linuxRoots[0]?.path,
-      '/xdg/cfg/orca/antigravity-agy-chat/antigravity-acp/brain'
+      path.join('/xdg/cfg', 'orca', 'antigravity-agy-chat', 'antigravity-acp', 'brain')
     )
-    assert.equal(linuxRoots[1]?.path, '/srv/agy-cli/brain')
+    assert.equal(linuxRoots[1]?.path, path.join(path.resolve('/srv/agy-cli'), 'brain'))
 
     const envOverrideRoots = resolveBrainRoots({
       platform: 'win32',
@@ -168,8 +168,31 @@ describe('discovery: resolveBrainRoots', () => {
     })
     assert.equal(
       envOverrideRoots[0]?.path,
-      path.join('/custom/orca-data', 'antigravity-agy-chat', 'antigravity-acp', 'brain')
+      path.join(path.resolve('/custom/orca-data'), 'antigravity-agy-chat', 'antigravity-acp', 'brain')
     )
+  })
+
+  test('discovers isolated Orca agy-sessions/<slot>/brain roots on Windows and ignores slots without brain', async () => {
+    const tmpRoot = await createTempDir('agy-sessions-roots-')
+    const appData = path.join(tmpRoot, 'Roaming')
+    const orcaData = path.join(appData, 'orca')
+    const slotABrain = path.join(orcaData, 'agy-sessions', 'slot-aaa', 'brain')
+    const slotBBrain = path.join(orcaData, 'agy-sessions', 'slot-bbb', 'brain')
+    const slotNoBrain = path.join(orcaData, 'agy-sessions', 'slot-empty')
+    await mkdir(slotABrain, { recursive: true })
+    await mkdir(slotBBrain, { recursive: true })
+    await mkdir(slotNoBrain, { recursive: true })
+
+    const roots = resolveBrainRoots({
+      platform: 'win32',
+      homeDir: tmpRoot,
+      env: { APPDATA: appData }
+    })
+
+    const paths = roots.map((r) => r.path)
+    assert.ok(paths.includes(slotABrain), 'should include slot-aaa/brain')
+    assert.ok(paths.includes(slotBBrain), 'should include slot-bbb/brain')
+    assert.ok(!paths.includes(path.join(slotNoBrain, 'brain')), 'should skip slot without brain')
   })
 })
 
@@ -455,6 +478,16 @@ describe('worker: CLI / pluginKey resolution', () => {
         exists: () => false
       }),
       'orca'
+    )
+    const expectedWinCli = path.join('C:\\Users\\dev\\AppData\\Local', 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+    assert.equal(
+      worker.resolveOrcaCliCommand({
+        platform: 'win32',
+        homeDir: 'C:\\Users\\dev',
+        env: { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },
+        exists: (p) => p === expectedWinCli
+      }),
+      expectedWinCli
     )
 
     const keyFromInstalledPath = await worker.resolveOwnPluginKey({

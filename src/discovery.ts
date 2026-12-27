@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -143,12 +143,39 @@ export function resolveBrainRoots(options?: ResolveBrainRootsOptions): BrainRoot
 
   const candidates: BrainRootConfig[] = []
 
-  // 1. Orca ACP brain root
+  // 1. Orca ACP & isolated agy-sessions brain roots
   const orcaUserData = resolveOrcaUserDataPath({ env, homeDir, platform })
   candidates.push({
     source: 'acp',
     path: path.join(orcaUserData, 'antigravity-agy-chat', 'antigravity-acp', 'brain')
   })
+
+  const directAcpBrain = path.join(orcaUserData, 'antigravity-acp', 'brain')
+  if (existsSync(directAcpBrain)) {
+    candidates.push({
+      source: 'acp',
+      path: directAcpBrain
+    })
+  }
+
+  const agySessionsDir = path.join(orcaUserData, 'agy-sessions')
+  try {
+    const slotEntries = readdirSync(agySessionsDir, { withFileTypes: true })
+    slotEntries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of slotEntries) {
+      if (entry.name.startsWith('.')) continue
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+      const slotBrain = path.join(agySessionsDir, entry.name, 'brain')
+      if (existsSync(slotBrain)) {
+        candidates.push({
+          source: 'acp',
+          path: slotBrain
+        })
+      }
+    }
+  } catch {
+    // agy-sessions directory may not exist yet on this host.
+  }
 
   // 2. AgY CLI brain root
   const agyCliBase = env.ANTIGRAVITY_APP_DATA_DIR?.trim()

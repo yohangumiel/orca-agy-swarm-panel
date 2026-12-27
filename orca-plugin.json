@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-swarm-panel",
   "name": "AgY Swarm Panel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Live Google Antigravity (AgY) Swarm monitor in Orca's right sidebar with Overview, Members, Live Transcript, and Board.",
   "author": {
     "name": "437204933",
@@ -66,6 +66,13 @@
       {
         "id": "agySwarm.refresh",
         "title": "AgY Swarm: Refresh Now",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "agySwarm.openPanel",
+        "key": "Alt+S",
         "when": "global"
       }
     ],
